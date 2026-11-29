@@ -1743,7 +1743,7 @@ jobs:
               std::atomic<float> rttMs { 0.0f };
               mutable juce::CriticalSection statusLock;
               juce::String statusDetail { "idle" };
-              juce::CriticalSection plansLock;
+              mutable juce::CriticalSection plansLock;
               std::vector<std::shared_ptr<PlanPayload>> pendingPlans;
           };
           EOF
@@ -1805,15 +1805,16 @@ jobs:
               const juce::String fullUrl = buildFullServerUrl();
               setStatusDetail("connecting -> " + juce::String(AI_LIVE_BAND_SERVER_URL));
 
+              ix::WebSocketHttpHeaders headers;
+              headers["x-client-app"] = "ai-live-band-android";
+              headers["x-auth-token"] = AI_LIVE_BAND_ACCESS_TOKEN;
+              webSocket->setExtraHeaders(headers);
+
               webSocket->setUrl(fullUrl.toStdString());
               webSocket->setPingInterval(15);
               webSocket->enableAutomaticReconnection();
-              webSocket->setMinWaitBetweenReconnectionRetries(800);
-              webSocket->setMaxWaitBetweenReconnectionRetries(3000);
-
-              ix::WebSocketPerMessageCompressionOptions compOpts;
-              compOpts.enabled = false;
-              webSocket->setPerMessageCompressionOptions(compOpts);
+              webSocket->setMinWaitBetweenReconnectionRetries(600);
+              webSocket->setMaxWaitBetweenReconnectionRetries(2500);
 
               webSocket->setOnMessageCallback([this](const ix::WebSocketMessagePtr& msg) {
                   if (!started.load(std::memory_order_acquire)) return;
@@ -2810,7 +2811,7 @@ jobs:
           set -e
           if [ "$RC" -ne 0 ]; then
             echo "::error::Gradle assembleDebug failed (exit $RC). Key failure lines:"
-            grep -E "FAILURE:|Execution failed for task|Caused by:|Exception" "$GITHUB_WORKSPACE/gradle.log" | tail -n 40 || true
+            grep -E "error:|undefined symbol|undefined reference|FAILURE:|Execution failed for task|Caused by:|Exception" "$GITHUB_WORKSPACE/gradle.log" | tail -n 50 || true
             exit "$RC"
           fi
       - name: Verify IXWebSocket is linked
