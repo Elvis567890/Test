@@ -1728,16 +1728,17 @@ jobs:
               void stop();
               void sendStateJson(const juce::String& json);
               std::vector<std::shared_ptr<PlanPayload>> drainPlans();
-              bool isConnected() const { return connectionState.load() == ConnectionState::Connected; }
-              ConnectionState getConnectionState() const { return connectionState.load(); }
+              bool isConnected() const { return connectionState.load(std::memory_order_acquire) == ConnectionState::Connected; }
+              ConnectionState getConnectionState() const { return connectionState.load(std::memory_order_acquire); }
               juce::String getStatusDetail() const;
-              float getRttMs() const { return rttMs.load(); }
+              float getRttMs() const { return rttMs.load(std::memory_order_acquire); }
               bool consumeJustOpened();
           private:
               void setStatusDetail(const juce::String& s);
               void handleMessage(const std::string& text);
               std::unique_ptr<ix::WebSocket> webSocket;
               std::atomic<ConnectionState> connectionState { ConnectionState::Disconnected };
+              std::atomic<bool> started { false };
               std::atomic<bool> justOpened { false };
               std::atomic<float> rttMs { 0.0f };
               mutable juce::CriticalSection statusLock;
@@ -1759,10 +1760,28 @@ jobs:
                   const auto v = obj->getProperty(prop);
                   return !v.isVoid() && !v.isUndefined();
               }
+
+              juce::String buildFullServerUrl() {
+                  juce::String base = juce::String(AI_LIVE_BAND_SERVER_URL).trim();
+                  while (base.endsWithChar('/'))
+                      base = base.dropLastCharacters(1);
+                  juce::String token = juce::String(AI_LIVE_BAND_ACCESS_TOKEN).trim();
+                  if (token.isNotEmpty())
+                      return base + "/?token=" + juce::URL::addEscapeChars(token, true);
+                  return base + "/";
+              }
           }
 
-          Arranger::Arranger() { ix::initNetSystem(); webSocket = std::make_unique<ix::WebSocket>(); }
-          Arranger::~Arranger() { stop(); webSocket.reset(); ix::uninitNetSystem(); }
+          Arranger::Arranger() {
+              ix::initNetSystem();
+              webSocket = std::make_unique<ix::WebSocket>();
+          }
+
+          Arranger::~Arranger() {
+              stop();
+              webSocket.reset();
+              ix::uninitNetSystem();
+          }
 
           void Arranger::setStatusDetail(const juce::String& s) {
               const juce::ScopedLock sl(statusLock);
@@ -1780,20 +1799,29 @@ jobs:
 
           void Arranger::start() {
               if (!webSocket) return;
-              connectionState.store(ConnectionState::Connecting, std::memory_order_release);
-              setStatusDetail("dialing server...");
+              if (started.exchange(true, std::memory_order_acq_rel)) return;
 
-              juce::String url = juce::String(AI_LIVE_BAND_SERVER_URL) + "/?token=" + juce::String(AI_LIVE_BAND_ACCESS_TOKEN);
-              webSocket->setUrl(url.toStdString());
+              connectionState.store(ConnectionState::Connecting, std::memory_order_release);
+              const juce::String fullUrl = buildFullServerUrl();
+              setStatusDetail("connecting -> " + juce::String(AI_LIVE_BAND_SERVER_URL));
+
+              webSocket->setUrl(fullUrl.toStdString());
               webSocket->setPingInterval(15);
               webSocket->enableAutomaticReconnection();
-              webSocket->setMinWaitBetweenReconnectionRetries(1000);
-              webSocket->setMaxWaitBetweenReconnectionRetries(4000);
+              webSocket->setMinWaitBetweenReconnectionRetries(800);
+              webSocket->setMaxWaitBetweenReconnectionRetries(3000);
+
+              ix::WebSocketPerMessageCompressionOptions compOpts;
+              compOpts.enabled = false;
+              webSocket->setPerMessageCompressionOptions(compOpts);
+
               webSocket->setOnMessageCallback([this](const ix::WebSocketMessagePtr& msg) {
+                  if (!started.load(std::memory_order_acquire)) return;
+
                   if (msg->type == ix::WebSocketMessageType::Open) {
                       connectionState.store(ConnectionState::Connected, std::memory_order_release);
                       justOpened.store(true, std::memory_order_release);
-                      setStatusDetail("live");
+                      setStatusDetail("connected");
                       if (webSocket) {
                           const double now = juce::Time::getMillisecondCounterHiRes();
                           juce::var pv(new juce::DynamicObject());
@@ -1802,30 +1830,47 @@ jobs:
                           webSocket->send(juce::JSON::toString(pv, false).toStdString());
                       }
                   } else if (msg->type == ix::WebSocketMessageType::Close) {
-                      connectionState.store(ConnectionState::Connecting, std::memory_order_release);
+                      if (started.load(std::memory_order_acquire)) {
+                          connectionState.store(ConnectionState::Connecting, std::memory_order_release);
+                      }
                       juce::String reason = juce::String(msg->closeInfo.reason).trim();
-                      if (reason.isEmpty()) reason = "code " + juce::String(msg->closeInfo.code);
-                      setStatusDetail("closed (" + reason + "), retrying...");
+                      if (reason.isEmpty()) {
+                          reason = "code " + juce::String(msg->closeInfo.code);
+                      } else {
+                          reason = juce::String(msg->closeInfo.code) + ": " + reason;
+                      }
+                      setStatusDetail("closed (" + reason + "), retry");
                   } else if (msg->type == ix::WebSocketMessageType::Message) {
                       handleMessage(msg->str);
                   } else if (msg->type == ix::WebSocketMessageType::Error) {
-                      connectionState.store(ConnectionState::Connecting, std::memory_order_release);
+                      if (started.load(std::memory_order_acquire)) {
+                          connectionState.store(ConnectionState::Connecting, std::memory_order_release);
+                      }
                       juce::String err = juce::String(msg->errorInfo.reason).trim();
-                      if (err.isEmpty()) err = "network/port unreachable";
-                      setStatusDetail("err: " + err);
+                      if (msg->errorInfo.http_status > 0) {
+                          err = "HTTP " + juce::String(msg->errorInfo.http_status)
+                              + (err.isNotEmpty() ? (" " + err) : juce::String());
+                      }
+                      if (err.isEmpty()) err = "unreachable/timeout";
+                      setStatusDetail(err);
                   }
               });
+
               webSocket->start();
           }
 
           void Arranger::stop() {
-              if (webSocket) webSocket->stop();
+              started.store(false, std::memory_order_release);
               connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
+              if (webSocket) {
+                  webSocket->disableAutomaticReconnection();
+                  webSocket->stop();
+              }
               setStatusDetail("stopped");
           }
 
           void Arranger::sendStateJson(const juce::String& j) {
-              if (!webSocket || !isConnected()) return;
+              if (!webSocket || !started.load(std::memory_order_acquire) || !isConnected()) return;
               webSocket->send(j.toStdString());
           }
 
@@ -1885,7 +1930,7 @@ jobs:
                   } else if (type == "pong") {
                       if (hasExistingValue(o, "ts")) {
                           double t0 = (double)o->getProperty("ts");
-                          if (t0 > 0) rttMs.store((float)juce::jmax(0.0, juce::Time::getMillisecondCounterHiRes() - t0));
+                          if (t0 > 0) rttMs.store((float)juce::jmax(0.0, juce::Time::getMillisecondCounterHiRes() - t0), std::memory_order_release);
                       }
                   }
               } catch (...) {}
@@ -2451,6 +2496,7 @@ jobs:
                   const bool openedNow = arranger->consumeJustOpened();
                   if (arranger->isConnected()) {
                       rttLabel.setText("LIVE RTT: " + juce::String((int)arranger->getRttMs()) + " ms", juce::dontSendNotification);
+                      rttLabel.setColour(juce::Label::textColourId, juce::Colours::lightgreen);
                       bool phraseEnd = noteTracker.drainPhraseEnd();
                       if (openedNow || phraseEnd || (now - lastSendMs >= 100.0)) {
                           lastSendMs = now;
@@ -2468,8 +2514,10 @@ jobs:
                       juce::String detail = arranger->getStatusDetail();
                       if (cstate == Arranger::ConnectionState::Connecting) {
                           rttLabel.setText("CONNECTING: " + detail, juce::dontSendNotification);
+                          rttLabel.setColour(juce::Label::textColourId, juce::Colours::yellow);
                       } else {
                           rttLabel.setText("OFFLINE (" + detail + ")", juce::dontSendNotification);
+                          rttLabel.setColour(juce::Label::textColourId, juce::Colours::salmon);
                       }
                   }
               }
