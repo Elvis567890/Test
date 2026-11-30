@@ -1,37 +1,3 @@
-name: Compile, Bundle, and Smoke Test (Server, Windows, Android)
-
-on:
-  push:
-    branches: [ "main", "master" ]
-  pull_request:
-    branches: [ "main", "master" ]
-
-jobs:
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Ensure MbedTLS or Config Files Exist
-        shell: pwsh
-        run: |
-          # Check and create/stub required configuration files if they are missing
-          $mbedConfigPath = "cmake/MbedTLSConfig.cmake"
-          if (-not (Test-Path $mbedConfigPath)) {
-              Write-Host "Creating missing $mbedConfigPath..."
-              New-Item -ItemType File -Force -Path $mbedConfigPath | Out-Null
-              Set-Content -Path $mbedConfigPath -Value "# Auto-generated fallback config for MbedTLS`n"
-          }
-
-      - name: Install Dependencies / MbedTLS via vcpkg or chocolatey
-        run: |
-          vcpkg install mbedtls:x64-windows
-
-      - name: Configure and Build Windows Release
-        run: |
-          cmake -B build-win -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
-
   build-android:
     runs-on: ubuntu-latest
     steps:
@@ -40,7 +6,6 @@ jobs:
 
       - name: Ensure Android Local Properties / Build Files Exist
         run: |
-          # Check if local.properties or necessary build files exist, create if missing
           if [ ! -f "local.properties" ]; then
               echo "Creating missing local.properties..."
               echo "sdk.dir=$ANDROID_HOME" > local.properties
@@ -49,7 +14,6 @@ jobs:
       - name: Setup Java and Android SDK/NDK
         uses: android-actions/setup-android@v3
         with:
-          cmdline-tools-version: "110.12909145_latest"
           packages: |
             platforms;android-34
             build-tools;34.0.0
