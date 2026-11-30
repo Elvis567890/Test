@@ -186,41 +186,44 @@ jobs:
           python3 - <<'PY'
           import os, re, textwrap
 
-          def sanitize_cpp_casts(path: str):
-              if not os.path.exists(path):
-                  return
-              with open(path, "r", encoding="utf-8") as f:
-                  src = f.read()
+          def repair_cpp_sources():
+              arranger_path = "Source/Arranger.cpp"
+              if os.path.exists(arranger_path):
+                  with open(arranger_path, "r", encoding="utf-8") as f:
+                      src = f.read()
 
-              def repl(match):
-                  full = match.group(0)
-                  inner = match.group(1).strip()
-                  const_markers = (
-                      "const ",
-                      "\"\\x",
-                      "\"",
-                      "BinaryData::",
-                      ".c_str()",
-                      "std::string_view",
+                  # Fix single-size-arg IXWebSocketSendData construction
+                  src = re.sub(
+                      r"ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
+                      lambda m: (
+                          f"ix::IXWebSocketBinaryData {m.group(1)}_bytes({m.group(2)});\n"
+                          f"    ix::IXWebSocketSendData {m.group(1)}({m.group(1)}_bytes);"
+                          if not m.group(2).strip().endswith("_bytes") and '"' not in m.group(2)
+                          else m.group(0)
+                      ),
+                      src,
                   )
-                  if any(k in inner for k in const_markers):
-                      return f"reinterpret_cast<const uint8_t*>({inner})"
-                  return full
 
-              patched = re.sub(
-                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
-                  repl,
-                  src,
-                  flags=re.DOTALL,
-              )
-              if patched != src:
-                  if "#include <cstdint>" not in patched:
-                      patched = "#include <cstdint>\n" + patched
-                  with open(path, "w", encoding="utf-8") as f:
-                      f.write(patched)
+                  # Fix const char* / const buffers cast to mutable uint8_t*
+                  src = re.sub(
+                      r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
+                      lambda m: (
+                          f"reinterpret_cast<const uint8_t*>({m.group(1).strip()})"
+                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", "std::string_view"))
+                          else m.group(0)
+                      ),
+                      src,
+                      flags=re.DOTALL,
+                  )
 
-          for cpp_file in ("Source/Arranger.cpp", "Source/Scheduler.cpp", "Source/MainComponent.cpp"):
-              sanitize_cpp_casts(cpp_file)
+                  for hdr in ("#include <cstdint>", "#include <cstring>"):
+                      if hdr not in src:
+                          src = hdr + "\n" + src
+
+                  with open(arranger_path, "w", encoding="utf-8") as f:
+                      f.write(src)
+
+          repair_cpp_sources()
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -362,7 +365,9 @@ jobs:
       - name: Configure and Build Linux Release
         run: |
           set -euo pipefail
+          NINJA_BIN="$(command -v ninja)"
           cmake -B build-linux -G Ninja \
+            "-DCMAKE_MAKE_PROGRAM=${NINJA_BIN}" \
             "-DCMAKE_BUILD_TYPE=Release" \
             "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
             "-DUSE_TLS=OFF"
@@ -462,41 +467,42 @@ jobs:
           @'
           import os, re, textwrap
 
-          def sanitize_cpp_casts(path: str):
-              if not os.path.exists(path):
-                  return
-              with open(path, "r", encoding="utf-8") as f:
-                  src = f.read()
+          def repair_cpp_sources():
+              arranger_path = "Source/Arranger.cpp"
+              if os.path.exists(arranger_path):
+                  with open(arranger_path, "r", encoding="utf-8") as f:
+                      src = f.read()
 
-              def repl(match):
-                  full = match.group(0)
-                  inner = match.group(1).strip()
-                  const_markers = (
-                      "const ",
-                      "\"\\x",
-                      "\"",
-                      "BinaryData::",
-                      ".c_str()",
-                      "std::string_view",
+                  src = re.sub(
+                      r"ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
+                      lambda m: (
+                          f"ix::IXWebSocketBinaryData {m.group(1)}_bytes({m.group(2)});\n"
+                          f"    ix::IXWebSocketSendData {m.group(1)}({m.group(1)}_bytes);"
+                          if not m.group(2).strip().endswith("_bytes") and '"' not in m.group(2)
+                          else m.group(0)
+                      ),
+                      src,
                   )
-                  if any(k in inner for k in const_markers):
-                      return f"reinterpret_cast<const uint8_t*>({inner})"
-                  return full
 
-              patched = re.sub(
-                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
-                  repl,
-                  src,
-                  flags=re.DOTALL,
-              )
-              if patched != src:
-                  if "#include <cstdint>" not in patched:
-                      patched = "#include <cstdint>\n" + patched
-                  with open(path, "w", encoding="utf-8") as f:
-                      f.write(patched)
+                  src = re.sub(
+                      r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
+                      lambda m: (
+                          f"reinterpret_cast<const uint8_t*>({m.group(1).strip()})"
+                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", "std::string_view"))
+                          else m.group(0)
+                      ),
+                      src,
+                      flags=re.DOTALL,
+                  )
 
-          for cpp_file in ("Source/Arranger.cpp", "Source/Scheduler.cpp", "Source/MainComponent.cpp"):
-              sanitize_cpp_casts(cpp_file)
+                  for hdr in ("#include <cstdint>", "#include <cstring>"):
+                      if hdr not in src:
+                          src = hdr + "\n" + src
+
+                  with open(arranger_path, "w", encoding="utf-8") as f:
+                      f.write(src)
+
+          repair_cpp_sources()
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -734,41 +740,42 @@ jobs:
           python3 - <<'PY'
           import os, re, textwrap
 
-          def sanitize_cpp_casts(path: str):
-              if not os.path.exists(path):
-                  return
-              with open(path, "r", encoding="utf-8") as f:
-                  src = f.read()
+          def repair_cpp_sources():
+              arranger_path = "Source/Arranger.cpp"
+              if os.path.exists(arranger_path):
+                  with open(arranger_path, "r", encoding="utf-8") as f:
+                      src = f.read()
 
-              def repl(match):
-                  full = match.group(0)
-                  inner = match.group(1).strip()
-                  const_markers = (
-                      "const ",
-                      "\"\\x",
-                      "\"",
-                      "BinaryData::",
-                      ".c_str()",
-                      "std::string_view",
+                  src = re.sub(
+                      r"ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
+                      lambda m: (
+                          f"ix::IXWebSocketBinaryData {m.group(1)}_bytes({m.group(2)});\n"
+                          f"    ix::IXWebSocketSendData {m.group(1)}({m.group(1)}_bytes);"
+                          if not m.group(2).strip().endswith("_bytes") and '"' not in m.group(2)
+                          else m.group(0)
+                      ),
+                      src,
                   )
-                  if any(k in inner for k in const_markers):
-                      return f"reinterpret_cast<const uint8_t*>({inner})"
-                  return full
 
-              patched = re.sub(
-                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
-                  repl,
-                  src,
-                  flags=re.DOTALL,
-              )
-              if patched != src:
-                  if "#include <cstdint>" not in patched:
-                      patched = "#include <cstdint>\n" + patched
-                  with open(path, "w", encoding="utf-8") as f:
-                      f.write(patched)
+                  src = re.sub(
+                      r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
+                      lambda m: (
+                          f"reinterpret_cast<const uint8_t*>({m.group(1).strip()})"
+                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", "std::string_view"))
+                          else m.group(0)
+                      ),
+                      src,
+                      flags=re.DOTALL,
+                  )
 
-          for cpp_file in ("Source/Arranger.cpp", "Source/Scheduler.cpp", "Source/MainComponent.cpp"):
-              sanitize_cpp_casts(cpp_file)
+                  for hdr in ("#include <cstdint>", "#include <cstring>"):
+                      if hdr not in src:
+                          src = hdr + "\n" + src
+
+                  with open(arranger_path, "w", encoding="utf-8") as f:
+                      f.write(src)
+
+          repair_cpp_sources()
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -910,7 +917,12 @@ jobs:
       - name: Configure and Build macOS Universal Release
         run: |
           set -euo pipefail
-          cmake -B build-macos \
+          NINJA_BIN="$(command -v ninja || true)"
+          GEN_ARGS=()
+          if [ -n "$NINJA_BIN" ]; then
+            GEN_ARGS=(-G Ninja "-DCMAKE_MAKE_PROGRAM=${NINJA_BIN}")
+          fi
+          cmake -B build-macos "${GEN_ARGS[@]}" \
             "-DCMAKE_BUILD_TYPE=Release" \
             "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
             "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
@@ -1025,41 +1037,42 @@ jobs:
           python3 - <<'PY'
           import os, re, textwrap
 
-          def sanitize_cpp_casts(path: str):
-              if not os.path.exists(path):
-                  return
-              with open(path, "r", encoding="utf-8") as f:
-                  src = f.read()
+          def repair_cpp_sources():
+              arranger_path = "Source/Arranger.cpp"
+              if os.path.exists(arranger_path):
+                  with open(arranger_path, "r", encoding="utf-8") as f:
+                      src = f.read()
 
-              def repl(match):
-                  full = match.group(0)
-                  inner = match.group(1).strip()
-                  const_markers = (
-                      "const ",
-                      "\"\\x",
-                      "\"",
-                      "BinaryData::",
-                      ".c_str()",
-                      "std::string_view",
+                  src = re.sub(
+                      r"ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
+                      lambda m: (
+                          f"ix::IXWebSocketBinaryData {m.group(1)}_bytes({m.group(2)});\n"
+                          f"    ix::IXWebSocketSendData {m.group(1)}({m.group(1)}_bytes);"
+                          if not m.group(2).strip().endswith("_bytes") and '"' not in m.group(2)
+                          else m.group(0)
+                      ),
+                      src,
                   )
-                  if any(k in inner for k in const_markers):
-                      return f"reinterpret_cast<const uint8_t*>({inner})"
-                  return full
 
-              patched = re.sub(
-                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
-                  repl,
-                  src,
-                  flags=re.DOTALL,
-              )
-              if patched != src:
-                  if "#include <cstdint>" not in patched:
-                      patched = "#include <cstdint>\n" + patched
-                  with open(path, "w", encoding="utf-8") as f:
-                      f.write(patched)
+                  src = re.sub(
+                      r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
+                      lambda m: (
+                          f"reinterpret_cast<const uint8_t*>({m.group(1).strip()})"
+                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", "std::string_view"))
+                          else m.group(0)
+                      ),
+                      src,
+                      flags=re.DOTALL,
+                  )
 
-          for cpp_file in ("Source/Arranger.cpp", "Source/Scheduler.cpp", "Source/MainComponent.cpp"):
-              sanitize_cpp_casts(cpp_file)
+                  for hdr in ("#include <cstdint>", "#include <cstring>"):
+                      if hdr not in src:
+                          src = hdr + "\n" + src
+
+                  with open(arranger_path, "w", encoding="utf-8") as f:
+                      f.write(src)
+
+          repair_cpp_sources()
 
           files = {
               "Source/SoundFontSynth.h": """
