@@ -20,6 +20,7 @@ jobs:
           java-version: '17'
 
       - name: Ensure Android Local Properties / Build Files Exist
+        working-directory: ./android  # Change this to your project folder, or remove if at root
         run: |
           if [ ! -f "local.properties" ]; then
               echo "Creating missing local.properties..."
@@ -33,8 +34,10 @@ jobs:
           log-accepted-android-sdk-licenses: false
 
       - name: Make Gradle executable
+        working-directory: ./android  # Change this to your project folder, or remove if at root
         run: chmod +x gradlew
 
       - name: Build Android App Bundle
+        working-directory: ./android  # Change this to your project folder, or remove if at root
         run: |
           ./gradlew bundleRelease
