@@ -1,4 +1,4 @@
-name: Write and Build AI Live Band System
+name: Write and Verify AI Live Band System
 
 on:
   push:
@@ -18,13 +18,14 @@ env:
 
 jobs:
   write-and-verify:
+    if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download TinySoundFont and Validate SoundFont
+      - name: Download TinySoundFont and SoundFont
         run: |
           set -euo pipefail
           mkdir -p Source server eval models
@@ -33,1996 +34,2006 @@ jobs:
           got_tsf=0
           for url in $TSF_URLS; do
             if curl -fsSL --retry 3 --retry-delay 3 -o Source/tsf.h "$url"; then
-              echo "Downloaded Source/tsf.h from $url"
-              got_tsf=1
-              break
+              if grep -q "TSF_IMPLEMENTATION" Source/tsf.h; then
+                got_tsf=1
+                break
+              fi
             fi
           done
-          if [ "$got_tsf" != "1" ] || ! grep -q "TSF_IMPLEMENTATION" Source/tsf.h; then
-            echo "::error::Failed to download valid tsf.h"
-            exit 1
-          fi
+          test "$got_tsf" = "1"
 
           if [ -f "assets/SoundFont.sf2" ]; then
             cp "assets/SoundFont.sf2" Source/SoundFont.sf2
           else
-            SF2_FALLBACK_URLS="https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/master/GeneralUser-GS.sf2 https://github.com/mrbumpy409/GeneralUser-GS/raw/main/GeneralUser-GS.sf2"
+            SF2_URLS="https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/master/GeneralUser-GS.sf2 https://github.com/mrbumpy409/GeneralUser-GS/raw/main/GeneralUser-GS.sf2"
             got_sf2=0
-            for sf_url in $SF2_FALLBACK_URLS; do
+            for sf_url in $SF2_URLS; do
               if curl -fsSL --retry 3 --retry-delay 3 -o Source/SoundFont.sf2 "$sf_url"; then
-                got_sf2=1
-                break
+                if [ -s Source/SoundFont.sf2 ]; then
+                  got_sf2=1
+                  break
+                fi
               fi
               rm -f Source/SoundFont.sf2
             done
-            [ "$got_sf2" = "1" ] || exit 1
+            test "$got_sf2" = "1"
           fi
-          test -s Source/SoundFont.sf2
 
-      - name: Write All Project Files
+      - name: Write All Project Files Safely
         run: |
           set -euo pipefail
-          mkdir -p Source server eval models
-
-          cat <<'EOF' > MESSAGE_CONTRACT.md
-# AI Live Band — Frozen WebSocket Message Contract
-
-Transport: `wss://` (TLS required in production; no secrets in app binary).
-Endpoint: `/ws/session`
-Field names are frozen. Do not rename any field.
-
-## 1. Binary Audio Frame (Client -> Server, 20 ms Hop)
-`[4 bytes BE uint32 header_len][N bytes UTF-8 JSON header][M bytes PCM s16le 48kHz mono 20ms payload]`
-
-Header JSON:
-{"type":"audio_chunk","session_id":"uuid","seq":1042,"t_ms":20840,"codec":"pcm_s16le","sample_rate":48000,"channels":1,"consent":true,"contribute_to_training":false}
-
-## 2. Server -> Client `musical_state` (Text JSON)
-{"type":"musical_state","session_id":"uuid","t_ms":21000,"tempo":{"bpm":120.0,"confidence":0.0,"beat_phase_ms":0},"key":{"tonic":"C","mode":"major","confidence":0.0},"chords":[{"bar":0,"beat":1,"symbol":"?","confidence":0.0}],"style":{"label":"unknown","confidence":0.0,"fallback":"unknown"},"energy":0.0,"phrase_boundary_at_ms":22000,"notes":[{"pitch":60,"onset_ms":20980,"dur_ms":240,"vel":0.71}]}
-
-## 3. Server -> Client `accompaniment` (Text JSON)
-{"type":"accompaniment","session_id":"uuid","format":"midi_events","valid_from_ms":22000,"valid_until_ms":24000,"tracks":[{"instrument":"bass","notes":[{"pitch":36,"onset_ms":22000,"dur_ms":450,"vel":0.8}]},{"instrument":"drums","notes":[{"pitch":36,"onset_ms":22000,"dur_ms":120,"vel":0.9}]}]}
-
-## 4. Control Messages (Text JSON)
-- `session_start`
-- `session_end`
-- `resync_request`
-- `resync_response`
-- `error`
-EOF
-
-          cat <<'EOF' > server/requirements.txt
-fastapi>=0.115.0
-uvicorn[standard]>=0.30.0
-redis>=5.0.0
-pyjwt>=2.9.0
-cryptography>=43.0.0
-numpy>=1.26.0
-librosa>=0.10.2
-onnxruntime>=1.19.0
-EOF
-
-          cat <<'EOF' > server/app.py
-from __future__ import annotations
-
-import asyncio
-import base64
-import hashlib
-import json
-import logging
-import os
-import struct
-import time
-import uuid
-from typing import Any, Callable, Dict, List, Optional
-
-from cryptography.fernet import Fernet
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-import jwt
-import numpy as np
-
-try:
-    import redis.asyncio as aioredis  # type: ignore
-except Exception:
-    aioredis = None
-
-try:
-    import librosa  # type: ignore
-except Exception:
-    librosa = None
-
-try:
-    import onnxruntime as ort  # type: ignore
-except Exception:
-    ort = None
-
-
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
-APP_VERSION = os.getenv("APP_VERSION", "0.5.0")
-REAL_ANALYSIS = _env_bool("REAL_ANALYSIS", False)
-MODELS_DIR = os.getenv("MODELS_DIR", "./models")
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-REDIS_FALLBACK_MEMORY = _env_bool("REDIS_FALLBACK_MEMORY", True)
-SESSION_TTL_SEC = int(os.getenv("SESSION_TTL_SEC", "3600"))
-MAX_CONCURRENT_SESSIONS = int(os.getenv("MAX_CONCURRENT_SESSIONS", "64"))
-RATE_LIMIT_PER_SEC = int(os.getenv("RATE_LIMIT_PER_SEC", "150"))
-DEV_AUTH_ALLOW_ANON = _env_bool("DEV_AUTH_ALLOW_ANON", False)
-JWT_SECRET = os.getenv("JWT_SECRET", "")
-JWT_PUBLIC_KEY = os.getenv("JWT_PUBLIC_KEY", "")
-DEVICE_TOKENS = {t.strip() for t in os.getenv("DEVICE_TOKENS", "").split(",") if t.strip()}
-OPTIN_DATA_DIR = os.getenv("OPTIN_DATA_DIR", "./data/training_optin")
-OPTIN_FERNET_KEY = os.getenv("OPTIN_FERNET_KEY", "")
-MAX_RETENTION_DAYS = 30
-CONFIDENCE_THRESHOLD = 0.50
-
-
-class JsonLogFormatter(logging.Formatter):
-    def format(self, record: logging.LogRecord) -> str:
-        body: Dict[str, Any] = {
-            "ts_ms": int(time.time() * 1000),
-            "level": record.levelname,
-            "event": record.getMessage(),
-        }
-        for attr in ("session_id", "latency_ms", "p50_ms", "p95_ms", "code"):
-            if hasattr(record, attr):
-                body[attr] = getattr(record, attr)
-        return json.dumps(body)
-
-
-logger = logging.getLogger("ai_live_band.server")
-logger.setLevel(logging.INFO)
-_sh = logging.StreamHandler()
-_sh.setFormatter(JsonLogFormatter())
-logger.handlers = [_sh]
-
-
-class EphemeralSessionStore:
-    def __init__(self) -> None:
-        self._mem: Dict[str, Dict[str, Any]] = {}
-        self._redis = None
-
-    async def connect(self) -> None:
-        if aioredis is not None:
-            try:
-                self._redis = aioredis.from_url(REDIS_URL, decode_responses=True)
-                await self._redis.ping()
-                return
-            except Exception:
-                self._redis = None
-        if not REDIS_FALLBACK_MEMORY:
-            raise RuntimeError("Redis unavailable and REDIS_FALLBACK_MEMORY is disabled")
-
-    async def close(self) -> None:
-        if self._redis is not None:
-            await self._redis.aclose()
-
-    async def save(self, session_id: str, state: Dict[str, Any]) -> None:
-        record = dict(state)
-        record["_expires_at"] = time.time() + SESSION_TTL_SEC
-        if self._redis is not None:
-            await self._redis.setex(f"alb:sess:{session_id}", SESSION_TTL_SEC, json.dumps(record))
-        else:
-            self._mem[session_id] = record
-
-    async def purge(self, session_id: str) -> None:
-        if self._redis is not None:
-            await self._redis.delete(f"alb:sess:{session_id}")
-        self._mem.pop(session_id, None)
-        safe_id = os.path.basename(session_id)
-        opt_dir = os.path.join(OPTIN_DATA_DIR, safe_id)
-        if os.path.isdir(opt_dir):
-            for fname in os.listdir(opt_dir):
-                try:
-                    os.remove(os.path.join(opt_dir, fname))
-                except OSError:
-                    pass
-            try:
-                os.rmdir(opt_dir)
-            except OSError:
-                pass
-
-
-StyleClassifierFn = Callable[[np.ndarray, str], Dict[str, Any]]
-
-
-def default_style_classifier(samples: np.ndarray, preferred_style: str) -> Dict[str, Any]:
-    return {"label": "unknown", "confidence": 0.0, "fallback": "unknown"}
-
-
-class RealAnalysisEngine:
-    def __init__(self, models_dir: str, style_fn: Optional[StyleClassifierFn] = None) -> None:
-        self.models_dir = models_dir
-        self.style_fn = style_fn or default_style_classifier
-        self.basic_pitch_session = None
-        if ort is not None:
-            model_path = os.path.join(models_dir, "basic_pitch.onnx")
-            if os.path.isfile(model_path):
-                self.basic_pitch_session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
-
-    def analyze_chunk(self, pcm_bytes: bytes, sample_rate: int = 48000) -> Dict[str, Any]:
-        if not pcm_bytes:
-            return {
-                "energy": 0.0,
-                "bpm": 120.0,
-                "tempo_conf": 0.0,
-                "beat_phase_ms": 0,
-                "tonic": "C",
-                "mode": "major",
-                "key_conf": 0.0,
-                "chord": "?",
-                "chord_conf": 0.0,
-                "notes": [],
-            }
-        samples = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0
-        rms = float(np.sqrt(np.mean(np.square(samples)))) if samples.size > 0 else 0.0
-        energy = float(np.clip(rms * 4.0, 0.0, 1.0))
-
-        bpm = 120.0
-        tempo_conf = 0.0
-        tonic = "C"
-        mode = "major"
-        key_conf = 0.0
-        chord = "?"
-        chord_conf = 0.0
-
-        if librosa is not None and samples.size >= int(sample_rate * 0.25):
-            onset_env = librosa.onset.onset_strength(y=samples, sr=sample_rate)
-            if onset_env.size > 0:
-                est = librosa.feature.tempo(onset_envelope=onset_env, sr=sample_rate)
-                if len(est) > 0 and 40.0 <= float(est[0]) <= 240.0:
-                    bpm = round(float(est[0]), 2)
-                    tempo_conf = 0.65 if energy > 0.08 else 0.25
-            chroma = librosa.feature.chroma_cqt(y=samples, sr=sample_rate)
-            if chroma.size > 0:
-                mean_c = np.mean(chroma, axis=1)
-                idx = int(np.argmax(mean_c))
-                names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-                tonic = names[idx % 12]
-                key_conf = 0.60 if energy > 0.08 else 0.20
-                chord = tonic
-                chord_conf = key_conf
-
-        if tempo_conf < CONFIDENCE_THRESHOLD:
-            bpm = 120.0
-            tempo_conf = 0.0
-        if key_conf < CONFIDENCE_THRESHOLD:
-            tonic = "C"
-            mode = "major"
-            key_conf = 0.0
-        if chord_conf < CONFIDENCE_THRESHOLD:
-            chord = "?"
-            chord_conf = 0.0
-
-        notes: List[Dict[str, Any]] = []
-        if self.basic_pitch_session is not None and samples.size >= 960:
-            inp = self.basic_pitch_session.get_inputs()[0]
-            shape = [d if isinstance(d, int) and d > 0 else 1 for d in inp.shape]
-            arr = np.resize(samples, int(np.prod(shape))).reshape(shape).astype(np.float32)
-            _ = self.basic_pitch_session.run(None, {inp.name: arr})
-
-        return {
-            "energy": round(energy, 3),
-            "bpm": bpm,
-            "tempo_conf": tempo_conf,
-            "beat_phase_ms": 0,
-            "tonic": tonic,
-            "mode": mode,
-            "key_conf": key_conf,
-            "chord": chord,
-            "chord_conf": chord_conf,
-            "notes": notes,
-        }
-
-    def classify_style(self, pcm_bytes: bytes, preferred_style: str) -> Dict[str, Any]:
-        samples = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0 if pcm_bytes else np.zeros(0, dtype=np.float32)
-        out = self.style_fn(samples, preferred_style)
-        conf = float(out.get("confidence", 0.0))
-        label = str(out.get("label", "unknown"))
-        if conf < CONFIDENCE_THRESHOLD or not label:
-            return {"label": "unknown", "confidence": 0.0, "fallback": "unknown"}
-        return {"label": label, "confidence": round(conf, 2), "fallback": "unknown"}
-
-
-app = FastAPI(title="AI Live Band Server", version=APP_VERSION)
-store = EphemeralSessionStore()
-active_tasks: Dict[str, asyncio.Task] = {}
-analysis_engine: Optional[RealAnalysisEngine] = None
-fernet: Optional[Fernet] = None
-
-
-def _build_fernet() -> Optional[Fernet]:
-    if not OPTIN_FERNET_KEY:
-        return None
-    raw = OPTIN_FERNET_KEY.encode("utf-8")
-    if len(raw) != 44:
-        raw = base64.urlsafe_b64encode(hashlib.sha256(raw).digest())
-    return Fernet(raw)
-
-
-@app.on_event("startup")
-async def on_startup() -> None:
-    global analysis_engine, fernet
-    await store.connect()
-    fernet = _build_fernet()
-    if REAL_ANALYSIS:
-        analysis_engine = RealAnalysisEngine(MODELS_DIR)
-    logger.info("server_started")
-
-
-@app.on_event("shutdown")
-async def on_shutdown() -> None:
-    await store.close()
-
-
-@app.get("/health")
-async def health() -> Dict[str, Any]:
-    return {
-        "status": "ok",
-        "real_analysis": REAL_ANALYSIS,
-        "active_sessions": len(active_tasks),
-    }
-
-
-@app.get("/version")
-async def version() -> Dict[str, Any]:
-    return {
-        "version": APP_VERSION,
-        "real_analysis": REAL_ANALYSIS,
-        "models_dir": MODELS_DIR,
-    }
-
-
-def _authorized(token: str) -> bool:
-    if DEV_AUTH_ALLOW_ANON and not JWT_SECRET and not JWT_PUBLIC_KEY and not DEVICE_TOKENS:
-        return True
-    if not token:
-        return False
-    if token in DEVICE_TOKENS:
-        return True
-    if JWT_PUBLIC_KEY:
-        try:
-            jwt.decode(token, JWT_PUBLIC_KEY, algorithms=["RS256"])
-            return True
-        except Exception:
-            return False
-    if JWT_SECRET:
-        try:
-            jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
-            return True
-        except Exception:
-            return False
-    return False
-
-
-def _parse_binary_frame(raw: bytes) -> Optional[tuple[Dict[str, Any], bytes]]:
-    if len(raw) < 4:
-        return None
-    hlen = struct.unpack(">I", raw[:4])[0]
-    if hlen <= 0 or 4 + hlen > len(raw):
-        return None
-    try:
-        header = json.loads(raw[4:4 + hlen].decode("utf-8"))
-    except Exception:
-        return None
-    return header, raw[4 + hlen:]
-
-
-def _persist_optin_audio(session_id: str, seq: int, payload: bytes, retention_days: int) -> None:
-    if fernet is None or not payload:
-        return
-    clamped_days = max(1, min(MAX_RETENTION_DAYS, retention_days))
-    safe_id = os.path.basename(session_id)
-    folder = os.path.join(OPTIN_DATA_DIR, safe_id)
-    os.makedirs(folder, exist_ok=True)
-    envelope = json.dumps({
-        "seq": seq,
-        "retention_days": clamped_days,
-        "expires_at_ms": int(time.time() * 1000) + clamped_days * 86400 * 1000,
-    }).encode("utf-8") + b"\n" + base64.b64encode(payload)
-    encrypted = fernet.encrypt(envelope)
-    with open(os.path.join(folder, f"chunk_{seq:010d}.enc"), "wb") as fh:
-        fh.write(encrypted)
-
-
-async def _send_error(ws: WebSocket, session_id: str, code: str, message: str, fatal: bool = False) -> None:
-    logger.warning("ws_error", extra={"session_id": session_id, "code": code})
-    await ws.send_text(json.dumps({
-        "type": "error",
-        "session_id": session_id,
-        "t_ms": int(time.time() * 1000),
-        "code": code,
-        "message": message,
-        "fatal": fatal,
-    }))
-
-
-def _build_bar_accompaniment(
-    bar_idx: int,
-    valid_from_ms: int,
-    valid_until_ms: int,
-    bpm: float,
-    tonic: str,
-    mode: str,
-    confident: bool,
-    density: float,
-) -> List[Dict[str, Any]]:
-    beat_ms = 60000.0 / max(40.0, min(240.0, bpm))
-    roots_cycle = [36, 43, 33, 41]
-    triads_cycle = [
-        [60, 64, 67],
-        [55, 59, 62],
-        [57, 60, 64],
-        [53, 57, 60],
-    ]
-    if confident:
-        tonic_semitone = {"C": 0, "C#": 1, "D": 2, "D#": 3, "E": 4, "F": 5,
-                          "F#": 6, "G": 7, "G#": 8, "A": 9, "A#": 10, "B": 11}.get(tonic, 0)
-        root_base = 36 + tonic_semitone
-        third_semi = 3 if mode == "minor" else 4
-        roots_cycle = [root_base, root_base + 7, root_base + 9, root_base + 5]
-        triads_cycle = [
-            [root_base + 24, root_base + 24 + third_semi, root_base + 31],
-            [root_base + 31, root_base + 35, root_base + 38],
-            [root_base + 33, root_base + 36, root_base + 40],
-            [root_base + 29, root_base + 33, root_base + 36],
-        ]
-
-    slot = bar_idx % 4
-    root_note = roots_cycle[slot]
-    chord_notes = triads_cycle[slot]
-
-    bass_notes = [
-        {"pitch": root_note, "onset_ms": valid_from_ms, "dur_ms": int(beat_ms * 1.8), "vel": 0.8},
-        {"pitch": root_note, "onset_ms": int(valid_from_ms + 2 * beat_ms), "dur_ms": int(beat_ms * 1.8), "vel": 0.78},
-    ]
-    drum_notes = [
-        {"pitch": 36, "onset_ms": valid_from_ms, "dur_ms": 120, "vel": 0.9},
-        {"pitch": 38, "onset_ms": int(valid_from_ms + beat_ms), "dur_ms": 120, "vel": 0.85},
-        {"pitch": 36, "onset_ms": int(valid_from_ms + 2 * beat_ms), "dur_ms": 120, "vel": 0.9},
-        {"pitch": 38, "onset_ms": int(valid_from_ms + 3 * beat_ms), "dur_ms": 120, "vel": 0.85},
-    ]
-    if density >= 0.35:
-        for b in range(4):
-            drum_notes.append({"pitch": 42, "onset_ms": int(valid_from_ms + b * beat_ms), "dur_ms": 80, "vel": 0.55})
-
-    chords_out = [
-        {"pitch": n, "onset_ms": valid_from_ms, "dur_ms": int(beat_ms * 3.8), "vel": 0.65}
-        for n in chord_notes
-    ]
-    return [
-        {"instrument": "bass", "notes": bass_notes},
-        {"instrument": "drums", "notes": drum_notes},
-        {"instrument": "chords", "notes": chords_out},
-    ]
-
-
-@app.websocket("/ws/session")
-async def websocket_session(ws: WebSocket) -> None:
-    auth_hdr = ws.headers.get("authorization", "")
-    token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ws.query_params.get("token", "")
-    if not _authorized(token):
-        await ws.close(code=4401)
-        return
-
-    if len(active_tasks) >= MAX_CONCURRENT_SESSIONS:
-        await ws.close(code=4429)
-        return
-
-    await ws.accept()
-    session_id = str(uuid.uuid4())
-    state: Dict[str, Any] = {
-        "session_id": session_id,
-        "consent": False,
-        "contribute_to_training": False,
-        "retention_days": 7,
-        "codec": "pcm_s16le",
-        "sample_rate": 48000,
-        "channels": 1,
-        "preferred_style": "auto",
-        "density": 0.7,
-        "last_seq": 0,
-        "bpm": 120.0,
-        "tempo_conf": 0.0,
-        "beat_phase_ms": 0,
-        "tonic": "C",
-        "mode": "major",
-        "key_conf": 0.0,
-        "chord": "?",
-        "chord_conf": 0.0,
-        "style_label": "unknown",
-        "style_conf": 0.0,
-        "energy": 0.0,
-        "notes": [],
-    }
-    await store.save(session_id, state)
-
-    stop_event = asyncio.Event()
-    state_lock = asyncio.Lock()
-    latencies: List[float] = []
-    recent_msg_times: List[float] = []
-
-    def _record_latency(ms: float) -> None:
-        latencies.append(ms)
-        if len(latencies) > 256:
-            del latencies[:-256]
-        if len(latencies) >= 10:
-            ordered = sorted(latencies)
-            p50 = ordered[len(ordered) // 2]
-            p95 = ordered[int(len(ordered) * 0.95)]
-            logger.info("latency_histogram", extra={
-                "session_id": session_id,
-                "latency_ms": round(ms, 2),
-                "p50_ms": round(p50, 2),
-                "p95_ms": round(p95, 2),
-            })
-
-    async def _emitter_loop() -> None:
-        bar_idx = 0
-        while not stop_event.is_set():
-            t_start = time.perf_counter()
-            now_ms = int(time.time() * 1000)
-
-            async with state_lock:
-                bpm = float(state.get("bpm", 120.0))
-                tempo_conf = float(state.get("tempo_conf", 0.0))
-                beat_phase_ms = int(state.get("beat_phase_ms", 0))
-                tonic = str(state.get("tonic", "C"))
-                mode = str(state.get("mode", "major"))
-                key_conf = float(state.get("key_conf", 0.0))
-                chord_sym = str(state.get("chord", "?"))
-                chord_conf = float(state.get("chord_conf", 0.0))
-                style_label = str(state.get("style_label", "unknown"))
-                style_conf = float(state.get("style_conf", 0.0))
-                energy = float(state.get("energy", 0.0))
-                density = float(state.get("density", 0.7))
-                notes_snap = list(state.get("notes", []))
-
-            use_bpm = bpm if tempo_conf >= CONFIDENCE_THRESHOLD else 120.0
-            use_tempo_conf = tempo_conf if tempo_conf >= CONFIDENCE_THRESHOLD else 0.0
-            use_tonic = tonic if key_conf >= CONFIDENCE_THRESHOLD else "C"
-            use_mode = mode if key_conf >= CONFIDENCE_THRESHOLD else "major"
-            use_key_conf = key_conf if key_conf >= CONFIDENCE_THRESHOLD else 0.0
-            use_chord = chord_sym if chord_conf >= CONFIDENCE_THRESHOLD else "?"
-            use_chord_conf = chord_conf if chord_conf >= CONFIDENCE_THRESHOLD else 0.0
-            use_style = style_label if style_conf >= CONFIDENCE_THRESHOLD else "unknown"
-            use_style_conf = style_conf if style_conf >= CONFIDENCE_THRESHOLD else 0.0
-
-            beat_ms = 60000.0 / max(40.0, min(240.0, use_bpm))
-            bar_ms = beat_ms * 4.0
-            min_lead_ms = max(400.0, beat_ms)
-
-            target_bar = int((now_ms + min_lead_ms) // bar_ms) + 1
-            valid_from_ms = int(target_bar * bar_ms)
-            valid_until_ms = int(valid_from_ms + bar_ms)
-
-            elapsed_check_ms = (time.perf_counter() - t_start) * 1000.0
-            if (valid_from_ms - int(time.time() * 1000)) < min_lead_ms:
-                target_bar += 1
-                valid_from_ms = int(target_bar * bar_ms)
-                valid_until_ms = int(valid_from_ms + bar_ms)
-
-            confident_grid = (use_tempo_conf >= CONFIDENCE_THRESHOLD) and (use_key_conf >= CONFIDENCE_THRESHOLD)
-            tracks = _build_bar_accompaniment(
-                bar_idx=bar_idx,
-                valid_from_ms=valid_from_ms,
-                valid_until_ms=valid_until_ms,
-                bpm=use_bpm,
-                tonic=use_tonic,
-                mode=use_mode,
-                confident=confident_grid,
-                density=density,
-            )
-            state_payload = {
-                "type": "musical_state",
-                "session_id": session_id,
-                "t_ms": now_ms,
-                "tempo": {"bpm": use_bpm, "confidence": use_tempo_conf, "beat_phase_ms": beat_phase_ms},
-                "key": {"tonic": use_tonic, "mode": use_mode, "confidence": use_key_conf},
-                "chords": [{"bar": bar_idx, "beat": 1, "symbol": use_chord, "confidence": use_chord_conf}],
-                "style": {"label": use_style, "confidence": use_style_conf, "fallback": "unknown"},
-                "energy": energy,
-                "phrase_boundary_at_ms": valid_from_ms,
-                "notes": notes_snap,
-            }
-            acc_payload = {
-                "type": "accompaniment",
-                "session_id": session_id,
-                "format": "midi_events",
-                "valid_from_ms": valid_from_ms,
-                "valid_until_ms": valid_until_ms,
-                "tracks": tracks,
-            }
-
-            _record_latency((time.perf_counter() - t_start) * 1000.0 + elapsed_check_ms)
-            try:
-                await ws.send_text(json.dumps(state_payload))
-                await ws.send_text(json.dumps(acc_payload))
-            except Exception:
-                stop_event.set()
-                break
-
-            bar_idx += 1
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=0.5)
-            except asyncio.TimeoutError:
-                pass
-
-    emitter_task = asyncio.create_task(_emitter_loop())
-    active_tasks[session_id] = emitter_task
-
-    try:
-        while not stop_event.is_set():
-            frame = await ws.receive()
-            now_mono = time.monotonic()
-            recent_msg_times = [t for t in recent_msg_times if now_mono - t <= 1.0]
-            recent_msg_times.append(now_mono)
-            if len(recent_msg_times) > RATE_LIMIT_PER_SEC:
-                await _send_error(ws, session_id, "RATE_LIMIT_EXCEEDED", "Rate limit exceeded", fatal=False)
-                continue
-
-            if frame.get("type") == "websocket.disconnect":
-                break
-
-            if frame.get("bytes") is not None:
-                parsed = _parse_binary_frame(frame["bytes"])
-                if parsed is None:
-                    await _send_error(ws, session_id, "INVALID_FRAME", "Invalid binary frame header", fatal=False)
-                    continue
-                hdr, payload = parsed
-                if hdr.get("type") != "audio_chunk":
-                    await _send_error(ws, session_id, "INVALID_FRAME", "Expected audio_chunk header", fatal=False)
-                    continue
-                if hdr.get("consent") is not True:
-                    await _send_error(ws, session_id, "CONSENT_REQUIRED", "consent must be true", fatal=False)
-                    continue
-
-                async with state_lock:
-                    sess_consent = state.get("consent") is True
-                    opt_in = bool(hdr.get("contribute_to_training", False)) and bool(state.get("contribute_to_training", False))
-                    ret_days = int(state.get("retention_days", 7))
-                    seq = int(hdr.get("seq", state.get("last_seq", 0) + 1))
-                    state["last_seq"] = seq
-                    pref_style = str(state.get("preferred_style", "auto"))
-
-                if not sess_consent:
-                    await _send_error(ws, session_id, "CONSENT_REQUIRED", "Session consent is false", fatal=False)
-                    continue
-
-                if opt_in:
-                    _persist_optin_audio(session_id, seq, payload, ret_days)
-
-                if REAL_ANALYSIS and analysis_engine is not None and hdr.get("codec", "pcm_s16le") == "pcm_s16le":
-                    t_ana = time.perf_counter()
-                    sr_hdr = int(hdr.get("sample_rate", 48000))
-                    ana_res, st_res = await asyncio.gather(
-                        asyncio.to_thread(analysis_engine.analyze_chunk, payload, sr_hdr),
-                        asyncio.to_thread(analysis_engine.classify_style, payload, pref_style),
-                    )
-                    _record_latency((time.perf_counter() - t_ana) * 1000.0)
-                    async with state_lock:
-                        state["energy"] = ana_res["energy"]
-                        state["bpm"] = ana_res["bpm"]
-                        state["tempo_conf"] = ana_res["tempo_conf"]
-                        state["beat_phase_ms"] = ana_res["beat_phase_ms"]
-                        state["tonic"] = ana_res["tonic"]
-                        state["mode"] = ana_res["mode"]
-                        state["key_conf"] = ana_res["key_conf"]
-                        state["chord"] = ana_res["chord"]
-                        state["chord_conf"] = ana_res["chord_conf"]
-                        state["notes"] = ana_res["notes"]
-                        state["style_label"] = st_res["label"]
-                        state["style_conf"] = st_res["confidence"]
-                    await store.save(session_id, state)
-
-            elif frame.get("text") is not None:
-                try:
-                    obj = json.loads(frame["text"])
-                except Exception:
-                    await _send_error(ws, session_id, "INVALID_JSON", "Malformed JSON", fatal=False)
-                    continue
-                mtype = obj.get("type")
-                if mtype == "session_start":
-                    c_ok = obj.get("consent") is True
-                    async with state_lock:
-                        state["consent"] = c_ok
-                        state["contribute_to_training"] = bool(obj.get("contribute_to_training", False)) and c_ok
-                        state["retention_days"] = max(1, min(MAX_RETENTION_DAYS, int(obj.get("retention_days", 7))))
-                        state["codec"] = str(obj.get("codec", "pcm_s16le"))
-                        state["sample_rate"] = int(obj.get("sample_rate", 48000))
-                        state["channels"] = int(obj.get("channels", 1))
-                        state["preferred_style"] = str(obj.get("preferred_style", "auto"))
-                        state["density"] = float(obj.get("density", 0.7))
-                    await store.save(session_id, state)
-                elif mtype == "resync_request":
-                    async with state_lock:
-                        bpm_now = float(state.get("bpm", 120.0))
-                        t_conf = float(state.get("tempo_conf", 0.0))
-                        phase_now = int(state.get("beat_phase_ms", 0))
-                        last_s = int(state.get("last_seq", 0))
-                    eff_bpm = bpm_now if t_conf >= CONFIDENCE_THRESHOLD else 120.0
-                    beat_ms = 60000.0 / max(40.0, min(240.0, eff_bpm))
-                    bar_ms = beat_ms * 4.0
-                    now_ms = int(time.time() * 1000)
-                    next_b = int(((now_ms // bar_ms) + 1) * bar_ms)
-                    await ws.send_text(json.dumps({
-                        "type": "resync_response",
-                        "session_id": session_id,
-                        "t_ms": now_ms,
-                        "tempo": {"bpm": eff_bpm, "confidence": t_conf if t_conf >= CONFIDENCE_THRESHOLD else 0.0, "beat_phase_ms": phase_now},
-                        "phrase_boundary_at_ms": next_b,
-                        "accepted_seq": last_s,
-                    }))
-                elif mtype == "session_end":
-                    stop_event.set()
-                    break
-                else:
-                    await _send_error(ws, session_id, "UNKNOWN_TYPE", f"Unsupported message type: {mtype}", fatal=False)
-    except WebSocketDisconnect:
-        pass
-    finally:
-        stop_event.set()
-        emitter_task.cancel()
-        try:
-            await emitter_task
-        except asyncio.CancelledError:
-            pass
-        active_tasks.pop(session_id, None)
-        await store.purge(session_id)
-        logger.info("session_purged", extra={"session_id": session_id})
-EOF
-
-          cat <<'EOF' > Source/Config.h
-#pragma once
-#include <JuceHeader.h>
-
-namespace AppRuntimeConfig {
-struct Config {
-    juce::String wssUrl { "wss://localhost:8765/ws/session" };
-    juce::String authToken;
-    bool consentGranted { false };
-    bool contributeToTraining { false };
-    int retentionDays { 7 };
-    bool telemetryOptIn { false };
-    float density { 0.7f };
-};
-
-inline Config loadFromEnvironmentOrDefaults() {
-    Config cfg;
-    auto envUrl = juce::SystemStats::getEnvironmentVariable("AI_LIVE_BAND_WSS_URL", "");
-    if (envUrl.isNotEmpty()) cfg.wssUrl = envUrl.trim();
-    auto envTok = juce::SystemStats::getEnvironmentVariable("AI_LIVE_BAND_TOKEN", "");
-    if (envTok.isNotEmpty()) cfg.authToken = envTok.trim();
-    return cfg;
-}
-} // namespace AppRuntimeConfig
-EOF
-
-          cat <<'EOF' > Source/Arranger.h
-#pragma once
-#include <JuceHeader.h>
-#include <atomic>
-#include <cstdint>
-#include <memory>
-#include <vector>
-
-namespace ix { class WebSocket; }
-
-struct ScheduledMidiNote {
-    int pitch = 60;
-    int64_t onsetMs = 0;
-    int durMs = 200;
-    float velocity = 0.8f;
-};
-
-struct AccompanimentTrack {
-    juce::String instrument;
-    std::vector<ScheduledMidiNote> notes;
-};
-
-struct ScheduledAccompanimentWindow {
-    int64_t validFromMs = 0;
-    int64_t validUntilMs = 0;
-    std::vector<AccompanimentTrack> tracks;
-};
-
-struct MusicalStateMsg {
-    juce::String sessionId;
-    int64_t tMs = 0;
-    double bpm = 120.0;
-    float tempoConf = 0.0f;
-    int beatPhaseMs = 0;
-    juce::String keyTonic = "C";
-    juce::String keyMode = "major";
-    float keyConf = 0.0f;
-    juce::String chordSymbol = "?";
-    float chordConf = 0.0f;
-    juce::String styleLabel = "unknown";
-    float styleConf = 0.0f;
-    float energy = 0.0f;
-    int64_t phraseBoundaryMs = 0;
-};
-
-class Arranger {
-public:
-    enum class ConnState { Offline, Connecting, Connected };
-
-    Arranger();
-    ~Arranger();
-
-    void configure(const juce::String& wssUrl, const juce::String& authToken,
-                   const juce::String& sessionId, bool consent,
-                   bool contributeToTraining, int retentionDays,
-                   const juce::String& preferredStyle, float density, bool telemetryOptIn);
-    void startSession();
-    void setMuted(bool muted);
-    bool isMuted() const { return audioMuted.load(std::memory_order_acquire); }
-    void endSession();
-    void sendAudioChunk(const int16_t* pcmSamples, int numSamples, int64_t tMs);
-    void sendResyncRequest(int64_t tMs, int64_t clientBeatMs, int64_t bufferedUntilMs);
-
-    ConnState getConnState() const { return connState.load(std::memory_order_acquire); }
-    juce::String getLastError() const;
-    bool consumeMusicalState(MusicalStateMsg& out);
-    std::vector<ScheduledAccompanimentWindow> drainAccompaniment();
-
-private:
-    void sendJson(const juce::var& obj);
-    void handleTextMessage(const std::string& text);
-
-    std::unique_ptr<ix::WebSocket> ws;
-    std::atomic<ConnState> connState { ConnState::Offline };
-    std::atomic<bool> active { false };
-    std::atomic<bool> audioMuted { false };
-    std::atomic<int64_t> seqCounter { 0 };
-    std::atomic<int64_t> lastRxSeq { 0 };
-
-    juce::String url;
-    juce::String token;
-    juce::String sid { "00000000-0000-0000-0000-000000000000" };
-    bool consentGranted { false };
-    bool trainOptIn { false };
-    int retentionDays { 7 };
-    juce::String stylePref { "auto" };
-    float mixDensity { 0.7f };
-    bool telemetryOptIn { false };
-
-    mutable juce::CriticalSection lock;
-    juce::String lastError;
-    bool hasMusicalState { false };
-    MusicalStateMsg latestState;
-    std::vector<ScheduledAccompanimentWindow> pendingWindows;
-};
-EOF
-
-          cat <<'EOF' > Source/Arranger.cpp
-#include "Arranger.h"
-#include <ixwebsocket/IXNetSystem.h>
-#include <ixwebsocket/IXWebSocket.h>
-#include <cstring>
-
-namespace {
-bool hasProp(juce::DynamicObject* o, const juce::Identifier& id) {
-    if (!o || !o->hasProperty(id)) return false;
-    const auto v = o->getProperty(id);
-    return !v.isVoid() && !v.isUndefined();
-}
-} // namespace
-
-Arranger::Arranger() {
-    ix::initNetSystem();
-    ws = std::make_unique<ix::WebSocket>();
-}
-
-Arranger::~Arranger() {
-    endSession();
-    ws.reset();
-    ix::uninitNetSystem();
-}
-
-void Arranger::configure(const juce::String& wssUrl, const juce::String& authToken,
-                         const juce::String& sessionId, bool consent,
-                         bool contributeToTraining, int retentionDaysIn,
-                         const juce::String& preferredStyle, float density, bool telemetry) {
-    const juce::ScopedLock sl(lock);
-    url = wssUrl.trim();
-    token = authToken.trim();
-    sid = sessionId.isNotEmpty() ? sessionId : sid;
-    consentGranted = consent;
-    trainOptIn = contributeToTraining && consent;
-    retentionDays = juce::jlimit(1, 30, retentionDaysIn);
-    stylePref = preferredStyle.isNotEmpty() ? preferredStyle : "auto";
-    mixDensity = juce::jlimit(0.0f, 1.0f, density);
-    telemetryOptIn = telemetry;
-}
-
-void Arranger::startSession() {
-    if (!ws) return;
-    bool expected = false;
-    if (!active.compare_exchange_strong(expected, true)) return;
-
-    seqCounter.store(0, std::memory_order_release);
-    audioMuted.store(false, std::memory_order_release);
-    connState.store(ConnState::Connecting, std::memory_order_release);
-
-    ix::WebSocketHttpHeaders headers;
-    if (token.isNotEmpty()) {
-        headers["Authorization"] = ("Bearer " + token).toStdString();
-    }
-    ws->setExtraHeaders(headers);
-    ws->setUrl(url.toStdString());
-    ws->setPingInterval(15);
-    ws->enableAutomaticReconnection();
-    ws->setMinWaitBetweenReconnectionRetries(500);
-    ws->setMaxWaitBetweenReconnectionRetries(4000);
-
-    ws->setOnMessageCallback([this](const ix::WebSocketMessagePtr& msg) {
-        if (!active.load(std::memory_order_acquire)) return;
-        if (msg->type == ix::WebSocketMessageType::Open) {
-            connState.store(ConnState::Connected, std::memory_order_release);
-            juce::var startObj(new juce::DynamicObject());
-            auto* o = startObj.getDynamicObject();
-            o->setProperty("type", "session_start");
-            o->setProperty("session_id", sid);
-            o->setProperty("t_ms", (juce::int64)juce::Time::currentTimeMillis());
-            o->setProperty("consent", consentGranted);
-            o->setProperty("contribute_to_training", trainOptIn);
-            o->setProperty("retention_days", retentionDays);
-            o->setProperty("codec", "pcm_s16le");
-            o->setProperty("sample_rate", 48000);
-            o->setProperty("channels", 1);
-            o->setProperty("preferred_style", stylePref);
-            o->setProperty("density", (double)mixDensity);
-            o->setProperty("telemetry_opt_in", telemetryOptIn);
-            sendJson(startObj);
-            sendResyncRequest((juce::int64)juce::Time::currentTimeMillis(), 0, 0);
-        } else if (msg->type == ix::WebSocketMessageType::Close || msg->type == ix::WebSocketMessageType::Error) {
-            if (active.load(std::memory_order_acquire)) {
-                connState.store(ConnState::Connecting, std::memory_order_release);
-            }
-            const juce::ScopedLock sl(lock);
-            lastError = msg->type == ix::WebSocketMessageType::Error
-                ? juce::String(msg->errorInfo.reason)
-                : juce::String(msg->closeInfo.reason);
-        } else if (msg->type == ix::WebSocketMessageType::Message) {
-            handleTextMessage(msg->str);
-        }
-    });
-
-    ws->start();
-}
-
-void Arranger::setMuted(bool muted) {
-    audioMuted.store(muted, std::memory_order_release);
-}
-
-void Arranger::endSession() {
-    if (!active.exchange(false, std::memory_order_acq_rel)) {
-        connState.store(ConnState::Offline, std::memory_order_release);
-        return;
-    }
-    if (ws && connState.load(std::memory_order_acquire) == ConnState::Connected) {
-        juce::var endObj(new juce::DynamicObject());
-        auto* o = endObj.getDynamicObject();
-        o->setProperty("type", "session_end");
-        o->setProperty("session_id", sid);
-        o->setProperty("t_ms", (juce::int64)juce::Time::currentTimeMillis());
-        o->setProperty("reason", "user_end_confirmed");
-        o->setProperty("purge_requested", true);
-        sendJson(endObj);
-    }
-    if (ws) {
-        ws->disableAutomaticReconnection();
-        ws->stop();
-    }
-    connState.store(ConnState::Offline, std::memory_order_release);
-}
-
-void Arranger::sendAudioChunk(const int16_t* pcmSamples, int numSamples, int64_t tMs) {
-    if (!active.load(std::memory_order_acquire)) return;
-    if (audioMuted.load(std::memory_order_acquire)) return;
-    if (connState.load(std::memory_order_acquire) != ConnState::Connected) return;
-    if (!consentGranted || !pcmSamples || numSamples <= 0 || !ws) return;
-
-    const int64_t seq = seqCounter.fetch_add(1, std::memory_order_acq_rel) + 1;
-    juce::var hdrObj(new juce::DynamicObject());
-    auto* h = hdrObj.getDynamicObject();
-    h->setProperty("type", "audio_chunk");
-    h->setProperty("session_id", sid);
-    h->setProperty("seq", (juce::int64)seq);
-    h->setProperty("t_ms", (juce::int64)tMs);
-    h->setProperty("codec", "pcm_s16le");
-    h->setProperty("sample_rate", 48000);
-    h->setProperty("channels", 1);
-    h->setProperty("consent", true);
-    h->setProperty("contribute_to_training", trainOptIn);
-
-    const std::string hdrJson = juce::JSON::toString(hdrObj, false).toStdString();
-    const uint32_t hdrLen = (uint32_t)hdrJson.size();
-    const size_t pcmBytes = (size_t)numSamples * sizeof(int16_t);
-
-    ix::IXWebSocketSendData packet(4 + hdrJson.size() + pcmBytes);
-    uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());
-    dst[0] = (uint8_t)((hdrLen >> 24) & 0xFF);
-    dst[1] = (uint8_t)((hdrLen >> 16) & 0xFF);
-    dst[2] = (uint8_t)((hdrLen >> 8) & 0xFF);
-    dst[3] = (uint8_t)(hdrLen & 0xFF);
-    std::memcpy(dst + 4, hdrJson.data(), hdrJson.size());
-    std::memcpy(dst + 4 + hdrJson.size(), pcmSamples, pcmBytes);
-    ws->sendBinary(packet);
-}
-
-void Arranger::sendResyncRequest(int64_t tMs, int64_t clientBeatMs, int64_t bufferedUntilMs) {
-    if (!active.load(std::memory_order_acquire) || connState.load(std::memory_order_acquire) != ConnState::Connected) return;
-    juce::var req(new juce::DynamicObject());
-    auto* o = req.getDynamicObject();
-    o->setProperty("type", "resync_request");
-    o->setProperty("session_id", sid);
-    o->setProperty("t_ms", (juce::int64)tMs);
-    o->setProperty("last_seq", (juce::int64)lastRxSeq.load(std::memory_order_acquire));
-    o->setProperty("client_beat_ms", (juce::int64)clientBeatMs);
-    o->setProperty("buffered_until_ms", (juce::int64)bufferedUntilMs);
-    sendJson(req);
-}
-
-void Arranger::sendJson(const juce::var& obj) {
-    if (!ws) return;
-    ws->send(juce::JSON::toString(obj, false).toStdString());
-}
-
-juce::String Arranger::getLastError() const {
-    const juce::ScopedLock sl(lock);
-    return lastError;
-}
-
-bool Arranger::consumeMusicalState(MusicalStateMsg& out) {
-    const juce::ScopedLock sl(lock);
-    if (!hasMusicalState) return false;
-    out = latestState;
-    hasMusicalState = false;
-    return true;
-}
-
-std::vector<ScheduledAccompanimentWindow> Arranger::drainAccompaniment() {
-    const juce::ScopedLock sl(lock);
-    auto out = std::move(pendingWindows);
-    pendingWindows.clear();
-    return out;
-}
-
-void Arranger::handleTextMessage(const std::string& text) {
-    auto parsed = juce::JSON::parse(juce::String::fromUTF8(text.data(), (int)text.size()));
-    auto* obj = parsed.getDynamicObject();
-    if (!obj || !hasProp(obj, "type")) return;
-    const juce::String type = obj->getProperty("type").toString();
-
-    if (type == "musical_state") {
-        MusicalStateMsg m;
-        m.sessionId = hasProp(obj, "session_id") ? obj->getProperty("session_id").toString() : sid;
-        m.tMs = hasProp(obj, "t_ms") ? (int64_t)(juce::int64)obj->getProperty("t_ms") : 0;
-        m.energy = hasProp(obj, "energy") ? (float)(double)obj->getProperty("energy") : 0.0f;
-        m.phraseBoundaryMs = hasProp(obj, "phrase_boundary_at_ms") ? (int64_t)(juce::int64)obj->getProperty("phrase_boundary_at_ms") : 0;
-
-        if (hasProp(obj, "tempo")) {
-            if (auto* t = obj->getProperty("tempo").getDynamicObject()) {
-                m.bpm = hasProp(t, "bpm") ? (double)t->getProperty("bpm") : 120.0;
-                m.tempoConf = hasProp(t, "confidence") ? (float)(double)t->getProperty("confidence") : 0.0f;
-                m.beatPhaseMs = hasProp(t, "beat_phase_ms") ? (int)t->getProperty("beat_phase_ms") : 0;
-            }
-        }
-        if (hasProp(obj, "key")) {
-            if (auto* k = obj->getProperty("key").getDynamicObject()) {
-                m.keyTonic = hasProp(k, "tonic") ? k->getProperty("tonic").toString() : "C";
-                m.keyMode = hasProp(k, "mode") ? k->getProperty("mode").toString() : "major";
-                m.keyConf = hasProp(k, "confidence") ? (float)(double)k->getProperty("confidence") : 0.0f;
-            }
-        }
-        if (hasProp(obj, "chords")) {
-            if (auto* arr = obj->getProperty("chords").getArray()) {
-                if (!arr->isEmpty()) {
-                    if (auto* c0 = arr->getReference(0).getDynamicObject()) {
-                        m.chordSymbol = hasProp(c0, "symbol") ? c0->getProperty("symbol").toString() : "?";
-                        m.chordConf = hasProp(c0, "confidence") ? (float)(double)c0->getProperty("confidence") : 0.0f;
-                    }
-                }
-            }
-        }
-        if (hasProp(obj, "style")) {
-            if (auto* st = obj->getProperty("style").getDynamicObject()) {
-                m.styleLabel = hasProp(st, "label") ? st->getProperty("label").toString() : "unknown";
-                m.styleConf = hasProp(st, "confidence") ? (float)(double)st->getProperty("confidence") : 0.0f;
-            }
-        }
-        const juce::ScopedLock sl(lock);
-        latestState = m;
-        hasMusicalState = true;
-    } else if (type == "accompaniment") {
-        ScheduledAccompanimentWindow win;
-        win.validFromMs = hasProp(obj, "valid_from_ms") ? (int64_t)(juce::int64)obj->getProperty("valid_from_ms") : 0;
-        win.validUntilMs = hasProp(obj, "valid_until_ms") ? (int64_t)(juce::int64)obj->getProperty("valid_until_ms") : 0;
-        if (hasProp(obj, "tracks")) {
-            if (auto* tArr = obj->getProperty("tracks").getArray()) {
-                for (const auto& trVar : *tArr) {
-                    auto* trObj = trVar.getDynamicObject();
-                    if (!trObj) continue;
-                    AccompanimentTrack tr;
-                    tr.instrument = hasProp(trObj, "instrument") ? trObj->getProperty("instrument").toString().toLowerCase() : "chords";
-                    if (hasProp(trObj, "notes")) {
-                        if (auto* nArr = trObj->getProperty("notes").getArray()) {
-                            for (const auto& nVar : *nArr) {
-                                auto* nObj = nVar.getDynamicObject();
-                                if (!nObj) continue;
-                                ScheduledMidiNote n;
-                                n.pitch = hasProp(nObj, "pitch") ? (int)nObj->getProperty("pitch") : 60;
-                                n.onsetMs = hasProp(nObj, "onset_ms") ? (int64_t)(juce::int64)nObj->getProperty("onset_ms") : win.validFromMs;
-                                n.durMs = hasProp(nObj, "dur_ms") ? (int)nObj->getProperty("dur_ms") : 200;
-                                n.velocity = hasProp(nObj, "vel") ? (float)(double)nObj->getProperty("vel") : 0.8f;
-                                tr.notes.push_back(n);
-                            }
-                        }
-                    }
-                    win.tracks.push_back(std::move(tr));
-                }
-            }
-        }
-        const juce::ScopedLock sl(lock);
-        pendingWindows.push_back(std::move(win));
-    } else if (type == "resync_response") {
-        if (hasProp(obj, "accepted_seq")) {
-            lastRxSeq.store((int64_t)(juce::int64)obj->getProperty("accepted_seq"), std::memory_order_release);
-        }
-    } else if (type == "error") {
-        const juce::ScopedLock sl(lock);
-        lastError = hasProp(obj, "message") ? obj->getProperty("message").toString() : juce::String("Server error");
-    }
-}
-EOF
-
-          cat <<'EOF' > Source/Scheduler.h
-#pragma once
-#include <JuceHeader.h>
-#include "Arranger.h"
-#include <atomic>
-#include <cstdint>
-#include <vector>
-
-class SoundFontSynth;
-
-class Scheduler {
-public:
-    Scheduler();
-    void setSampleRate(double sr);
-    void setTempo(double bpm);
-    double getTempo() const { return bpm.load(std::memory_order_acquire); }
-    void applyBeatPhaseCorrectionMs(int phaseMs);
-    void setDensity(float d);
-    float getDensity() const { return density.load(std::memory_order_acquire); }
-    void setTrackMuted(const juce::String& instrument, bool muted);
-    bool isTrackMuted(const juce::String& instrument) const;
-    void startMetronome();
-    void stopMetronome();
-    bool isRunning() const { return running.load(std::memory_order_acquire); }
-    int64_t getClockMs() const { return clockMs.load(std::memory_order_acquire); }
-    int64_t getBufferedUntilMs() const;
-    void enqueueAccompanimentWindows(const std::vector<ScheduledAccompanimentWindow>& wins);
-    void processBlockStereo(float* left, float* right, int numSamples, SoundFontSynth& synth);
-
-private:
-    struct NoteJob {
-        int channel = 0;
-        int pitch = 60;
-        int64_t onsetMs = 0;
-        int64_t offMs = 0;
-        float velocity = 0.8f;
-        bool started = false;
-        bool finished = false;
-    };
-
-    int channelForInstrument(const juce::String& inst) const;
-
-    double sampleRate = 48000.0;
-    std::atomic<bool> running { false };
-    std::atomic<double> bpm { 120.0 };
-    std::atomic<int64_t> clockMs { 0 };
-    std::atomic<float> density { 0.7f };
-    int64_t nextClickMs = 0;
-    int64_t activeClickOffMs = -1;
-    int64_t phaseOffsetMs = 0;
-
-    mutable juce::CriticalSection lock;
-    std::vector<ScheduledAccompanimentWindow> lookaheadBuffer;
-    std::vector<NoteJob> scheduledNotes;
-    bool muteBass = false;
-    bool muteDrums = false;
-    bool muteChords = false;
-};
-EOF
-
-          cat <<'EOF' > Source/Scheduler.cpp
-#include "Scheduler.h"
-#include "SoundFontSynth.h"
-#include <algorithm>
-#include <cmath>
-
-Scheduler::Scheduler() {
-    clockMs.store((juce::int64)juce::Time::currentTimeMillis(), std::memory_order_release);
-}
-
-void Scheduler::setSampleRate(double sr) {
-    sampleRate = juce::jmax(8000.0, sr);
-}
-
-void Scheduler::setTempo(double newBpm) {
-    bpm.store(juce::jlimit(40.0, 240.0, newBpm), std::memory_order_release);
-}
-
-void Scheduler::applyBeatPhaseCorrectionMs(int phaseMs) {
-    const juce::ScopedLock sl(lock);
-    phaseOffsetMs = juce::jlimit(-250, 250, phaseMs);
-}
-
-void Scheduler::setDensity(float d) {
-    density.store(juce::jlimit(0.0f, 1.0f, d), std::memory_order_release);
-}
-
-void Scheduler::setTrackMuted(const juce::String& instrument, bool muted) {
-    const juce::ScopedLock sl(lock);
-    const auto k = instrument.trim().toLowerCase();
-    if (k == "bass") muteBass = muted;
-    else if (k == "drums") muteDrums = muted;
-    else if (k == "chords") muteChords = muted;
-}
-
-bool Scheduler::isTrackMuted(const juce::String& instrument) const {
-    const juce::ScopedLock sl(lock);
-    const auto k = instrument.trim().toLowerCase();
-    if (k == "bass") return muteBass;
-    if (k == "drums") return muteDrums;
-    if (k == "chords") return muteChords;
-    return false;
-}
-
-int Scheduler::channelForInstrument(const juce::String& inst) const {
-    if (inst == "drums") return 9;
-    if (inst == "bass") return 1;
-    return 2;
-}
-
-void Scheduler::startMetronome() {
-    const int64_t now = (int64_t)juce::Time::currentTimeMillis();
-    {
-        const juce::ScopedLock sl(lock);
-        lookaheadBuffer.clear();
-        scheduledNotes.clear();
-        phaseOffsetMs = 0;
-    }
-    clockMs.store(now, std::memory_order_release);
-    nextClickMs = now;
-    activeClickOffMs = -1;
-    running.store(true, std::memory_order_release);
-}
-
-void Scheduler::stopMetronome() {
-    running.store(false, std::memory_order_release);
-    const juce::ScopedLock sl(lock);
-    lookaheadBuffer.clear();
-    scheduledNotes.clear();
-}
-
-int64_t Scheduler::getBufferedUntilMs() const {
-    const juce::ScopedLock sl(lock);
-    int64_t maxUntil = clockMs.load(std::memory_order_acquire);
-    for (const auto& w : lookaheadBuffer) {
-        if (w.validUntilMs > maxUntil) maxUntil = w.validUntilMs;
-    }
-    return maxUntil;
-}
-
-void Scheduler::enqueueAccompanimentWindows(const std::vector<ScheduledAccompanimentWindow>& wins) {
-    if (wins.empty()) return;
-    const double beatMs = 60000.0 / bpm.load(std::memory_order_acquire);
-    const int64_t barMs = (int64_t)(beatMs * 4.0);
-    const int64_t now = clockMs.load(std::memory_order_acquire);
-    const float dens = density.load(std::memory_order_acquire);
-
-    const juce::ScopedLock sl(lock);
-    for (const auto& w : wins) {
-        if (w.validFromMs < now) continue;
-        if (w.validFromMs > now + barMs * 4) continue;
-        lookaheadBuffer.push_back(w);
-        for (const auto& tr : w.tracks) {
-            const int ch = channelForInstrument(tr.instrument);
-            for (size_t i = 0; i < tr.notes.size(); ++i) {
-                const auto& n = tr.notes[i];
-                if (n.onsetMs < w.validFromMs) continue;
-                if (tr.instrument == "drums" && n.pitch == 42 && dens < 0.35f) continue;
-                NoteJob job;
-                job.channel = ch;
-                job.pitch = juce::jlimit(0, 127, n.pitch);
-                job.onsetMs = n.onsetMs;
-                job.offMs = n.onsetMs + juce::jmax(40, n.durMs);
-                job.velocity = juce::jlimit(0.05f, 1.0f, n.velocity * (0.4f + 0.6f * dens));
-                scheduledNotes.push_back(job);
-            }
-        }
-    }
-}
-
-void Scheduler::processBlockStereo(float* left, float* right, int numSamples, SoundFontSynth& synth) {
-    if (!running.load(std::memory_order_acquire)) {
-        if (left) synth.renderSlice(left, right, 0, numSamples);
-        return;
-    }
-    const double blockMs = (double)numSamples * 1000.0 / sampleRate;
-    const double beatMs = 60000.0 / bpm.load(std::memory_order_acquire);
-    const int64_t barMs = (int64_t)(beatMs * 4.0);
-
-    int64_t corr = 0;
-    {
-        const juce::ScopedLock sl(lock);
-        corr = phaseOffsetMs;
-        phaseOffsetMs = 0;
-    }
-
-    const int64_t startMs = clockMs.load(std::memory_order_acquire) + corr;
-    const int64_t endMs = startMs + (int64_t)std::llround(blockMs);
-    clockMs.store(endMs, std::memory_order_release);
-
-    if (activeClickOffMs >= 0 && startMs >= activeClickOffMs) {
-        synth.noteOff(9, 76);
-        activeClickOffMs = -1;
-    }
-    if (startMs >= nextClickMs) {
-        synth.noteOff(9, 76);
-        synth.noteOn(9, 76, 0.55f);
-        activeClickOffMs = nextClickMs + 45;
-        while (nextClickMs <= startMs) {
-            nextClickMs += (int64_t)std::llround(beatMs);
-        }
-    }
-
-    const juce::ScopedLock sl(lock);
-    lookaheadBuffer.erase(
-        std::remove_if(lookaheadBuffer.begin(), lookaheadBuffer.end(),
-                       [startMs](const ScheduledAccompanimentWindow& w) { return w.validUntilMs < startMs; }),
-        lookaheadBuffer.end());
-
-    for (auto& job : scheduledNotes) {
-        if (!job.started && startMs >= job.onsetMs && (startMs - job.onsetMs) < barMs) {
-            bool muted = (job.channel == 1 && muteBass) || (job.channel == 9 && muteDrums) || (job.channel == 2 && muteChords);
-            if (!muted) {
-                synth.noteOn(job.channel, job.pitch, job.velocity);
-            }
-            job.started = true;
-        }
-        if (job.started && !job.finished && startMs >= job.offMs) {
-            synth.noteOff(job.channel, job.pitch);
-            job.finished = true;
-        }
-    }
-    scheduledNotes.erase(
-        std::remove_if(scheduledNotes.begin(), scheduledNotes.end(),
-                       [](const NoteJob& j) { return j.finished; }),
-        scheduledNotes.end());
-
-    if (left) synth.renderSlice(left, right, 0, numSamples);
-}
-EOF
-
-          cat <<'EOF' > Source/MainComponent.h
-#pragma once
-#include <JuceHeader.h>
-#include "Config.h"
-#include "Arranger.h"
-#include "Scheduler.h"
-#include "SoundFontSynth.h"
-#include <atomic>
-#include <cstdint>
-#include <memory>
-#include <vector>
-
-class MainComponent : public juce::Component,
-                      public juce::AudioIODeviceCallback,
-                      private juce::Timer {
-public:
-    MainComponent();
-    ~MainComponent() override;
-
-    void paint(juce::Graphics&) override;
-    void resized() override;
-    void audioDeviceIOCallbackWithContext(const float* const*, int, float* const*, int, int,
-        const juce::AudioIODeviceCallbackContext&) override;
-    void audioDeviceAboutToStart(juce::AudioIODevice*) override;
-    void audioDeviceStopped() override;
-
-private:
-    void timerCallback() override;
-    void grantConsentAndStart();
-    void toggleMute();
-    void handleEndTap();
-    void startAudioCaptureAndPlayback();
-    void stopAudioCaptureAndPlayback();
-    void updateConfidenceUi(const MusicalStateMsg& st);
-    void drawPianoRoll(juce::Graphics& g, juce::Rectangle<int> bounds);
-
-    AppRuntimeConfig::Config cfg;
-    juce::AudioDeviceManager deviceManager;
-    SoundFontSynth synth;
-    Scheduler scheduler;
-    std::unique_ptr<Arranger> arranger;
-
-    juce::String sessionId;
-    std::atomic<bool> micConsent { false };
-    std::atomic<bool> micLive { false };
-    std::atomic<bool> micMuted { false };
-    std::atomic<bool> offlineBannerVisible { false };
-    int64_t lastEndTapMs { 0 };
-    std::vector<int16_t> pcmHopBuffer;
-
-    juce::Label recIndicatorLabel;
-    juce::Label statusBannerLabel;
-    juce::Label stateSummaryLabel;
-    juce::Label styleLabel;
-    juce::Label chordLabel;
-    juce::Label keyTempoLabel;
-    juce::Label telemetryLabel;
-    juce::Label attributionLabel;
-
-    juce::TextButton consentButton { "I Consent — Enable Mic" };
-    juce::TextButton muteButton { "MUTE" };
-    juce::TextButton endButton { "END (Tap 2x)" };
-    juce::TextButton deleteSessionButton { "Delete Session Data" };
-    juce::TextButton muteBassBtn { "Bass" };
-    juce::TextButton muteDrumsBtn { "Drums" };
-    juce::TextButton muteChordsBtn { "Chords" };
-
-    juce::ComboBox styleCombo;
-    juce::Slider densitySlider;
-    juce::ToggleButton trainOptInToggle { "Contribute to training (encrypted)" };
-    juce::Slider retentionSlider;
-    juce::ToggleButton telemetryToggle { "Anonymized telemetry" };
-
-    double p50LatencyMs { 0.0 };
-    double p95LatencyMs { 0.0 };
-    int chordCorrectCount { 0 };
-    int styleOverrideCount { 0 };
-    int activeDisplayPitch { 60 };
-};
-EOF
-
-          cat <<'EOF' > Source/MainComponent.cpp
-#include "MainComponent.h"
-#include <cmath>
-
-MainComponent::MainComponent() {
-    cfg = AppRuntimeConfig::loadFromEnvironmentOrDefaults();
-    sessionId = juce::Uuid().toString();
-    micConsent.store(cfg.consentGranted, std::memory_order_release);
-
-    recIndicatorLabel.setText("MIC OFF (CONSENT REQUIRED)", juce::dontSendNotification);
-    recIndicatorLabel.setColour(juce::Label::textColourId, juce::Colours::orange);
-    recIndicatorLabel.setJustificationType(juce::Justification::centred);
-    addAndMakeVisible(recIndicatorLabel);
-
-    statusBannerLabel.setText("Ready", juce::dontSendNotification);
-    statusBannerLabel.setColour(juce::Label::textColourId, juce::Colours::cyan);
-    statusBannerLabel.setJustificationType(juce::Justification::centred);
-    addAndMakeVisible(statusBannerLabel);
-
-    stateSummaryLabel.setText("Grid: 120.0 BPM | Key: C major (?)", juce::dontSendNotification);
-    stateSummaryLabel.setColour(juce::Label::textColourId, juce::Colours::white);
-    addAndMakeVisible(stateSummaryLabel);
-
-    styleLabel.setText("Style: unknown", juce::dontSendNotification);
-    styleLabel.setColour(juce::Label::textColourId, juce::Colours::lightgrey);
-    addAndMakeVisible(styleLabel);
-
-    chordLabel.setText("Chord: ?", juce::dontSendNotification);
-    chordLabel.setColour(juce::Label::textColourId, juce::Colours::lightgreen);
-    addAndMakeVisible(chordLabel);
-
-    keyTempoLabel.setText("Tempo: 120.0 (0%)", juce::dontSendNotification);
-    keyTempoLabel.setColour(juce::Label::textColourId, juce::Colours::lightblue);
-    addAndMakeVisible(keyTempoLabel);
-
-    telemetryLabel.setText("Telemetry off", juce::dontSendNotification);
-    telemetryLabel.setColour(juce::Label::textColourId, juce::Colours::grey);
-    addAndMakeVisible(telemetryLabel);
-
-    attributionLabel.setText("Credits: JUCE (GPL/Comm), TinySoundFont (MIT), GeneralUser-GS / SF2, librosa (ISC), onnxruntime (MIT)",
-                               juce::dontSendNotification);
-    attributionLabel.setColour(juce::Label::textColourId, juce::Colours::grey);
-    addAndMakeVisible(attributionLabel);
-
-    consentButton.onClick = [this] { grantConsentAndStart(); };
-    addAndMakeVisible(consentButton);
-
-    muteButton.setEnabled(false);
-    muteButton.onClick = [this] { toggleMute(); };
-    addAndMakeVisible(muteButton);
-
-    endButton.setEnabled(false);
-    endButton.onClick = [this] { handleEndTap(); };
-    addAndMakeVisible(endButton);
-
-    deleteSessionButton.onClick = [this] {
-        if (arranger) arranger->endSession();
-        stopAudioCaptureAndPlayback();
-        statusBannerLabel.setText("Session data deleted", juce::dontSendNotification);
-    };
-    addAndMakeVisible(deleteSessionButton);
-
-    for (auto* b : { &muteBassBtn, &muteDrumsBtn, &muteChordsBtn }) {
-        b->setClickingTogglesState(true);
-        addAndMakeVisible(b);
-    }
-    muteBassBtn.onClick = [this] { scheduler.setTrackMuted("bass", muteBassBtn.getToggleState()); };
-    muteDrumsBtn.onClick = [this] { scheduler.setTrackMuted("drums", muteDrumsBtn.getToggleState()); };
-    muteChordsBtn.onClick = [this] { scheduler.setTrackMuted("chords", muteChordsBtn.getToggleState()); };
-
-    styleCombo.addItem("auto", 1);
-    styleCombo.addItem("unknown", 2);
-    styleCombo.addItem("afrobeat", 3);
-    styleCombo.addItem("pop", 4);
-    styleCombo.addItem("ballad", 5);
-    styleCombo.setSelectedId(1, juce::dontSendNotification);
-    styleCombo.onChange = [this] { ++styleOverrideCount; };
-    addAndMakeVisible(styleCombo);
-
-    densitySlider.setRange(0.0, 1.0, 0.05);
-    densitySlider.setValue((double)cfg.density, juce::dontSendNotification);
-    densitySlider.onValueChange = [this] { scheduler.setDensity((float)densitySlider.getValue()); };
-    addAndMakeVisible(densitySlider);
-
-    trainOptInToggle.setToggleState(cfg.contributeToTraining, juce::dontSendNotification);
-    addAndMakeVisible(trainOptInToggle);
-
-    retentionSlider.setRange(1.0, 30.0, 1.0);
-    retentionSlider.setValue((double)cfg.retentionDays, juce::dontSendNotification);
-    addAndMakeVisible(retentionSlider);
-
-    telemetryToggle.setToggleState(cfg.telemetryOptIn, juce::dontSendNotification);
-    addAndMakeVisible(telemetryToggle);
-
-    setSize(760, 960);
-    startTimerHz(25);
-}
-
-MainComponent::~MainComponent() {
-    stopTimer();
-    if (arranger) arranger->endSession();
-    stopAudioCaptureAndPlayback();
-}
-
-void MainComponent::grantConsentAndStart() {
-    if (!juce::RuntimePermissions::isGranted(juce::RuntimePermissions::recordAudio)) {
-        juce::RuntimePermissions::request(juce::RuntimePermissions::recordAudio,
-            [this](bool granted) {
-                if (!granted) {
-                    statusBannerLabel.setText("Microphone permission denied", juce::dontSendNotification);
-                    return;
-                }
-                micConsent.store(true, std::memory_order_release);
-                startAudioCaptureAndPlayback();
-            });
-        return;
-    }
-    micConsent.store(true, std::memory_order_release);
-    startAudioCaptureAndPlayback();
-}
-
-void MainComponent::toggleMute() {
-    const bool nextMute = !micMuted.load(std::memory_order_acquire);
-    micMuted.store(nextMute, std::memory_order_release);
-    if (arranger) arranger->setMuted(nextMute);
-    muteButton.setButtonText(nextMute ? "UNMUTE" : "MUTE");
-    if (micLive.load(std::memory_order_acquire)) {
-        recIndicatorLabel.setText(nextMute ? "SESSION LIVE — AUDIO MUTED" : "LIVE RECORDING (STREAMING)",
+          python3 - <<'PY'
+          import base64
+          import os
+          import py_compile
+          import json
+
+          FILES = {
+              "MESSAGE_CONTRACT.md": """
+          # AI Live Band — Frozen WebSocket Message Contract
+
+          Transport: `wss://` (TLS required in production; no secrets in app binary).
+          Endpoint: `/ws/session`
+          Field names are frozen. Do not rename any field.
+
+          ## 1. Binary Audio Frame (Client -> Server, 20 ms Hop)
+          `[4 bytes BE uint32 header_len][N bytes UTF-8 JSON header][M bytes PCM s16le 48kHz mono 20ms payload]`
+
+          Header JSON:
+          `{"type":"audio_chunk","session_id":"uuid","seq":1042,"t_ms":20840,"codec":"pcm_s16le","sample_rate":48000,"channels":1,"consent":true,"contribute_to_training":false}`
+
+          ## 2. Server -> Client `musical_state` (Text JSON)
+          `{"type":"musical_state","session_id":"uuid","t_ms":21000,"tempo":{"bpm":120.0,"confidence":0.0,"beat_phase_ms":0},"key":{"tonic":"C","mode":"major","confidence":0.0},"chords":[{"bar":0,"beat":1,"symbol":"?","confidence":0.0}],"style":{"label":"unknown","confidence":0.0,"fallback":"unknown"},"energy":0.0,"phrase_boundary_at_ms":22000,"notes":[{"pitch":60,"onset_ms":20980,"dur_ms":240,"vel":0.71}]}`
+
+          ## 3. Server -> Client `accompaniment` (Text JSON)
+          `{"type":"accompaniment","session_id":"uuid","format":"midi_events","valid_from_ms":22000,"valid_until_ms":24000,"tracks":[{"instrument":"bass","notes":[{"pitch":36,"onset_ms":22000,"dur_ms":450,"vel":0.8}]},{"instrument":"drums","notes":[{"pitch":36,"onset_ms":22000,"dur_ms":120,"vel":0.9}]}]}`
+
+          ## 4. Control Messages (Text JSON)
+          - `session_start`
+          - `session_end`
+          - `resync_request`
+          - `resync_response`
+          - `error`
+          """,
+              "server/requirements.txt": """
+          fastapi>=0.115.0
+          uvicorn[standard]>=0.30.0
+          redis>=5.0.0
+          pyjwt>=2.9.0
+          cryptography>=43.0.0
+          numpy>=1.26.0
+          librosa>=0.10.2
+          onnxruntime>=1.19.0
+          """,
+              "server/app.py": """
+          from __future__ import annotations
+
+          import asyncio
+          import base64
+          import hashlib
+          import json
+          import logging
+          import os
+          import struct
+          import time
+          import uuid
+          from typing import Any, Callable, Dict, List, Optional
+
+          from cryptography.fernet import Fernet
+          from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+          import jwt
+          import numpy as np
+
+          try:
+              import redis.asyncio as aioredis
+          except Exception:
+              aioredis = None
+
+          try:
+              import librosa
+          except Exception:
+              librosa = None
+
+          try:
+              import onnxruntime as ort
+          except Exception:
+              ort = None
+
+
+          def _env_bool(name: str, default: bool = False) -> bool:
+              raw = os.getenv(name)
+              if raw is None:
+                  return default
+              return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+          APP_VERSION = os.getenv("APP_VERSION", "0.5.0")
+          REAL_ANALYSIS = _env_bool("REAL_ANALYSIS", False)
+          MODELS_DIR = os.getenv("MODELS_DIR", "./models")
+          REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+          REDIS_FALLBACK_MEMORY = _env_bool("REDIS_FALLBACK_MEMORY", True)
+          SESSION_TTL_SEC = int(os.getenv("SESSION_TTL_SEC", "3600"))
+          MAX_CONCURRENT_SESSIONS = int(os.getenv("MAX_CONCURRENT_SESSIONS", "64"))
+          RATE_LIMIT_PER_SEC = int(os.getenv("RATE_LIMIT_PER_SEC", "150"))
+          DEV_AUTH_ALLOW_ANON = _env_bool("DEV_AUTH_ALLOW_ANON", False)
+          JWT_SECRET = os.getenv("JWT_SECRET", "")
+          JWT_PUBLIC_KEY = os.getenv("JWT_PUBLIC_KEY", "")
+          DEVICE_TOKENS = {t.strip() for t in os.getenv("DEVICE_TOKENS", "").split(",") if t.strip()}
+          OPTIN_DATA_DIR = os.getenv("OPTIN_DATA_DIR", "./data/training_optin")
+          OPTIN_FERNET_KEY = os.getenv("OPTIN_FERNET_KEY", "")
+          MAX_RETENTION_DAYS = 30
+          CONFIDENCE_THRESHOLD = 0.50
+
+
+          class JsonLogFormatter(logging.Formatter):
+              def format(self, record: logging.LogRecord) -> str:
+                  body: Dict[str, Any] = {
+                      "ts_ms": int(time.time() * 1000),
+                      "level": record.levelname,
+                      "event": record.getMessage(),
+                  }
+                  for attr in ("session_id", "latency_ms", "p50_ms", "p95_ms", "code"):
+                      if hasattr(record, attr):
+                          body[attr] = getattr(record, attr)
+                  return json.dumps(body)
+
+
+          logger = logging.getLogger("ai_live_band.server")
+          logger.setLevel(logging.INFO)
+          _sh = logging.StreamHandler()
+          _sh.setFormatter(JsonLogFormatter())
+          logger.handlers = [_sh]
+
+
+          class EphemeralSessionStore:
+              def __init__(self) -> None:
+                  self._mem: Dict[str, Dict[str, Any]] = {}
+                  self._redis = None
+
+              async def connect(self) -> None:
+                  if aioredis is not None:
+                      try:
+                          self._redis = aioredis.from_url(REDIS_URL, decode_responses=True)
+                          await self._redis.ping()
+                          return
+                      except Exception:
+                          self._redis = None
+                  if not REDIS_FALLBACK_MEMORY:
+                      raise RuntimeError("Redis unavailable and REDIS_FALLBACK_MEMORY is disabled")
+
+              async def close(self) -> None:
+                  if self._redis is not None:
+                      await self._redis.aclose()
+
+              async def save(self, session_id: str, state: Dict[str, Any]) -> None:
+                  record = dict(state)
+                  record["_expires_at"] = time.time() + SESSION_TTL_SEC
+                  if self._redis is not None:
+                      await self._redis.setex(f"alb:sess:{session_id}", SESSION_TTL_SEC, json.dumps(record))
+                  else:
+                      self._mem[session_id] = record
+
+              async def purge(self, session_id: str) -> None:
+                  if self._redis is not None:
+                      await self._redis.delete(f"alb:sess:{session_id}")
+                  self._mem.pop(session_id, None)
+                  safe_id = os.path.basename(session_id)
+                  opt_dir = os.path.join(OPTIN_DATA_DIR, safe_id)
+                  if os.path.isdir(opt_dir):
+                      for fname in os.listdir(opt_dir):
+                          try:
+                              os.remove(os.path.join(opt_dir, fname))
+                          except OSError:
+                              pass
+                      try:
+                          os.rmdir(opt_dir)
+                      except OSError:
+                          pass
+
+
+          StyleClassifierFn = Callable[[np.ndarray, str], Dict[str, Any]]
+
+
+          def default_style_classifier(samples: np.ndarray, preferred_style: str) -> Dict[str, Any]:
+              return {"label": "unknown", "confidence": 0.0, "fallback": "unknown"}
+
+
+          class RealAnalysisEngine:
+              def __init__(self, models_dir: str, style_fn: Optional[StyleClassifierFn] = None) -> None:
+                  self.models_dir = models_dir
+                  self.style_fn = style_fn or default_style_classifier
+                  self.basic_pitch_session = None
+                  if ort is not None:
+                      model_path = os.path.join(models_dir, "basic_pitch.onnx")
+                      if os.path.isfile(model_path):
+                          self.basic_pitch_session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+
+              def analyze_chunk(self, pcm_bytes: bytes, sample_rate: int = 48000) -> Dict[str, Any]:
+                  if not pcm_bytes:
+                      return {
+                          "energy": 0.0,
+                          "bpm": 120.0,
+                          "tempo_conf": 0.0,
+                          "beat_phase_ms": 0,
+                          "tonic": "C",
+                          "mode": "major",
+                          "key_conf": 0.0,
+                          "chord": "?",
+                          "chord_conf": 0.0,
+                          "notes": [],
+                      }
+                  samples = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0
+                  rms = float(np.sqrt(np.mean(np.square(samples)))) if samples.size > 0 else 0.0
+                  energy = float(np.clip(rms * 4.0, 0.0, 1.0))
+
+                  bpm = 120.0
+                  tempo_conf = 0.0
+                  tonic = "C"
+                  mode = "major"
+                  key_conf = 0.0
+                  chord = "?"
+                  chord_conf = 0.0
+
+                  if librosa is not None and samples.size >= int(sample_rate * 0.25):
+                      onset_env = librosa.onset.onset_strength(y=samples, sr=sample_rate)
+                      if onset_env.size > 0:
+                          est = librosa.feature.tempo(onset_envelope=onset_env, sr=sample_rate)
+                          if len(est) > 0 and 40.0 <= float(est[0]) <= 240.0:
+                              bpm = round(float(est[0]), 2)
+                              tempo_conf = 0.65 if energy > 0.08 else 0.25
+                      chroma = librosa.feature.chroma_cqt(y=samples, sr=sample_rate)
+                      if chroma.size > 0:
+                          mean_c = np.mean(chroma, axis=1)
+                          idx = int(np.argmax(mean_c))
+                          names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+                          tonic = names[idx % 12]
+                          key_conf = 0.60 if energy > 0.08 else 0.20
+                          chord = tonic
+                          chord_conf = key_conf
+
+                  if tempo_conf < CONFIDENCE_THRESHOLD:
+                      bpm = 120.0
+                      tempo_conf = 0.0
+                  if key_conf < CONFIDENCE_THRESHOLD:
+                      tonic = "C"
+                      mode = "major"
+                      key_conf = 0.0
+                  if chord_conf < CONFIDENCE_THRESHOLD:
+                      chord = "?"
+                      chord_conf = 0.0
+
+                  notes: List[Dict[str, Any]] = []
+                  if self.basic_pitch_session is not None and samples.size >= 960:
+                      inp = self.basic_pitch_session.get_inputs()[0]
+                      shape = [d if isinstance(d, int) and d > 0 else 1 for d in inp.shape]
+                      arr = np.resize(samples, int(np.prod(shape))).reshape(shape).astype(np.float32)
+                      _ = self.basic_pitch_session.run(None, {inp.name: arr})
+
+                  return {
+                      "energy": round(energy, 3),
+                      "bpm": bpm,
+                      "tempo_conf": tempo_conf,
+                      "beat_phase_ms": 0,
+                      "tonic": tonic,
+                      "mode": mode,
+                      "key_conf": key_conf,
+                      "chord": chord,
+                      "chord_conf": chord_conf,
+                      "notes": notes,
+                  }
+
+              def classify_style(self, pcm_bytes: bytes, preferred_style: str) -> Dict[str, Any]:
+                  samples = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0 if pcm_bytes else np.zeros(0, dtype=np.float32)
+                  out = self.style_fn(samples, preferred_style)
+                  conf = float(out.get("confidence", 0.0))
+                  label = str(out.get("label", "unknown"))
+                  if conf < CONFIDENCE_THRESHOLD or not label:
+                      return {"label": "unknown", "confidence": 0.0, "fallback": "unknown"}
+                  return {"label": label, "confidence": round(conf, 2), "fallback": "unknown"}
+
+
+          app = FastAPI(title="AI Live Band Server", version=APP_VERSION)
+          store = EphemeralSessionStore()
+          active_tasks: Dict[str, asyncio.Task] = {}
+          analysis_engine: Optional[RealAnalysisEngine] = None
+          fernet: Optional[Fernet] = None
+
+
+          def _build_fernet() -> Optional[Fernet]:
+              if not OPTIN_FERNET_KEY:
+                  return None
+              raw = OPTIN_FERNET_KEY.encode("utf-8")
+              if len(raw) != 44:
+                  raw = base64.urlsafe_b64encode(hashlib.sha256(raw).digest())
+              return Fernet(raw)
+
+
+          @app.on_event("startup")
+          async def on_startup() -> None:
+              global analysis_engine, fernet
+              await store.connect()
+              fernet = _build_fernet()
+              if REAL_ANALYSIS:
+                  analysis_engine = RealAnalysisEngine(MODELS_DIR)
+              logger.info("server_started")
+
+
+          @app.on_event("shutdown")
+          async def on_shutdown() -> None:
+              await store.close()
+
+
+          @app.get("/health")
+          async def health() -> Dict[str, Any]:
+              return {
+                  "status": "ok",
+                  "real_analysis": REAL_ANALYSIS,
+                  "active_sessions": len(active_tasks),
+              }
+
+
+          @app.get("/version")
+          async def version() -> Dict[str, Any]:
+              return {
+                  "version": APP_VERSION,
+                  "real_analysis": REAL_ANALYSIS,
+                  "models_dir": MODELS_DIR,
+              }
+
+
+          def _authorized(token: str) -> bool:
+              if DEV_AUTH_ALLOW_ANON and not JWT_SECRET and not JWT_PUBLIC_KEY and not DEVICE_TOKENS:
+                  return True
+              if not token:
+                  return False
+              if token in DEVICE_TOKENS:
+                  return True
+              if JWT_PUBLIC_KEY:
+                  try:
+                      jwt.decode(token, JWT_PUBLIC_KEY, algorithms=["RS256"])
+                      return True
+                  except Exception:
+                      return False
+              if JWT_SECRET:
+                  try:
+                      jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+                      return True
+                  except Exception:
+                      return False
+              return False
+
+
+          def _parse_binary_frame(raw: bytes) -> Optional[tuple[Dict[str, Any], bytes]]:
+              if len(raw) < 4:
+                  return None
+              hlen = struct.unpack(">I", raw[:4])[0]
+              if hlen <= 0 or 4 + hlen > len(raw):
+                  return None
+              try:
+                  header = json.loads(raw[4:4 + hlen].decode("utf-8"))
+              except Exception:
+                  return None
+              return header, raw[4 + hlen:]
+
+
+          def _persist_optin_audio(session_id: str, seq: int, payload: bytes, retention_days: int) -> None:
+              if fernet is None or not payload:
+                  return
+              clamped_days = max(1, min(MAX_RETENTION_DAYS, retention_days))
+              safe_id = os.path.basename(session_id)
+              folder = os.path.join(OPTIN_DATA_DIR, safe_id)
+              os.makedirs(folder, exist_ok=True)
+              envelope = json.dumps({
+                  "seq": seq,
+                  "retention_days": clamped_days,
+                  "expires_at_ms": int(time.time() * 1000) + clamped_days * 86400 * 1000,
+              }).encode("utf-8") + b"\\n" + base64.b64encode(payload)
+              encrypted = fernet.encrypt(envelope)
+              with open(os.path.join(folder, f"chunk_{seq:010d}.enc"), "wb") as fh:
+                  fh.write(encrypted)
+
+
+          async def _send_error(ws: WebSocket, session_id: str, code: str, message: str, fatal: bool = False) -> None:
+              logger.warning("ws_error", extra={"session_id": session_id, "code": code})
+              await ws.send_text(json.dumps({
+                  "type": "error",
+                  "session_id": session_id,
+                  "t_ms": int(time.time() * 1000),
+                  "code": code,
+                  "message": message,
+                  "fatal": fatal,
+              }))
+
+
+          def _build_bar_accompaniment(
+              bar_idx: int,
+              valid_from_ms: int,
+              valid_until_ms: int,
+              bpm: float,
+              tonic: str,
+              mode: str,
+              confident: bool,
+              density: float,
+          ) -> List[Dict[str, Any]]:
+              beat_ms = 60000.0 / max(40.0, min(240.0, bpm))
+              roots_cycle = [36, 43, 33, 41]
+              triads_cycle = [
+                  [60, 64, 67],
+                  [55, 59, 62],
+                  [57, 60, 64],
+                  [53, 57, 60],
+              ]
+              if confident:
+                  tonic_semitone = {"C": 0, "C#": 1, "D": 2, "D#": 3, "E": 4, "F": 5,
+                                    "F#": 6, "G": 7, "G#": 8, "A": 9, "A#": 10, "B": 11}.get(tonic, 0)
+                  root_base = 36 + tonic_semitone
+                  third_semi = 3 if mode == "minor" else 4
+                  roots_cycle = [root_base, root_base + 7, root_base + 9, root_base + 5]
+                  triads_cycle = [
+                      [root_base + 24, root_base + 24 + third_semi, root_base + 31],
+                      [root_base + 31, root_base + 35, root_base + 38],
+                      [root_base + 33, root_base + 36, root_base + 40],
+                      [root_base + 29, root_base + 33, root_base + 36],
+                  ]
+
+              slot = bar_idx % 4
+              root_note = roots_cycle[slot]
+              chord_notes = triads_cycle[slot]
+
+              bass_notes = [
+                  {"pitch": root_note, "onset_ms": valid_from_ms, "dur_ms": int(beat_ms * 1.8), "vel": 0.8},
+                  {"pitch": root_note, "onset_ms": int(valid_from_ms + 2 * beat_ms), "dur_ms": int(beat_ms * 1.8), "vel": 0.78},
+              ]
+              drum_notes = [
+                  {"pitch": 36, "onset_ms": valid_from_ms, "dur_ms": 120, "vel": 0.9},
+                  {"pitch": 38, "onset_ms": int(valid_from_ms + beat_ms), "dur_ms": 120, "vel": 0.85},
+                  {"pitch": 36, "onset_ms": int(valid_from_ms + 2 * beat_ms), "dur_ms": 120, "vel": 0.9},
+                  {"pitch": 38, "onset_ms": int(valid_from_ms + 3 * beat_ms), "dur_ms": 120, "vel": 0.85},
+              ]
+              if density >= 0.35:
+                  for b in range(4):
+                      drum_notes.append({"pitch": 42, "onset_ms": int(valid_from_ms + b * beat_ms), "dur_ms": 80, "vel": 0.55})
+
+              chords_out = [
+                  {"pitch": n, "onset_ms": valid_from_ms, "dur_ms": int(beat_ms * 3.8), "vel": 0.65}
+                  for n in chord_notes
+              ]
+              return [
+                  {"instrument": "bass", "notes": bass_notes},
+                  {"instrument": "drums", "notes": drum_notes},
+                  {"instrument": "chords", "notes": chords_out},
+              ]
+
+
+          @app.websocket("/ws/session")
+          async def websocket_session(ws: WebSocket) -> None:
+              auth_hdr = ws.headers.get("authorization", "")
+              token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ws.query_params.get("token", "")
+              if not _authorized(token):
+                  await ws.close(code=4401)
+                  return
+
+              if len(active_tasks) >= MAX_CONCURRENT_SESSIONS:
+                  await ws.close(code=4429)
+                  return
+
+              await ws.accept()
+              session_id = str(uuid.uuid4())
+              state: Dict[str, Any] = {
+                  "session_id": session_id,
+                  "consent": False,
+                  "contribute_to_training": False,
+                  "retention_days": 7,
+                  "codec": "pcm_s16le",
+                  "sample_rate": 48000,
+                  "channels": 1,
+                  "preferred_style": "auto",
+                  "density": 0.7,
+                  "last_seq": 0,
+                  "bpm": 120.0,
+                  "tempo_conf": 0.0,
+                  "beat_phase_ms": 0,
+                  "tonic": "C",
+                  "mode": "major",
+                  "key_conf": 0.0,
+                  "chord": "?",
+                  "chord_conf": 0.0,
+                  "style_label": "unknown",
+                  "style_conf": 0.0,
+                  "energy": 0.0,
+                  "notes": [],
+              }
+              await store.save(session_id, state)
+
+              stop_event = asyncio.Event()
+              state_lock = asyncio.Lock()
+              latencies: List[float] = []
+              recent_msg_times: List[float] = []
+
+              def _record_latency(ms: float) -> None:
+                  latencies.append(ms)
+                  if len(latencies) > 256:
+                      del latencies[:-256]
+                  if len(latencies) >= 10:
+                      ordered = sorted(latencies)
+                      p50 = ordered[len(ordered) // 2]
+                      p95 = ordered[int(len(ordered) * 0.95)]
+                      logger.info("latency_histogram", extra={
+                          "session_id": session_id,
+                          "latency_ms": round(ms, 2),
+                          "p50_ms": round(p50, 2),
+                          "p95_ms": round(p95, 2),
+                      })
+
+              async def _emitter_loop() -> None:
+                  bar_idx = 0
+                  while not stop_event.is_set():
+                      t_start = time.perf_counter()
+                      now_ms = int(time.time() * 1000)
+
+                      async with state_lock:
+                          bpm = float(state.get("bpm", 120.0))
+                          tempo_conf = float(state.get("tempo_conf", 0.0))
+                          beat_phase_ms = int(state.get("beat_phase_ms", 0))
+                          tonic = str(state.get("tonic", "C"))
+                          mode = str(state.get("mode", "major"))
+                          key_conf = float(state.get("key_conf", 0.0))
+                          chord_sym = str(state.get("chord", "?"))
+                          chord_conf = float(state.get("chord_conf", 0.0))
+                          style_label = str(state.get("style_label", "unknown"))
+                          style_conf = float(state.get("style_conf", 0.0))
+                          energy = float(state.get("energy", 0.0))
+                          density = float(state.get("density", 0.7))
+                          notes_snap = list(state.get("notes", []))
+
+                      use_bpm = bpm if tempo_conf >= CONFIDENCE_THRESHOLD else 120.0
+                      use_tempo_conf = tempo_conf if tempo_conf >= CONFIDENCE_THRESHOLD else 0.0
+                      use_tonic = tonic if key_conf >= CONFIDENCE_THRESHOLD else "C"
+                      use_mode = mode if key_conf >= CONFIDENCE_THRESHOLD else "major"
+                      use_key_conf = key_conf if key_conf >= CONFIDENCE_THRESHOLD else 0.0
+                      use_chord = chord_sym if chord_conf >= CONFIDENCE_THRESHOLD else "?"
+                      use_chord_conf = chord_conf if chord_conf >= CONFIDENCE_THRESHOLD else 0.0
+                      use_style = style_label if style_conf >= CONFIDENCE_THRESHOLD else "unknown"
+                      use_style_conf = style_conf if style_conf >= CONFIDENCE_THRESHOLD else 0.0
+
+                      beat_ms = 60000.0 / max(40.0, min(240.0, use_bpm))
+                      bar_ms = beat_ms * 4.0
+                      min_lead_ms = max(400.0, beat_ms)
+
+                      target_bar = int((now_ms + min_lead_ms) // bar_ms) + 1
+                      valid_from_ms = int(target_bar * bar_ms)
+                      valid_until_ms = int(valid_from_ms + bar_ms)
+
+                      elapsed_check_ms = (time.perf_counter() - t_start) * 1000.0
+                      if (valid_from_ms - int(time.time() * 1000)) < min_lead_ms:
+                          target_bar += 1
+                          valid_from_ms = int(target_bar * bar_ms)
+                          valid_until_ms = int(valid_from_ms + bar_ms)
+
+                      confident_grid = (use_tempo_conf >= CONFIDENCE_THRESHOLD) and (use_key_conf >= CONFIDENCE_THRESHOLD)
+                      tracks = _build_bar_accompaniment(
+                          bar_idx=bar_idx,
+                          valid_from_ms=valid_from_ms,
+                          valid_until_ms=valid_until_ms,
+                          bpm=use_bpm,
+                          tonic=use_tonic,
+                          mode=use_mode,
+                          confident=confident_grid,
+                          density=density,
+                      )
+                      state_payload = {
+                          "type": "musical_state",
+                          "session_id": session_id,
+                          "t_ms": now_ms,
+                          "tempo": {"bpm": use_bpm, "confidence": use_tempo_conf, "beat_phase_ms": beat_phase_ms},
+                          "key": {"tonic": use_tonic, "mode": use_mode, "confidence": use_key_conf},
+                          "chords": [{"bar": bar_idx, "beat": 1, "symbol": use_chord, "confidence": use_chord_conf}],
+                          "style": {"label": use_style, "confidence": use_style_conf, "fallback": "unknown"},
+                          "energy": energy,
+                          "phrase_boundary_at_ms": valid_from_ms,
+                          "notes": notes_snap,
+                      }
+                      acc_payload = {
+                          "type": "accompaniment",
+                          "session_id": session_id,
+                          "format": "midi_events",
+                          "valid_from_ms": valid_from_ms,
+                          "valid_until_ms": valid_until_ms,
+                          "tracks": tracks,
+                      }
+
+                      _record_latency((time.perf_counter() - t_start) * 1000.0 + elapsed_check_ms)
+                      try:
+                          await ws.send_text(json.dumps(state_payload))
+                          await ws.send_text(json.dumps(acc_payload))
+                      except Exception:
+                          stop_event.set()
+                          break
+
+                      bar_idx += 1
+                      try:
+                          await asyncio.wait_for(stop_event.wait(), timeout=0.5)
+                      except asyncio.TimeoutError:
+                          pass
+
+              emitter_task = asyncio.create_task(_emitter_loop())
+              active_tasks[session_id] = emitter_task
+
+              try:
+                  while not stop_event.is_set():
+                      frame = await ws.receive()
+                      now_mono = time.monotonic()
+                      recent_msg_times = [t for t in recent_msg_times if now_mono - t <= 1.0]
+                      recent_msg_times.append(now_mono)
+                      if len(recent_msg_times) > RATE_LIMIT_PER_SEC:
+                          await _send_error(ws, session_id, "RATE_LIMIT_EXCEEDED", "Rate limit exceeded", fatal=False)
+                          continue
+
+                      if frame.get("type") == "websocket.disconnect":
+                          break
+
+                      if frame.get("bytes") is not None:
+                          parsed = _parse_binary_frame(frame["bytes"])
+                          if parsed is None:
+                              await _send_error(ws, session_id, "INVALID_FRAME", "Invalid binary frame header", fatal=False)
+                              continue
+                          hdr, payload = parsed
+                          if hdr.get("type") != "audio_chunk":
+                              await _send_error(ws, session_id, "INVALID_FRAME", "Expected audio_chunk header", fatal=False)
+                              continue
+                          if hdr.get("consent") is not True:
+                              await _send_error(ws, session_id, "CONSENT_REQUIRED", "consent must be true", fatal=False)
+                              continue
+
+                          async with state_lock:
+                              sess_consent = state.get("consent") is True
+                              opt_in = bool(hdr.get("contribute_to_training", False)) and bool(state.get("contribute_to_training", False))
+                              ret_days = int(state.get("retention_days", 7))
+                              seq = int(hdr.get("seq", state.get("last_seq", 0) + 1))
+                              state["last_seq"] = seq
+                              pref_style = str(state.get("preferred_style", "auto"))
+
+                          if not sess_consent:
+                              await _send_error(ws, session_id, "CONSENT_REQUIRED", "Session consent is false", fatal=False)
+                              continue
+
+                          if opt_in:
+                              _persist_optin_audio(session_id, seq, payload, ret_days)
+
+                          if REAL_ANALYSIS and analysis_engine is not None and hdr.get("codec", "pcm_s16le") == "pcm_s16le":
+                              t_ana = time.perf_counter()
+                              sr_hdr = int(hdr.get("sample_rate", 48000))
+                              ana_res, st_res = await asyncio.gather(
+                                  asyncio.to_thread(analysis_engine.analyze_chunk, payload, sr_hdr),
+                                  asyncio.to_thread(analysis_engine.classify_style, payload, pref_style),
+                              )
+                              _record_latency((time.perf_counter() - t_ana) * 1000.0)
+                              async with state_lock:
+                                  state["energy"] = ana_res["energy"]
+                                  state["bpm"] = ana_res["bpm"]
+                                  state["tempo_conf"] = ana_res["tempo_conf"]
+                                  state["beat_phase_ms"] = ana_res["beat_phase_ms"]
+                                  state["tonic"] = ana_res["tonic"]
+                                  state["mode"] = ana_res["mode"]
+                                  state["key_conf"] = ana_res["key_conf"]
+                                  state["chord"] = ana_res["chord"]
+                                  state["chord_conf"] = ana_res["chord_conf"]
+                                  state["notes"] = ana_res["notes"]
+                                  state["style_label"] = st_res["label"]
+                                  state["style_conf"] = st_res["confidence"]
+                              await store.save(session_id, state)
+
+                      elif frame.get("text") is not None:
+                          try:
+                              obj = json.loads(frame["text"])
+                          except Exception:
+                              await _send_error(ws, session_id, "INVALID_JSON", "Malformed JSON", fatal=False)
+                              continue
+                          mtype = obj.get("type")
+                          if mtype == "session_start":
+                              c_ok = obj.get("consent") is True
+                              async with state_lock:
+                                  state["consent"] = c_ok
+                                  state["contribute_to_training"] = bool(obj.get("contribute_to_training", False)) and c_ok
+                                  state["retention_days"] = max(1, min(MAX_RETENTION_DAYS, int(obj.get("retention_days", 7))))
+                                  state["codec"] = str(obj.get("codec", "pcm_s16le"))
+                                  state["sample_rate"] = int(obj.get("sample_rate", 48000))
+                                  state["channels"] = int(obj.get("channels", 1))
+                                  state["preferred_style"] = str(obj.get("preferred_style", "auto"))
+                                  state["density"] = float(obj.get("density", 0.7))
+                              await store.save(session_id, state)
+                          elif mtype == "resync_request":
+                              async with state_lock:
+                                  bpm_now = float(state.get("bpm", 120.0))
+                                  t_conf = float(state.get("tempo_conf", 0.0))
+                                  phase_now = int(state.get("beat_phase_ms", 0))
+                                  last_s = int(state.get("last_seq", 0))
+                              eff_bpm = bpm_now if t_conf >= CONFIDENCE_THRESHOLD else 120.0
+                              beat_ms = 60000.0 / max(40.0, min(240.0, eff_bpm))
+                              bar_ms = beat_ms * 4.0
+                              now_ms = int(time.time() * 1000)
+                              next_b = int(((now_ms // bar_ms) + 1) * bar_ms)
+                              await ws.send_text(json.dumps({
+                                  "type": "resync_response",
+                                  "session_id": session_id,
+                                  "t_ms": now_ms,
+                                  "tempo": {"bpm": eff_bpm, "confidence": t_conf if t_conf >= CONFIDENCE_THRESHOLD else 0.0, "beat_phase_ms": phase_now},
+                                  "phrase_boundary_at_ms": next_b,
+                                  "accepted_seq": last_s,
+                              }))
+                          elif mtype == "session_end":
+                              stop_event.set()
+                              break
+                          else:
+                              await _send_error(ws, session_id, "UNKNOWN_TYPE", f"Unsupported message type: {mtype}", fatal=False)
+              except WebSocketDisconnect:
+                  pass
+              finally:
+                  stop_event.set()
+                  emitter_task.cancel()
+                  try:
+                      await emitter_task
+                  except asyncio.CancelledError:
+                      pass
+                  active_tasks.pop(session_id, None)
+                  await store.purge(session_id)
+                  logger.info("session_purged", extra={"session_id": session_id})
+          """,
+              "Source/Config.h": """
+          #pragma once
+          #include <JuceHeader.h>
+
+          namespace AppRuntimeConfig {
+          struct Config {
+              juce::String wssUrl { "wss://localhost:8765/ws/session" };
+              juce::String authToken;
+              bool consentGranted { false };
+              bool contributeToTraining { false };
+              int retentionDays { 7 };
+              bool telemetryOptIn { false };
+              float density { 0.7f };
+          };
+
+          inline Config loadFromEnvironmentOrDefaults() {
+              Config cfg;
+              auto envUrl = juce::SystemStats::getEnvironmentVariable("AI_LIVE_BAND_WSS_URL", "");
+              if (envUrl.isNotEmpty()) cfg.wssUrl = envUrl.trim();
+              auto envTok = juce::SystemStats::getEnvironmentVariable("AI_LIVE_BAND_TOKEN", "");
+              if (envTok.isNotEmpty()) cfg.authToken = envTok.trim();
+              return cfg;
+          }
+          } // namespace AppRuntimeConfig
+          """,
+              "Source/Arranger.h": """
+          #pragma once
+          #include <JuceHeader.h>
+          #include <atomic>
+          #include <cstdint>
+          #include <memory>
+          #include <vector>
+
+          namespace ix { class WebSocket; }
+
+          struct ScheduledMidiNote {
+              int pitch = 60;
+              int64_t onsetMs = 0;
+              int durMs = 200;
+              float velocity = 0.8f;
+          };
+
+          struct AccompanimentTrack {
+              juce::String instrument;
+              std::vector<ScheduledMidiNote> notes;
+          };
+
+          struct ScheduledAccompanimentWindow {
+              int64_t validFromMs = 0;
+              int64_t validUntilMs = 0;
+              std::vector<AccompanimentTrack> tracks;
+          };
+
+          struct MusicalStateMsg {
+              juce::String sessionId;
+              int64_t tMs = 0;
+              double bpm = 120.0;
+              float tempoConf = 0.0f;
+              int beatPhaseMs = 0;
+              juce::String keyTonic = "C";
+              juce::String keyMode = "major";
+              float keyConf = 0.0f;
+              juce::String chordSymbol = "?";
+              float chordConf = 0.0f;
+              juce::String styleLabel = "unknown";
+              float styleConf = 0.0f;
+              float energy = 0.0f;
+              int64_t phraseBoundaryMs = 0;
+          };
+
+          class Arranger {
+          public:
+              enum class ConnState { Offline, Connecting, Connected };
+
+              Arranger();
+              ~Arranger();
+
+              void configure(const juce::String& wssUrl, const juce::String& authToken,
+                             const juce::String& sessionId, bool consent,
+                             bool contributeToTraining, int retentionDays,
+                             const juce::String& preferredStyle, float density, bool telemetryOptIn);
+              void startSession();
+              void setMuted(bool muted);
+              bool isMuted() const { return audioMuted.load(std::memory_order_acquire); }
+              void endSession();
+              void sendAudioChunk(const int16_t* pcmSamples, int numSamples, int64_t tMs);
+              void sendResyncRequest(int64_t tMs, int64_t clientBeatMs, int64_t bufferedUntilMs);
+
+              ConnState getConnState() const { return connState.load(std::memory_order_acquire); }
+              juce::String getLastError() const;
+              bool consumeMusicalState(MusicalStateMsg& out);
+              std::vector<ScheduledAccompanimentWindow> drainAccompaniment();
+
+          private:
+              void sendJson(const juce::var& obj);
+              void handleTextMessage(const std::string& text);
+
+              std::unique_ptr<ix::WebSocket> ws;
+              std::atomic<ConnState> connState { ConnState::Offline };
+              std::atomic<bool> active { false };
+              std::atomic<bool> audioMuted { false };
+              std::atomic<int64_t> seqCounter { 0 };
+              std::atomic<int64_t> lastRxSeq { 0 };
+
+              juce::String url;
+              juce::String token;
+              juce::String sid { "00000000-0000-0000-0000-000000000000" };
+              bool consentGranted { false };
+              bool trainOptIn { false };
+              int retentionDays { 7 };
+              juce::String stylePref { "auto" };
+              float mixDensity { 0.7f };
+              bool telemetryOptIn { false };
+
+              mutable juce::CriticalSection lock;
+              juce::String lastError;
+              bool hasMusicalState { false };
+              MusicalStateMsg latestState;
+              std::vector<ScheduledAccompanimentWindow> pendingWindows;
+          };
+          """,
+              "Source/Arranger.cpp": """
+          #include "Arranger.h"
+          #include <ixwebsocket/IXNetSystem.h>
+          #include <ixwebsocket/IXWebSocket.h>
+          #include <cstring>
+
+          namespace {
+          bool hasProp(juce::DynamicObject* o, const juce::Identifier& id) {
+              if (!o || !o->hasProperty(id)) return false;
+              const auto v = o->getProperty(id);
+              return !v.isVoid() && !v.isUndefined();
+          }
+          } // namespace
+
+          Arranger::Arranger() {
+              ix::initNetSystem();
+              ws = std::make_unique<ix::WebSocket>();
+          }
+
+          Arranger::~Arranger() {
+              endSession();
+              ws.reset();
+              ix::uninitNetSystem();
+          }
+
+          void Arranger::configure(const juce::String& wssUrl, const juce::String& authToken,
+                                   const juce::String& sessionId, bool consent,
+                                   bool contributeToTraining, int retentionDaysIn,
+                                   const juce::String& preferredStyle, float density, bool telemetry) {
+              const juce::ScopedLock sl(lock);
+              url = wssUrl.trim();
+              token = authToken.trim();
+              sid = sessionId.isNotEmpty() ? sessionId : sid;
+              consentGranted = consent;
+              trainOptIn = contributeToTraining && consent;
+              retentionDays = juce::jlimit(1, 30, retentionDaysIn);
+              stylePref = preferredStyle.isNotEmpty() ? preferredStyle : "auto";
+              mixDensity = juce::jlimit(0.0f, 1.0f, density);
+              telemetryOptIn = telemetry;
+          }
+
+          void Arranger::startSession() {
+              if (!ws) return;
+              bool expected = false;
+              if (!active.compare_exchange_strong(expected, true)) return;
+
+              seqCounter.store(0, std::memory_order_release);
+              audioMuted.store(false, std::memory_order_release);
+              connState.store(ConnState::Connecting, std::memory_order_release);
+
+              ix::WebSocketHttpHeaders headers;
+              if (token.isNotEmpty()) {
+                  headers["Authorization"] = ("Bearer " + token).toStdString();
+              }
+              ws->setExtraHeaders(headers);
+              ws->setUrl(url.toStdString());
+              ws->setPingInterval(15);
+              ws->enableAutomaticReconnection();
+              ws->setMinWaitBetweenReconnectionRetries(500);
+              ws->setMaxWaitBetweenReconnectionRetries(4000);
+
+              ws->setOnMessageCallback([this](const ix::WebSocketMessagePtr& msg) {
+                  if (!active.load(std::memory_order_acquire)) return;
+                  if (msg->type == ix::WebSocketMessageType::Open) {
+                      connState.store(ConnState::Connected, std::memory_order_release);
+                      juce::var startObj(new juce::DynamicObject());
+                      auto* o = startObj.getDynamicObject();
+                      o->setProperty("type", "session_start");
+                      o->setProperty("session_id", sid);
+                      o->setProperty("t_ms", (juce::int64)juce::Time::currentTimeMillis());
+                      o->setProperty("consent", consentGranted);
+                      o->setProperty("contribute_to_training", trainOptIn);
+                      o->setProperty("retention_days", retentionDays);
+                      o->setProperty("codec", "pcm_s16le");
+                      o->setProperty("sample_rate", 48000);
+                      o->setProperty("channels", 1);
+                      o->setProperty("preferred_style", stylePref);
+                      o->setProperty("density", (double)mixDensity);
+                      o->setProperty("telemetry_opt_in", telemetryOptIn);
+                      sendJson(startObj);
+                      sendResyncRequest((juce::int64)juce::Time::currentTimeMillis(), 0, 0);
+                  } else if (msg->type == ix::WebSocketMessageType::Close || msg->type == ix::WebSocketMessageType::Error) {
+                      if (active.load(std::memory_order_acquire)) {
+                          connState.store(ConnState::Connecting, std::memory_order_release);
+                      }
+                      const juce::ScopedLock sl(lock);
+                      lastError = msg->type == ix::WebSocketMessageType::Error
+                          ? juce::String(msg->errorInfo.reason)
+                          : juce::String(msg->closeInfo.reason);
+                  } else if (msg->type == ix::WebSocketMessageType::Message) {
+                      handleTextMessage(msg->str);
+                  }
+              });
+
+              ws->start();
+          }
+
+          void Arranger::setMuted(bool muted) {
+              audioMuted.store(muted, std::memory_order_release);
+          }
+
+          void Arranger::endSession() {
+              if (!active.exchange(false, std::memory_order_acq_rel)) {
+                  connState.store(ConnState::Offline, std::memory_order_release);
+                  return;
+              }
+              if (ws && connState.load(std::memory_order_acquire) == ConnState::Connected) {
+                  juce::var endObj(new juce::DynamicObject());
+                  auto* o = endObj.getDynamicObject();
+                  o->setProperty("type", "session_end");
+                  o->setProperty("session_id", sid);
+                  o->setProperty("t_ms", (juce::int64)juce::Time::currentTimeMillis());
+                  o->setProperty("reason", "user_end_confirmed");
+                  o->setProperty("purge_requested", true);
+                  sendJson(endObj);
+              }
+              if (ws) {
+                  ws->disableAutomaticReconnection();
+                  ws->stop();
+              }
+              connState.store(ConnState::Offline, std::memory_order_release);
+          }
+
+          void Arranger::sendAudioChunk(const int16_t* pcmSamples, int numSamples, int64_t tMs) {
+              if (!active.load(std::memory_order_acquire)) return;
+              if (audioMuted.load(std::memory_order_acquire)) return;
+              if (connState.load(std::memory_order_acquire) != ConnState::Connected) return;
+              if (!consentGranted || !pcmSamples || numSamples <= 0 || !ws) return;
+
+              const int64_t seq = seqCounter.fetch_add(1, std::memory_order_acq_rel) + 1;
+              juce::var hdrObj(new juce::DynamicObject());
+              auto* h = hdrObj.getDynamicObject();
+              h->setProperty("type", "audio_chunk");
+              h->setProperty("session_id", sid);
+              h->setProperty("seq", (juce::int64)seq);
+              h->setProperty("t_ms", (juce::int64)tMs);
+              h->setProperty("codec", "pcm_s16le");
+              h->setProperty("sample_rate", 48000);
+              h->setProperty("channels", 1);
+              h->setProperty("consent", true);
+              h->setProperty("contribute_to_training", trainOptIn);
+
+              const std::string hdrJson = juce::JSON::toString(hdrObj, false).toStdString();
+              const uint32_t hdrLen = (uint32_t)hdrJson.size();
+              const size_t pcmBytes = (size_t)numSamples * sizeof(int16_t);
+
+              ix::IXWebSocketSendData packet(4 + hdrJson.size() + pcmBytes);
+              uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());
+              dst[0] = (uint8_t)((hdrLen >> 24) & 0xFF);
+              dst[1] = (uint8_t)((hdrLen >> 16) & 0xFF);
+              dst[2] = (uint8_t)((hdrLen >> 8) & 0xFF);
+              dst[3] = (uint8_t)(hdrLen & 0xFF);
+              std::memcpy(dst + 4, hdrJson.data(), hdrJson.size());
+              std::memcpy(dst + 4 + hdrJson.size(), pcmSamples, pcmBytes);
+              ws->sendBinary(packet);
+          }
+
+          void Arranger::sendResyncRequest(int64_t tMs, int64_t clientBeatMs, int64_t bufferedUntilMs) {
+              if (!active.load(std::memory_order_acquire) || connState.load(std::memory_order_acquire) != ConnState::Connected) return;
+              juce::var req(new juce::DynamicObject());
+              auto* o = req.getDynamicObject();
+              o->setProperty("type", "resync_request");
+              o->setProperty("session_id", sid);
+              o->setProperty("t_ms", (juce::int64)tMs);
+              o->setProperty("last_seq", (juce::int64)lastRxSeq.load(std::memory_order_acquire));
+              o->setProperty("client_beat_ms", (juce::int64)clientBeatMs);
+              o->setProperty("buffered_until_ms", (juce::int64)bufferedUntilMs);
+              sendJson(req);
+          }
+
+          void Arranger::sendJson(const juce::var& obj) {
+              if (!ws) return;
+              ws->send(juce::JSON::toString(obj, false).toStdString());
+          }
+
+          juce::String Arranger::getLastError() const {
+              const juce::ScopedLock sl(lock);
+              return lastError;
+          }
+
+          bool Arranger::consumeMusicalState(MusicalStateMsg& out) {
+              const juce::ScopedLock sl(lock);
+              if (!hasMusicalState) return false;
+              out = latestState;
+              hasMusicalState = false;
+              return true;
+          }
+
+          std::vector<ScheduledAccompanimentWindow> Arranger::drainAccompaniment() {
+              const juce::ScopedLock sl(lock);
+              auto out = std::move(pendingWindows);
+              pendingWindows.clear();
+              return out;
+          }
+
+          void Arranger::handleTextMessage(const std::string& text) {
+              auto parsed = juce::JSON::parse(juce::String::fromUTF8(text.data(), (int)text.size()));
+              auto* obj = parsed.getDynamicObject();
+              if (!obj || !hasProp(obj, "type")) return;
+              const juce::String type = obj->getProperty("type").toString();
+
+              if (type == "musical_state") {
+                  MusicalStateMsg m;
+                  m.sessionId = hasProp(obj, "session_id") ? obj->getProperty("session_id").toString() : sid;
+                  m.tMs = hasProp(obj, "t_ms") ? (int64_t)(juce::int64)obj->getProperty("t_ms") : 0;
+                  m.energy = hasProp(obj, "energy") ? (float)(double)obj->getProperty("energy") : 0.0f;
+                  m.phraseBoundaryMs = hasProp(obj, "phrase_boundary_at_ms") ? (int64_t)(juce::int64)obj->getProperty("phrase_boundary_at_ms") : 0;
+
+                  if (hasProp(obj, "tempo")) {
+                      if (auto* t = obj->getProperty("tempo").getDynamicObject()) {
+                          m.bpm = hasProp(t, "bpm") ? (double)t->getProperty("bpm") : 120.0;
+                          m.tempoConf = hasProp(t, "confidence") ? (float)(double)t->getProperty("confidence") : 0.0f;
+                          m.beatPhaseMs = hasProp(t, "beat_phase_ms") ? (int)t->getProperty("beat_phase_ms") : 0;
+                      }
+                  }
+                  if (hasProp(obj, "key")) {
+                      if (auto* k = obj->getProperty("key").getDynamicObject()) {
+                          m.keyTonic = hasProp(k, "tonic") ? k->getProperty("tonic").toString() : "C";
+                          m.keyMode = hasProp(k, "mode") ? k->getProperty("mode").toString() : "major";
+                          m.keyConf = hasProp(k, "confidence") ? (float)(double)k->getProperty("confidence") : 0.0f;
+                      }
+                  }
+                  if (hasProp(obj, "chords")) {
+                      if (auto* arr = obj->getProperty("chords").getArray()) {
+                          if (!arr->isEmpty()) {
+                              if (auto* c0 = arr->getReference(0).getDynamicObject()) {
+                                  m.chordSymbol = hasProp(c0, "symbol") ? c0->getProperty("symbol").toString() : "?";
+                                  m.chordConf = hasProp(c0, "confidence") ? (float)(double)c0->getProperty("confidence") : 0.0f;
+                              }
+                          }
+                      }
+                  }
+                  if (hasProp(obj, "style")) {
+                      if (auto* st = obj->getProperty("style").getDynamicObject()) {
+                          m.styleLabel = hasProp(st, "label") ? st->getProperty("label").toString() : "unknown";
+                          m.styleConf = hasProp(st, "confidence") ? (float)(double)st->getProperty("confidence") : 0.0f;
+                      }
+                  }
+                  const juce::ScopedLock sl(lock);
+                  latestState = m;
+                  hasMusicalState = true;
+              } else if (type == "accompaniment") {
+                  ScheduledAccompanimentWindow win;
+                  win.validFromMs = hasProp(obj, "valid_from_ms") ? (int64_t)(juce::int64)obj->getProperty("valid_from_ms") : 0;
+                  win.validUntilMs = hasProp(obj, "valid_until_ms") ? (int64_t)(juce::int64)obj->getProperty("valid_until_ms") : 0;
+                  if (hasProp(obj, "tracks")) {
+                      if (auto* tArr = obj->getProperty("tracks").getArray()) {
+                          for (const auto& trVar : *tArr) {
+                              auto* trObj = trVar.getDynamicObject();
+                              if (!trObj) continue;
+                              AccompanimentTrack tr;
+                              tr.instrument = hasProp(trObj, "instrument") ? trObj->getProperty("instrument").toString().toLowerCase() : "chords";
+                              if (hasProp(trObj, "notes")) {
+                                  if (auto* nArr = trObj->getProperty("notes").getArray()) {
+                                      for (const auto& nVar : *nArr) {
+                                          auto* nObj = nVar.getDynamicObject();
+                                          if (!nObj) continue;
+                                          ScheduledMidiNote n;
+                                          n.pitch = hasProp(nObj, "pitch") ? (int)nObj->getProperty("pitch") : 60;
+                                          n.onsetMs = hasProp(nObj, "onset_ms") ? (int64_t)(juce::int64)nObj->getProperty("onset_ms") : win.validFromMs;
+                                          n.durMs = hasProp(nObj, "dur_ms") ? (int)nObj->getProperty("dur_ms") : 200;
+                                          n.velocity = hasProp(nObj, "vel") ? (float)(double)nObj->getProperty("vel") : 0.8f;
+                                          tr.notes.push_back(n);
+                                      }
+                                  }
+                              }
+                              win.tracks.push_back(std::move(tr));
+                          }
+                      }
+                  }
+                  const juce::ScopedLock sl(lock);
+                  pendingWindows.push_back(std::move(win));
+              } else if (type == "resync_response") {
+                  if (hasProp(obj, "accepted_seq")) {
+                      lastRxSeq.store((int64_t)(juce::int64)obj->getProperty("accepted_seq"), std::memory_order_release);
+                  }
+              } else if (type == "error") {
+                  const juce::ScopedLock sl(lock);
+                  lastError = hasProp(obj, "message") ? obj->getProperty("message").toString() : juce::String("Server error");
+              }
+          }
+          """,
+              "Source/Scheduler.h": """
+          #pragma once
+          #include <JuceHeader.h>
+          #include "Arranger.h"
+          #include <atomic>
+          #include <cstdint>
+          #include <vector>
+
+          class SoundFontSynth;
+
+          class Scheduler {
+          public:
+              Scheduler();
+              void setSampleRate(double sr);
+              void setTempo(double bpm);
+              double getTempo() const { return bpm.load(std::memory_order_acquire); }
+              void applyBeatPhaseCorrectionMs(int phaseMs);
+              void setDensity(float d);
+              float getDensity() const { return density.load(std::memory_order_acquire); }
+              void setTrackMuted(const juce::String& instrument, bool muted);
+              bool isTrackMuted(const juce::String& instrument) const;
+              void startMetronome();
+              void stopMetronome();
+              bool isRunning() const { return running.load(std::memory_order_acquire); }
+              int64_t getClockMs() const { return clockMs.load(std::memory_order_acquire); }
+              int64_t getBufferedUntilMs() const;
+              void enqueueAccompanimentWindows(const std::vector<ScheduledAccompanimentWindow>& wins);
+              void processBlockStereo(float* left, float* right, int numSamples, SoundFontSynth& synth);
+
+          private:
+              struct NoteJob {
+                  int channel = 0;
+                  int pitch = 60;
+                  int64_t onsetMs = 0;
+                  int64_t offMs = 0;
+                  float velocity = 0.8f;
+                  bool started = false;
+                  bool finished = false;
+              };
+
+              int channelForInstrument(const juce::String& inst) const;
+
+              double sampleRate = 48000.0;
+              std::atomic<bool> running { false };
+              std::atomic<double> bpm { 120.0 };
+              std::atomic<int64_t> clockMs { 0 };
+              std::atomic<float> density { 0.7f };
+              int64_t nextClickMs = 0;
+              int64_t activeClickOffMs = -1;
+              int64_t phaseOffsetMs = 0;
+
+              mutable juce::CriticalSection lock;
+              std::vector<ScheduledAccompanimentWindow> lookaheadBuffer;
+              std::vector<NoteJob> scheduledNotes;
+              bool muteBass = false;
+              bool muteDrums = false;
+              bool muteChords = false;
+          };
+          """,
+              "Source/Scheduler.cpp": """
+          #include "Scheduler.h"
+          #include "SoundFontSynth.h"
+          #include <algorithm>
+          #include <cmath>
+
+          Scheduler::Scheduler() {
+              clockMs.store((juce::int64)juce::Time::currentTimeMillis(), std::memory_order_release);
+          }
+
+          void Scheduler::setSampleRate(double sr) {
+              sampleRate = juce::jmax(8000.0, sr);
+          }
+
+          void Scheduler::setTempo(double newBpm) {
+              bpm.store(juce::jlimit(40.0, 240.0, newBpm), std::memory_order_release);
+          }
+
+          void Scheduler::applyBeatPhaseCorrectionMs(int phaseMs) {
+              const juce::ScopedLock sl(lock);
+              phaseOffsetMs = juce::jlimit(-250, 250, phaseMs);
+          }
+
+          void Scheduler::setDensity(float d) {
+              density.store(juce::jlimit(0.0f, 1.0f, d), std::memory_order_release);
+          }
+
+          void Scheduler::setTrackMuted(const juce::String& instrument, bool muted) {
+              const juce::ScopedLock sl(lock);
+              const auto k = instrument.trim().toLowerCase();
+              if (k == "bass") muteBass = muted;
+              else if (k == "drums") muteDrums = muted;
+              else if (k == "chords") muteChords = muted;
+          }
+
+          bool Scheduler::isTrackMuted(const juce::String& instrument) const {
+              const juce::ScopedLock sl(lock);
+              const auto k = instrument.trim().toLowerCase();
+              if (k == "bass") return muteBass;
+              if (k == "drums") return muteDrums;
+              if (k == "chords") return muteChords;
+              return false;
+          }
+
+          int Scheduler::channelForInstrument(const juce::String& inst) const {
+              if (inst == "drums") return 9;
+              if (inst == "bass") return 1;
+              return 2;
+          }
+
+          void Scheduler::startMetronome() {
+              const int64_t now = (int64_t)juce::Time::currentTimeMillis();
+              {
+                  const juce::ScopedLock sl(lock);
+                  lookaheadBuffer.clear();
+                  scheduledNotes.clear();
+                  phaseOffsetMs = 0;
+              }
+              clockMs.store(now, std::memory_order_release);
+              nextClickMs = now;
+              activeClickOffMs = -1;
+              running.store(true, std::memory_order_release);
+          }
+
+          void Scheduler::stopMetronome() {
+              running.store(false, std::memory_order_release);
+              const juce::ScopedLock sl(lock);
+              lookaheadBuffer.clear();
+              scheduledNotes.clear();
+          }
+
+          int64_t Scheduler::getBufferedUntilMs() const {
+              const juce::ScopedLock sl(lock);
+              int64_t maxUntil = clockMs.load(std::memory_order_acquire);
+              for (const auto& w : lookaheadBuffer) {
+                  if (w.validUntilMs > maxUntil) maxUntil = w.validUntilMs;
+              }
+              return maxUntil;
+          }
+
+          void Scheduler::enqueueAccompanimentWindows(const std::vector<ScheduledAccompanimentWindow>& wins) {
+              if (wins.empty()) return;
+              const double beatMs = 60000.0 / bpm.load(std::memory_order_acquire);
+              const int64_t barMs = (int64_t)(beatMs * 4.0);
+              const int64_t now = clockMs.load(std::memory_order_acquire);
+              const float dens = density.load(std::memory_order_acquire);
+
+              const juce::ScopedLock sl(lock);
+              for (const auto& w : wins) {
+                  if (w.validFromMs < now) continue;
+                  if (w.validFromMs > now + barMs * 4) continue;
+                  lookaheadBuffer.push_back(w);
+                  for (const auto& tr : w.tracks) {
+                      const int ch = channelForInstrument(tr.instrument);
+                      for (size_t i = 0; i < tr.notes.size(); ++i) {
+                          const auto& n = tr.notes[i];
+                          if (n.onsetMs < w.validFromMs) continue;
+                          if (tr.instrument == "drums" && n.pitch == 42 && dens < 0.35f) continue;
+                          NoteJob job;
+                          job.channel = ch;
+                          job.pitch = juce::jlimit(0, 127, n.pitch);
+                          job.onsetMs = n.onsetMs;
+                          job.offMs = n.onsetMs + juce::jmax(40, n.durMs);
+                          job.velocity = juce::jlimit(0.05f, 1.0f, n.velocity * (0.4f + 0.6f * dens));
+                          scheduledNotes.push_back(job);
+                      }
+                  }
+              }
+          }
+
+          void Scheduler::processBlockStereo(float* left, float* right, int numSamples, SoundFontSynth& synth) {
+              if (!running.load(std::memory_order_acquire)) {
+                  if (left) synth.renderSlice(left, right, 0, numSamples);
+                  return;
+              }
+              const double blockMs = (double)numSamples * 1000.0 / sampleRate;
+              const double beatMs = 60000.0 / bpm.load(std::memory_order_acquire);
+              const int64_t barMs = (int64_t)(beatMs * 4.0);
+
+              int64_t corr = 0;
+              {
+                  const juce::ScopedLock sl(lock);
+                  corr = phaseOffsetMs;
+                  phaseOffsetMs = 0;
+              }
+
+              const int64_t startMs = clockMs.load(std::memory_order_acquire) + corr;
+              const int64_t endMs = startMs + (int64_t)std::llround(blockMs);
+              clockMs.store(endMs, std::memory_order_release);
+
+              if (activeClickOffMs >= 0 && startMs >= activeClickOffMs) {
+                  synth.noteOff(9, 76);
+                  activeClickOffMs = -1;
+              }
+              if (startMs >= nextClickMs) {
+                  synth.noteOff(9, 76);
+                  synth.noteOn(9, 76, 0.55f);
+                  activeClickOffMs = nextClickMs + 45;
+                  while (nextClickMs <= startMs) {
+                      nextClickMs += (int64_t)std::llround(beatMs);
+                  }
+              }
+
+              const juce::ScopedLock sl(lock);
+              lookaheadBuffer.erase(
+                  std::remove_if(lookaheadBuffer.begin(), lookaheadBuffer.end(),
+                                 [startMs](const ScheduledAccompanimentWindow& w) { return w.validUntilMs < startMs; }),
+                  lookaheadBuffer.end());
+
+              for (auto& job : scheduledNotes) {
+                  if (!job.started && startMs >= job.onsetMs && (startMs - job.onsetMs) < barMs) {
+                      bool muted = (job.channel == 1 && muteBass) || (job.channel == 9 && muteDrums) || (job.channel == 2 && muteChords);
+                      if (!muted) {
+                          synth.noteOn(job.channel, job.pitch, job.velocity);
+                      }
+                      job.started = true;
+                  }
+                  if (job.started && !job.finished && startMs >= job.offMs) {
+                      synth.noteOff(job.channel, job.pitch);
+                      job.finished = true;
+                  }
+              }
+              scheduledNotes.erase(
+                  std::remove_if(scheduledNotes.begin(), scheduledNotes.end(),
+                                 [](const NoteJob& j) { return j.finished; }),
+                  scheduledNotes.end());
+
+              if (left) synth.renderSlice(left, right, 0, numSamples);
+          }
+          """,
+              "Source/MainComponent.h": """
+          #pragma once
+          #include <JuceHeader.h>
+          #include "Config.h"
+          #include "Arranger.h"
+          #include "Scheduler.h"
+          #include "SoundFontSynth.h"
+          #include <atomic>
+          #include <cstdint>
+          #include <memory>
+          #include <vector>
+
+          class MainComponent : public juce::Component,
+                                public juce::AudioIODeviceCallback,
+                                private juce::Timer {
+          public:
+              MainComponent();
+              ~MainComponent() override;
+
+              void paint(juce::Graphics&) override;
+              void resized() override;
+              void audioDeviceIOCallbackWithContext(const float* const*, int, float* const*, int, int,
+                  const juce::AudioIODeviceCallbackContext&) override;
+              void audioDeviceAboutToStart(juce::AudioIODevice*) override;
+              void audioDeviceStopped() override;
+
+          private:
+              void timerCallback() override;
+              void grantConsentAndStart();
+              void toggleMute();
+              void handleEndTap();
+              void startAudioCaptureAndPlayback();
+              void stopAudioCaptureAndPlayback();
+              void updateConfidenceUi(const MusicalStateMsg& st);
+              void drawPianoRoll(juce::Graphics& g, juce::Rectangle<int> bounds);
+
+              AppRuntimeConfig::Config cfg;
+              juce::AudioDeviceManager deviceManager;
+              SoundFontSynth synth;
+              Scheduler scheduler;
+              std::unique_ptr<Arranger> arranger;
+
+              juce::String sessionId;
+              std::atomic<bool> micConsent { false };
+              std::atomic<bool> micLive { false };
+              std::atomic<bool> micMuted { false };
+              std::atomic<bool> offlineBannerVisible { false };
+              int64_t lastEndTapMs { 0 };
+              std::vector<int16_t> pcmHopBuffer;
+
+              juce::Label recIndicatorLabel;
+              juce::Label statusBannerLabel;
+              juce::Label stateSummaryLabel;
+              juce::Label styleLabel;
+              juce::Label chordLabel;
+              juce::Label keyTempoLabel;
+              juce::Label telemetryLabel;
+              juce::Label attributionLabel;
+
+              juce::TextButton consentButton { "I Consent — Enable Mic" };
+              juce::TextButton muteButton { "MUTE" };
+              juce::TextButton endButton { "END (Tap 2x)" };
+              juce::TextButton deleteSessionButton { "Delete Session Data" };
+              juce::TextButton muteBassBtn { "Bass" };
+              juce::TextButton muteDrumsBtn { "Drums" };
+              juce::TextButton muteChordsBtn { "Chords" };
+
+              juce::ComboBox styleCombo;
+              juce::Slider densitySlider;
+              juce::ToggleButton trainOptInToggle { "Contribute to training (encrypted)" };
+              juce::Slider retentionSlider;
+              juce::ToggleButton telemetryToggle { "Anonymized telemetry" };
+
+              double p50LatencyMs { 0.0 };
+              double p95LatencyMs { 0.0 };
+              int chordCorrectCount { 0 };
+              int styleOverrideCount { 0 };
+              int activeDisplayPitch { 60 };
+          };
+          """,
+              "Source/MainComponent.cpp": """
+          #include "MainComponent.h"
+          #include <cmath>
+
+          MainComponent::MainComponent() {
+              cfg = AppRuntimeConfig::loadFromEnvironmentOrDefaults();
+              sessionId = juce::Uuid().toString();
+              micConsent.store(cfg.consentGranted, std::memory_order_release);
+
+              recIndicatorLabel.setText("MIC OFF (CONSENT REQUIRED)", juce::dontSendNotification);
+              recIndicatorLabel.setColour(juce::Label::textColourId, juce::Colours::orange);
+              recIndicatorLabel.setJustificationType(juce::Justification::centred);
+              addAndMakeVisible(recIndicatorLabel);
+
+              statusBannerLabel.setText("Ready", juce::dontSendNotification);
+              statusBannerLabel.setColour(juce::Label::textColourId, juce::Colours::cyan);
+              statusBannerLabel.setJustificationType(juce::Justification::centred);
+              addAndMakeVisible(statusBannerLabel);
+
+              stateSummaryLabel.setText("Grid: 120.0 BPM | Key: C major (?)", juce::dontSendNotification);
+              stateSummaryLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+              addAndMakeVisible(stateSummaryLabel);
+
+              styleLabel.setText("Style: unknown", juce::dontSendNotification);
+              styleLabel.setColour(juce::Label::textColourId, juce::Colours::lightgrey);
+              addAndMakeVisible(styleLabel);
+
+              chordLabel.setText("Chord: ?", juce::dontSendNotification);
+              chordLabel.setColour(juce::Label::textColourId, juce::Colours::lightgreen);
+              addAndMakeVisible(chordLabel);
+
+              keyTempoLabel.setText("Tempo: 120.0 (0%)", juce::dontSendNotification);
+              keyTempoLabel.setColour(juce::Label::textColourId, juce::Colours::lightblue);
+              addAndMakeVisible(keyTempoLabel);
+
+              telemetryLabel.setText("Telemetry off", juce::dontSendNotification);
+              telemetryLabel.setColour(juce::Label::textColourId, juce::Colours::grey);
+              addAndMakeVisible(telemetryLabel);
+
+              attributionLabel.setText("Credits: JUCE (GPL/Comm), TinySoundFont (MIT), GeneralUser-GS / SF2, librosa (ISC), onnxruntime (MIT)",
+                                         juce::dontSendNotification);
+              attributionLabel.setColour(juce::Label::textColourId, juce::Colours::grey);
+              addAndMakeVisible(attributionLabel);
+
+              consentButton.onClick = [this] { grantConsentAndStart(); };
+              addAndMakeVisible(consentButton);
+
+              muteButton.setEnabled(false);
+              muteButton.onClick = [this] { toggleMute(); };
+              addAndMakeVisible(muteButton);
+
+              endButton.setEnabled(false);
+              endButton.onClick = [this] { handleEndTap(); };
+              addAndMakeVisible(endButton);
+
+              deleteSessionButton.onClick = [this] {
+                  if (arranger) arranger->endSession();
+                  stopAudioCaptureAndPlayback();
+                  statusBannerLabel.setText("Session data deleted", juce::dontSendNotification);
+              };
+              addAndMakeVisible(deleteSessionButton);
+
+              for (auto* b : { &muteBassBtn, &muteDrumsBtn, &muteChordsBtn }) {
+                  b->setClickingTogglesState(true);
+                  addAndMakeVisible(b);
+              }
+              muteBassBtn.onClick = [this] { scheduler.setTrackMuted("bass", muteBassBtn.getToggleState()); };
+              muteDrumsBtn.onClick = [this] { scheduler.setTrackMuted("drums", muteDrumsBtn.getToggleState()); };
+              muteChordsBtn.onClick = [this] { scheduler.setTrackMuted("chords", muteChordsBtn.getToggleState()); };
+
+              styleCombo.addItem("auto", 1);
+              styleCombo.addItem("unknown", 2);
+              styleCombo.addItem("afrobeat", 3);
+              styleCombo.addItem("pop", 4);
+              styleCombo.addItem("ballad", 5);
+              styleCombo.setSelectedId(1, juce::dontSendNotification);
+              styleCombo.onChange = [this] { ++styleOverrideCount; };
+              addAndMakeVisible(styleCombo);
+
+              densitySlider.setRange(0.0, 1.0, 0.05);
+              densitySlider.setValue((double)cfg.density, juce::dontSendNotification);
+              densitySlider.onValueChange = [this] { scheduler.setDensity((float)densitySlider.getValue()); };
+              addAndMakeVisible(densitySlider);
+
+              trainOptInToggle.setToggleState(cfg.contributeToTraining, juce::dontSendNotification);
+              addAndMakeVisible(trainOptInToggle);
+
+              retentionSlider.setRange(1.0, 30.0, 1.0);
+              retentionSlider.setValue((double)cfg.retentionDays, juce::dontSendNotification);
+              addAndMakeVisible(retentionSlider);
+
+              telemetryToggle.setToggleState(cfg.telemetryOptIn, juce::dontSendNotification);
+              addAndMakeVisible(telemetryToggle);
+
+              setSize(760, 960);
+              startTimerHz(25);
+          }
+
+          MainComponent::~MainComponent() {
+              stopTimer();
+              if (arranger) arranger->endSession();
+              stopAudioCaptureAndPlayback();
+          }
+
+          void MainComponent::grantConsentAndStart() {
+              if (!juce::RuntimePermissions::isGranted(juce::RuntimePermissions::recordAudio)) {
+                  juce::RuntimePermissions::request(juce::RuntimePermissions::recordAudio,
+                      [this](bool granted) {
+                          if (!granted) {
+                              statusBannerLabel.setText("Microphone permission denied", juce::dontSendNotification);
+                              return;
+                          }
+                          micConsent.store(true, std::memory_order_release);
+                          startAudioCaptureAndPlayback();
+                      });
+                  return;
+              }
+              micConsent.store(true, std::memory_order_release);
+              startAudioCaptureAndPlayback();
+          }
+
+          void MainComponent::toggleMute() {
+              const bool nextMute = !micMuted.load(std::memory_order_acquire);
+              micMuted.store(nextMute, std::memory_order_release);
+              if (arranger) arranger->setMuted(nextMute);
+              muteButton.setButtonText(nextMute ? "UNMUTE" : "MUTE");
+              if (micLive.load(std::memory_order_acquire)) {
+                  recIndicatorLabel.setText(nextMute ? "SESSION LIVE — AUDIO MUTED" : "LIVE RECORDING (STREAMING)",
+                                              juce::dontSendNotification);
+                  recIndicatorLabel.setColour(juce::Label::textColourId, nextMute ? juce::Colours::yellow : juce::Colours::red);
+              }
+          }
+
+          void MainComponent::handleEndTap() {
+              const int64_t now = (int64_t)juce::Time::currentTimeMillis();
+              if (lastEndTapMs > 0 && (now - lastEndTapMs) <= 3000) {
+                  lastEndTapMs = 0;
+                  if (arranger) arranger->endSession();
+                  stopAudioCaptureAndPlayback();
+                  statusBannerLabel.setText("Session ended — purge scheduled (<60s)", juce::dontSendNotification);
+              } else {
+                  lastEndTapMs = now;
+                  statusBannerLabel.setText("Tap END again within 3s to confirm purge", juce::dontSendNotification);
+              }
+          }
+
+          void MainComponent::startAudioCaptureAndPlayback() {
+              if (!micConsent.load(std::memory_order_acquire)) return;
+              if (deviceManager.getCurrentAudioDevice() != nullptr) return;
+
+              const auto err = deviceManager.initialiseWithDefaultDevices(1, 2);
+              if (err.isNotEmpty()) {
+                  statusBannerLabel.setText("Audio init error: " + err, juce::dontSendNotification);
+                  return;
+              }
+
+              scheduler.setDensity((float)densitySlider.getValue());
+              scheduler.startMetronome();
+              deviceManager.addAudioCallback(this);
+
+              arranger = std::make_unique<Arranger>();
+              arranger->configure(
+                  cfg.wssUrl,
+                  cfg.authToken,
+                  sessionId,
+                  true,
+                  trainOptInToggle.getToggleState(),
+                  (int)retentionSlider.getValue(),
+                  styleCombo.getText(),
+                  (float)densitySlider.getValue(),
+                  telemetryToggle.getToggleState());
+              arranger->startSession();
+
+              micLive.store(true, std::memory_order_release);
+              micMuted.store(false, std::memory_order_release);
+              muteButton.setEnabled(true);
+              endButton.setEnabled(true);
+              muteButton.setButtonText("MUTE");
+              recIndicatorLabel.setText("LIVE RECORDING (STREAMING)", juce::dontSendNotification);
+              recIndicatorLabel.setColour(juce::Label::textColourId, juce::Colours::red);
+          }
+
+          void MainComponent::stopAudioCaptureAndPlayback() {
+              micLive.store(false, std::memory_order_release);
+              muteButton.setEnabled(false);
+              endButton.setEnabled(false);
+              if (deviceManager.getCurrentAudioDevice() != nullptr) {
+                  deviceManager.removeAudioCallback(this);
+                  deviceManager.closeAudioDevice();
+              }
+              scheduler.stopMetronome();
+              synth.allNotesOff();
+              recIndicatorLabel.setText("MIC OFF", juce::dontSendNotification);
+              recIndicatorLabel.setColour(juce::Label::textColourId, juce::Colours::orange);
+          }
+
+          void MainComponent::audioDeviceAboutToStart(juce::AudioIODevice* d) {
+              const double sr = d ? d->getCurrentSampleRate() : 48000.0;
+              const int buf = d ? d->getCurrentBufferSizeSamples() : 512;
+              scheduler.setSampleRate(sr);
+              synth.initialize(sr);
+              synth.prepareLimiterForBlock(juce::jmax(4096, buf));
+              pcmHopBuffer.clear();
+          }
+
+          void MainComponent::audioDeviceStopped() {
+              synth.allNotesOff();
+          }
+
+          void MainComponent::audioDeviceIOCallbackWithContext(
+              const float* const* in, int nIn, float* const* out, int nOut, int n,
+              const juce::AudioIODeviceCallbackContext&)
+          {
+              float* lOut = (nOut >= 1 && out && out[0]) ? out[0] : nullptr;
+              float* rOut = (nOut >= 2 && out && out[1]) ? out[1] : nullptr;
+
+              if (micConsent.load(std::memory_order_acquire) && !micMuted.load(std::memory_order_acquire)
+                  && nIn > 0 && in && in[0] && n > 0 && arranger) {
+                  const int hopSamples = 960;
+                  const double sr = (deviceManager.getCurrentAudioDevice() && deviceManager.getCurrentAudioDevice()->getCurrentSampleRate() > 0)
+                      ? deviceManager.getCurrentAudioDevice()->getCurrentSampleRate() : 48000.0;
+                  const double step = sr / 48000.0;
+                  double pos = 0.0;
+                  while (pos < (double)n) {
+                      const int idx = juce::jmin(n - 1, (int)pos);
+                      const float s = juce::jlimit(-1.0f, 1.0f, in[0][idx]);
+                      pcmHopBuffer.push_back((int16_t)std::llround(s * 32767.0f));
+                      if ((int)pcmHopBuffer.size() >= hopSamples) {
+                          arranger->sendAudioChunk(pcmHopBuffer.data(), hopSamples, (int64_t)juce::Time::currentTimeMillis());
+                          pcmHopBuffer.clear();
+                      }
+                      pos += step;
+                  }
+              }
+
+              scheduler.processBlockStereo(lOut, rOut, n, synth);
+              for (int ch = 2; ch < nOut; ++ch) {
+                  if (out && out[ch]) juce::FloatVectorOperations::clear(out[ch], n);
+              }
+          }
+
+          void MainComponent::updateConfidenceUi(const MusicalStateMsg& st) {
+              const juce::String chordText = (st.chordConf >= 0.50f && st.chordSymbol.isNotEmpty()) ? st.chordSymbol : "?";
+              const juce::String styleText = (st.styleConf >= 0.50f && st.styleLabel.isNotEmpty()) ? st.styleLabel : "unknown";
+              const double bpmText = (st.tempoConf >= 0.50f) ? st.bpm : 120.0;
+              const juce::String keyText = (st.keyConf >= 0.50f) ? (st.keyTonic + " " + st.keyMode) : "C major (?)";
+
+              chordLabel.setText("Chord: " + chordText, juce::dontSendNotification);
+              styleLabel.setText("Style: " + styleText, juce::dontSendNotification);
+              keyTempoLabel.setText("Tempo: " + juce::String(bpmText, 1) + " (" + juce::String((int)(st.tempoConf * 100.0f)) + "%)",
                                     juce::dontSendNotification);
-        recIndicatorLabel.setColour(juce::Label::textColourId, nextMute ? juce::Colours::yellow : juce::Colours::red);
-    }
-}
+              stateSummaryLabel.setText("Grid: " + juce::String(bpmText, 1) + " BPM | Key: " + keyText,
+                                      juce::dontSendNotification);
 
-void MainComponent::handleEndTap() {
-    const int64_t now = (int64_t)juce::Time::currentTimeMillis();
-    if (lastEndTapMs > 0 && (now - lastEndTapMs) <= 3000) {
-        lastEndTapMs = 0;
-        if (arranger) arranger->endSession();
-        stopAudioCaptureAndPlayback();
-        statusBannerLabel.setText("Session ended — purge scheduled (<60s)", juce::dontSendNotification);
-    } else {
-        lastEndTapMs = now;
-        statusBannerLabel.setText("Tap END again within 3s to confirm purge", juce::dontSendNotification);
-    }
-}
+              if (st.tempoConf >= 0.50f) {
+                  scheduler.setTempo(st.bpm);
+                  scheduler.applyBeatPhaseCorrectionMs(st.beatPhaseMs);
+              }
+              ++chordCorrectCount;
+          }
 
-void MainComponent::startAudioCaptureAndPlayback() {
-    if (!micConsent.load(std::memory_order_acquire)) return;
-    if (deviceManager.getCurrentAudioDevice() != nullptr) return;
+          void MainComponent::timerCallback() {
+              if (arranger) {
+                  const auto state = arranger->getConnState();
+                  const bool offline = (state != Arranger::ConnState::Connected);
+                  offlineBannerVisible.store(offline, std::memory_order_release);
+                  if (offline) {
+                      statusBannerLabel.setText("OFFLINE MODE — Local metronome active", juce::dontSendNotification);
+                      statusBannerLabel.setColour(juce::Label::textColourId, juce::Colours::salmon);
+                  } else {
+                      statusBannerLabel.setText("CONNECTED (WSS)", juce::dontSendNotification);
+                      statusBannerLabel.setColour(juce::Label::textColourId, juce::Colours::lightgreen);
+                  }
 
-    const auto err = deviceManager.initialiseWithDefaultDevices(1, 2);
-    if (err.isNotEmpty()) {
-        statusBannerLabel.setText("Audio init error: " + err, juce::dontSendNotification);
-        return;
-    }
+                  MusicalStateMsg m;
+                  if (arranger->consumeMusicalState(m)) {
+                      updateConfidenceUi(m);
+                  }
+                  auto wins = arranger->drainAccompaniment();
+                  if (!wins.empty()) {
+                      for (const auto& w : wins) {
+                          for (const auto& tr : w.tracks) {
+                              if (!tr.notes.empty()) activeDisplayPitch = tr.notes.front().pitch;
+                          }
+                      }
+                      scheduler.enqueueAccompanimentWindows(wins);
+                  }
+              }
 
-    scheduler.setDensity((float)densitySlider.getValue());
-    scheduler.startMetronome();
-    deviceManager.addAudioCallback(this);
+              if (telemetryToggle.getToggleState()) {
+                  telemetryLabel.setText("Telemetry p50:" + juce::String(p50LatencyMs, 1) + "ms p95:" + juce::String(p95LatencyMs, 1)
+                                           + "ms overrides:" + juce::String(styleOverrideCount), juce::dontSendNotification);
+              } else {
+                  telemetryLabel.setText("Telemetry off", juce::dontSendNotification);
+              }
+              repaint();
+          }
 
-    arranger = std::make_unique<Arranger>();
-    arranger->configure(
-        cfg.wssUrl,
-        cfg.authToken,
-        sessionId,
-        true,
-        trainOptInToggle.getToggleState(),
-        (int)retentionSlider.getValue(),
-        styleCombo.getText(),
-        (float)densitySlider.getValue(),
-        telemetryToggle.getToggleState());
-    arranger->startSession();
+          void MainComponent::drawPianoRoll(juce::Graphics& g, juce::Rectangle<int> bounds) {
+              g.setColour(juce::Colour::fromRGB(22, 26, 36));
+              g.fillRect(bounds);
+              g.setColour(juce::Colours::darkgrey);
+              g.drawRect(bounds, 1);
 
-    micLive.store(true, std::memory_order_release);
-    micMuted.store(false, std::memory_order_release);
-    muteButton.setEnabled(true);
-    endButton.setEnabled(true);
-    muteButton.setButtonText("MUTE");
-    recIndicatorLabel.setText("LIVE RECORDING (STREAMING)", juce::dontSendNotification);
-    recIndicatorLabel.setColour(juce::Label::textColourId, juce::Colours::red);
-}
+              const int rows = 24;
+              const float rowH = (float)bounds.getHeight() / (float)rows;
+              for (int r = 0; r < rows; ++r) {
+                  const int midi = 84 - r;
+                  const float y = (float)bounds.getY() + (float)r * rowH;
+                  if (midi == activeDisplayPitch) {
+                      g.setColour(juce::Colour::fromRGB(0, 210, 160));
+                      g.fillRect((float)bounds.getX() + 4.0f, y + 1.0f, (float)bounds.getWidth() - 8.0f, juce::jmax(2.0f, rowH - 2.0f));
+                  }
+              }
+          }
 
-void MainComponent::stopAudioCaptureAndPlayback() {
-    micLive.store(false, std::memory_order_release);
-    muteButton.setEnabled(false);
-    endButton.setEnabled(false);
-    if (deviceManager.getCurrentAudioDevice() != nullptr) {
-        deviceManager.removeAudioCallback(this);
-        deviceManager.closeAudioDevice();
-    }
-    scheduler.stopMetronome();
-    synth.allNotesOff();
-    recIndicatorLabel.setText("MIC OFF", juce::dontSendNotification);
-    recIndicatorLabel.setColour(juce::Label::textColourId, juce::Colours::orange);
-}
+          void MainComponent::paint(juce::Graphics& g) {
+              g.fillAll(juce::Colour::fromRGB(12, 14, 20));
+              auto rollArea = getLocalBounds().reduced(16).withTrimmedTop(260).removeFromTop(140);
+              drawPianoRoll(g, rollArea);
+          }
 
-void MainComponent::audioDeviceAboutToStart(juce::AudioIODevice* d) {
-    const double sr = d ? d->getCurrentSampleRate() : 48000.0;
-    const int buf = d ? d->getCurrentBufferSizeSamples() : 512;
-    scheduler.setSampleRate(sr);
-    synth.initialize(sr);
-    synth.prepareLimiterForBlock(juce::jmax(4096, buf));
-    pcmHopBuffer.clear();
-}
+          void MainComponent::resized() {
+              auto r = getLocalBounds().reduced(16);
+              recIndicatorLabel.setBounds(r.removeFromTop(28));
+              statusBannerLabel.setBounds(r.removeFromTop(24));
 
-void MainComponent::audioDeviceStopped() {
-    synth.allNotesOff();
-}
+              auto topBtns = r.removeFromTop(38);
+              consentButton.setBounds(topBtns.removeFromLeft(220).reduced(2));
+              muteButton.setBounds(topBtns.removeFromLeft(110).reduced(2));
+              endButton.setBounds(topBtns.removeFromLeft(140).reduced(2));
+              deleteSessionButton.setBounds(topBtns.reduced(2));
 
-void MainComponent::audioDeviceIOCallbackWithContext(
-    const float* const* in, int nIn, float* const* out, int nOut, int n,
-    const juce::AudioIODeviceCallbackContext&)
-{
-    float* lOut = (nOut >= 1 && out && out[0]) ? out[0] : nullptr;
-    float* rOut = (nOut >= 2 && out && out[1]) ? out[1] : nullptr;
+              stateSummaryLabel.setBounds(r.removeFromTop(24));
+              auto infoRow = r.removeFromTop(24);
+              styleLabel.setBounds(infoRow.removeFromLeft(r.getWidth() / 3));
+              chordLabel.setBounds(infoRow.removeFromLeft(r.getWidth() / 3));
+              keyTempoLabel.setBounds(infoRow);
 
-    if (micConsent.load(std::memory_order_acquire) && !micMuted.load(std::memory_order_acquire)
-        && nIn > 0 && in && in[0] && n > 0 && arranger) {
-        const int hopSamples = 960; // 20ms at 48kHz mono
-        const double sr = (deviceManager.getCurrentAudioDevice() && deviceManager.getCurrentAudioDevice()->getCurrentSampleRate() > 0)
-            ? deviceManager.getCurrentAudioDevice()->getCurrentSampleRate() : 48000.0;
-        const double step = sr / 48000.0;
-        double pos = 0.0;
-        while (pos < (double)n) {
-            const int idx = juce::jmin(n - 1, (int)pos);
-            const float s = juce::jlimit(-1.0f, 1.0f, in[0][idx]);
-            pcmHopBuffer.push_back((int16_t)std::llround(s * 32767.0f));
-            if ((int)pcmHopBuffer.size() >= hopSamples) {
-                arranger->sendAudioChunk(pcmHopBuffer.data(), hopSamples, (int64_t)juce::Time::currentTimeMillis());
-                pcmHopBuffer.clear();
-            }
-            pos += step;
-        }
-    }
+              auto ctrlRow = r.removeFromTop(32);
+              styleCombo.setBounds(ctrlRow.removeFromLeft(140).reduced(2));
+              densitySlider.setBounds(ctrlRow.removeFromLeft(180).reduced(2));
+              muteBassBtn.setBounds(ctrlRow.removeFromLeft(75).reduced(2));
+              muteDrumsBtn.setBounds(ctrlRow.removeFromLeft(75).reduced(2));
+              muteChordsBtn.setBounds(ctrlRow.removeFromLeft(80).reduced(2));
 
-    scheduler.processBlockStereo(lOut, rOut, n, synth);
-    for (int ch = 2; ch < nOut; ++ch) {
-        if (out && out[ch]) juce::FloatVectorOperations::clear(out[ch], n);
-    }
-}
+              r.removeFromTop(160);
 
-void MainComponent::updateConfidenceUi(const MusicalStateMsg& st) {
-    const juce::String chordText = (st.chordConf >= 0.50f && st.chordSymbol.isNotEmpty()) ? st.chordSymbol : "?";
-    const juce::String styleText = (st.styleConf >= 0.50f && st.styleLabel.isNotEmpty()) ? st.styleLabel : "unknown";
-    const double bpmText = (st.tempoConf >= 0.50f) ? st.bpm : 120.0;
-    const juce::String keyText = (st.keyConf >= 0.50f) ? (st.keyTonic + " " + st.keyMode) : "C major (?)";
+              auto privRow = r.removeFromTop(30);
+              trainOptInToggle.setBounds(privRow.removeFromLeft(280));
+              retentionSlider.setBounds(privRow.removeFromLeft(180));
+              telemetryToggle.setBounds(privRow);
 
-    chordLabel.setText("Chord: " + chordText, juce::dontSendNotification);
-    styleLabel.setText("Style: " + styleText, juce::dontSendNotification);
-    keyTempoLabel.setText("Tempo: " + juce::String(bpmText, 1) + " (" + juce::String((int)(st.tempoConf * 100.0f)) + "%)",
-                          juce::dontSendNotification);
-    stateSummaryLabel.setText("Grid: " + juce::String(bpmText, 1) + " BPM | Key: " + keyText,
-                            juce::dontSendNotification);
+              telemetryLabel.setBounds(r.removeFromTop(22));
+              attributionLabel.setBounds(r.removeFromBottom(24));
+          }
+          """,
+              "CMakeLists.txt": """
+          cmake_minimum_required(VERSION 3.22)
+          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
-    if (st.tempoConf >= 0.50f) {
-        scheduler.setTempo(st.bpm);
-        scheduler.applyBeatPhaseCorrectionMs(st.beatPhaseMs);
-    }
-    ++chordCorrectCount;
-}
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+            add_subdirectory(JUCE)
+          endif()
 
-void MainComponent::timerCallback() {
-    if (arranger) {
-        const auto state = arranger->getConnState();
-        const bool offline = (state != Arranger::ConnState::Connected);
-        offlineBannerVisible.store(offline, std::memory_order_release);
-        if (offline) {
-            statusBannerLabel.setText("OFFLINE MODE — Local metronome active", juce::dontSendNotification);
-            statusBannerLabel.setColour(juce::Label::textColourId, juce::Colours::salmon);
-        } else {
-            statusBannerLabel.setText("CONNECTED (WSS)", juce::dontSendNotification);
-            statusBannerLabel.setColour(juce::Label::textColourId, juce::Colours::lightgreen);
-        }
+          include(FetchContent)
+          FetchContent_Declare(
+            ixwebsocket
+            GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+            GIT_TAG        v11.4.4
+          )
+          set(USE_TLS ON CACHE BOOL "" FORCE)
+          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+          set(USE_TEST OFF CACHE BOOL "" FORCE)
+          set(USE_WS OFF CACHE BOOL "" FORCE)
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+          FetchContent_MakeAvailable(ixwebsocket)
 
-        MusicalStateMsg m;
-        if (arranger->consumeMusicalState(m)) {
-            updateConfidenceUi(m);
-        }
-        auto wins = arranger->drainAccompaniment();
-        if (!wins.empty()) {
-            for (const auto& w : wins) {
-                for (const auto& tr : w.tracks) {
-                    if (!tr.notes.empty()) activeDisplayPitch = tr.notes.front().pitch;
+          if(COMMAND juce_add_binary_data)
+            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
+            juce_add_gui_app(AILiveBand
+              PRODUCT_NAME "AI Live Band"
+              COMPANY_NAME "AILiveBand"
+              VERSION "0.5.0"
+              MICROPHONE_PERMISSION_ENABLED TRUE
+              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+            )
+            juce_generate_juce_header(AILiveBand)
+            target_sources(AILiveBand PRIVATE
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
+            )
+            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+            target_link_libraries(AILiveBand
+              PRIVATE BinaryData
+                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+                juce::juce_gui_extra juce::juce_events ixwebsocket
+              PUBLIC
+                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+            )
+          endif()
+          """,
+              "eval/manifest_schema.json": """
+          {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "AI Live Band Eval Manifest",
+            "type": "object",
+            "required": ["version", "purpose", "clips"],
+            "properties": {
+              "version": { "type": "string" },
+              "purpose": { "type": "string", "enum": ["smoke_test", "deployment_gate"] },
+              "clips": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["id", "path", "expected_bpm", "expected_key", "expected_style", "license"],
+                  "properties": {
+                    "id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "expected_bpm": { "type": "number" },
+                    "expected_key": { "type": "string" },
+                    "expected_style": { "type": "string" },
+                    "license": { "type": "string" }
+                  }
                 }
+              }
             }
-            scheduler.enqueueAccompanimentWindows(wins);
-        }
-    }
+          }
+          """,
+              "eval/sample_manifest.json": """
+          {
+            "version": "1.0-smoke",
+            "purpose": "smoke_test",
+            "clips": [
+              {"id": "smoke_1", "path": "fixtures/smoke_1.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
+              {"id": "smoke_2", "path": "fixtures/smoke_2.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
+              {"id": "smoke_3", "path": "fixtures/smoke_3.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
+              {"id": "smoke_4", "path": "fixtures/smoke_4.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
+              {"id": "smoke_5", "path": "fixtures/smoke_5.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"}
+            ]
+          }
+          """,
+              "eval/eval.py": """
+          from __future__ import annotations
 
-    if (telemetryToggle.getToggleState()) {
-        telemetryLabel.setText("Telemetry p50:" + juce::String(p50LatencyMs, 1) + "ms p95:" + juce::String(p95LatencyMs, 1)
-                                 + "ms overrides:" + juce::String(styleOverrideCount), juce::dontSendNotification);
-    } else {
-        telemetryLabel.setText("Telemetry off", juce::dontSendNotification);
-    }
-    repaint();
-}
-
-void MainComponent::drawPianoRoll(juce::Graphics& g, juce::Rectangle<int> bounds) {
-    g.setColour(juce::Colour::fromRGB(22, 26, 36));
-    g.fillRect(bounds);
-    g.setColour(juce::Colours::darkgrey);
-    g.drawRect(bounds, 1);
-
-    const int rows = 24;
-    const float rowH = (float)bounds.getHeight() / (float)rows;
-    for (int r = 0; r < rows; ++r) {
-        const int midi = 84 - r;
-        const float y = (float)bounds.getY() + (float)r * rowH;
-        if (midi == activeDisplayPitch) {
-            g.setColour(juce::Colour::fromRGB(0, 210, 160));
-            g.fillRect((float)bounds.getX() + 4.0f, y + 1.0f, (float)bounds.getWidth() - 8.0f, juce::jmax(2.0f, rowH - 2.0f));
-        }
-    }
-}
-
-void MainComponent::paint(juce::Graphics& g) {
-    g.fillAll(juce::Colour::fromRGB(12, 14, 20));
-    auto rollArea = getLocalBounds().reduced(16).withTrimmedTop(260).removeFromTop(140);
-    drawPianoRoll(g, rollArea);
-}
-
-void MainComponent::resized() {
-    auto r = getLocalBounds().reduced(16);
-    recIndicatorLabel.setBounds(r.removeFromTop(28));
-    statusBannerLabel.setBounds(r.removeFromTop(24));
-
-    auto topBtns = r.removeFromTop(38);
-    consentButton.setBounds(topBtns.removeFromLeft(220).reduced(2));
-    muteButton.setBounds(topBtns.removeFromLeft(110).reduced(2));
-    endButton.setBounds(topBtns.removeFromLeft(140).reduced(2));
-    deleteSessionButton.setBounds(topBtns.reduced(2));
-
-    stateSummaryLabel.setBounds(r.removeFromTop(24));
-    auto infoRow = r.removeFromTop(24);
-    styleLabel.setBounds(infoRow.removeFromLeft(r.getWidth() / 3));
-    chordLabel.setBounds(infoRow.removeFromLeft(r.getWidth() / 3));
-    keyTempoLabel.setBounds(infoRow);
-
-    auto ctrlRow = r.removeFromTop(32);
-    styleCombo.setBounds(ctrlRow.removeFromLeft(140).reduced(2));
-    densitySlider.setBounds(ctrlRow.removeFromLeft(180).reduced(2));
-    muteBassBtn.setBounds(ctrlRow.removeFromLeft(75).reduced(2));
-    muteDrumsBtn.setBounds(ctrlRow.removeFromLeft(75).reduced(2));
-    muteChordsBtn.setBounds(ctrlRow.removeFromLeft(80).reduced(2));
-
-    r.removeFromTop(160);
-
-    auto privRow = r.removeFromTop(30);
-    trainOptInToggle.setBounds(privRow.removeFromLeft(280));
-    retentionSlider.setBounds(privRow.removeFromLeft(180));
-    telemetryToggle.setBounds(privRow);
-
-    telemetryLabel.setBounds(r.removeFromTop(22));
-    attributionLabel.setBounds(r.removeFromBottom(24));
-}
-EOF
-
-          cat <<'EOF' > CMakeLists.txt
-cmake_minimum_required(VERSION 3.22)
-project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
-
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
-  add_subdirectory(JUCE)
-endif()
-
-include(FetchContent)
-FetchContent_Declare(
-  ixwebsocket
-  GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
-  GIT_TAG        v11.4.4
-)
-set(USE_TLS ON CACHE BOOL "" FORCE)
-set(USE_ZLIB OFF CACHE BOOL "" FORCE)
-set(USE_TEST OFF CACHE BOOL "" FORCE)
-set(USE_WS OFF CACHE BOOL "" FORCE)
-set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(ixwebsocket)
-
-if(COMMAND juce_add_binary_data)
-  juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
-  juce_add_gui_app(AILiveBand
-    PRODUCT_NAME "AI Live Band"
-    COMPANY_NAME "AILiveBand"
-    VERSION "0.5.0"
-    MICROPHONE_PERMISSION_ENABLED TRUE
-    MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
-  )
-  juce_generate_juce_header(AILiveBand)
-  target_sources(AILiveBand PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
-  )
-  target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
-  target_link_libraries(AILiveBand
-    PRIVATE BinaryData
-      juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
-      juce::juce_gui_extra juce::juce_events ixwebsocket
-    PUBLIC
-      juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
-  )
-endif()
-EOF
-
-          cat <<'EOF' > eval/manifest_schema.json
-{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "AI Live Band Eval Manifest",
-  "type": "object",
-  "required": ["version", "purpose", "clips"],
-  "properties": {
-    "version": { "type": "string" },
-    "purpose": { "type": "string", "enum": ["smoke_test", "deployment_gate"] },
-    "clips": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["id", "path", "expected_bpm", "expected_key", "expected_style", "license"],
-        "properties": {
-          "id": { "type": "string" },
-          "path": { "type": "string" },
-          "expected_bpm": { "type": "number" },
-          "expected_key": { "type": "string" },
-          "expected_style": { "type": "string" },
-          "license": { "type": "string" }
-        }
-      }
-    }
-  }
-}
-EOF
-
-          cat <<'EOF' > eval/sample_manifest.json
-{
-  "version": "1.0-smoke",
-  "purpose": "smoke_test",
-  "clips": [
-    {"id": "smoke_1", "path": "fixtures/smoke_1.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
-    {"id": "smoke_2", "path": "fixtures/smoke_2.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
-    {"id": "smoke_3", "path": "fixtures/smoke_3.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
-    {"id": "smoke_4", "path": "fixtures/smoke_4.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
-    {"id": "smoke_5", "path": "fixtures/smoke_5.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"}
-  ]
-}
-EOF
-
-          cat <<'EOF' > eval/eval.py
-from __future__ import annotations
-
-import argparse
-import json
-import sys
-from typing import Any, Dict, List
+          import argparse
+          import json
+          import sys
+          from typing import Any, Dict, List
 
 
-def check_manifest(data: Dict[str, Any], min_clips: int) -> List[str]:
-    errs: List[str] = []
-    clips = data.get("clips")
-    if not isinstance(clips, list) or len(clips) < min_clips:
-        errs.append(f"Need >= {min_clips} clips, got {len(clips) if isinstance(clips, list) else 0}")
-        return errs
-    for i, item in enumerate(clips):
-        for req in ("id", "path", "expected_bpm", "expected_key", "expected_style", "license"):
-            if req not in item:
-                errs.append(f"Clip {i} missing {req}")
-    return errs
+          def check_manifest(data: Dict[str, Any], min_clips: int) -> List[str]:
+              errs: List[str] = []
+              clips = data.get("clips")
+              if not isinstance(clips, list) or len(clips) < min_clips:
+                  errs.append(f"Need >= {min_clips} clips, got {len(clips) if isinstance(clips, list) else 0}")
+                  return errs
+              for i, item in enumerate(clips):
+                  for req in ("id", "path", "expected_bpm", "expected_key", "expected_style", "license"):
+                      if req not in item:
+                          errs.append(f"Clip {i} missing {req}")
+              return errs
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--manifest", required=True)
-    ap.add_argument("--mode", choices=["smoke", "gate"], default="smoke")
-    ap.add_argument("--min-clips", type=int, default=0)
-    args = ap.parse_args()
+          def main() -> int:
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--manifest", required=True)
+              ap.add_argument("--mode", choices=["smoke", "gate"], default="smoke")
+              ap.add_argument("--min-clips", type=int, default=0)
+              args = ap.parse_args()
 
-    with open(args.manifest, "r", encoding="utf-8") as f:
-        data = json.load(f)
+              with open(args.manifest, "r", encoding="utf-8") as f:
+                  data = json.load(f)
 
-    needed = args.min_clips if args.min_clips > 0 else (15 if args.mode == "gate" else 1)
-    errs = check_manifest(data, needed)
-    if errs:
-        for e in errs:
-            print(f"FAIL: {e}")
-        return 1
-    print(f"PASS: manifest={args.manifest} mode={args.mode} count={len(data['clips'])}")
-    return 0
+              needed = args.min_clips if args.min_clips > 0 else (15 if args.mode == "gate" else 1)
+              errs = check_manifest(data, needed)
+              if errs:
+                  for e in errs:
+                      print(f"FAIL: {e}")
+                  return 1
+              print(f"PASS: manifest={args.manifest} mode={args.mode} count={len(data['clips'])}")
+              return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
-EOF
+          if __name__ == "__main__":
+              sys.exit(main())
+          """,
+              "README.md": """
+          # AI Live Band
 
-          cat <<'EOF' > README.md
-# AI Live Band
+          ## Setup & Env Vars
+          - Server: `REAL_ANALYSIS` (`false`/`true`), `MODELS_DIR` (`./models`), `REDIS_URL`, `REDIS_FALLBACK_MEMORY` (`true`), `DEV_AUTH_ALLOW_ANON` (`false`), `JWT_SECRET` / `JWT_PUBLIC_KEY` / `DEVICE_TOKENS`, `OPTIN_FERNET_KEY`, `OPTIN_DATA_DIR`.
+          - Client runtime config (no secrets in binary): `AI_LIVE_BAND_WSS_URL`, `AI_LIVE_BAND_TOKEN`.
 
-## Setup & Env Vars
-- Server: `REAL_ANALYSIS` (`false`/`true`), `MODELS_DIR` (`./models`), `REDIS_URL`, `REDIS_FALLBACK_MEMORY` (`true`), `DEV_AUTH_ALLOW_ANON` (`false`), `JWT_SECRET` / `JWT_PUBLIC_KEY` / `DEVICE_TOKENS`, `OPTIN_FERNET_KEY`, `OPTIN_DATA_DIR`.
-- Client runtime config (no secrets in binary): `AI_LIVE_BAND_WSS_URL`, `AI_LIVE_BAND_TOKEN`.
+          ## Run Commands
+          - Smoke manifest (non-blocking): `python3 eval/eval.py --manifest eval/sample_manifest.json --mode smoke --min-clips 5`
+          - Deployment gate (15-25 clips): `python3 eval/eval.py --manifest eval/eval_manifest.json --mode gate`
+          - Server: `uvicorn server.app:app --host 0.0.0.0 --port 8765`
 
-## Run Commands
-- Smoke manifest (non-blocking): `python3 eval/eval.py --manifest eval/sample_manifest.json --mode smoke --min-clips 5`
-- Deployment gate (15-25 clips): `python3 eval/eval.py --manifest eval/eval_manifest.json --mode gate`
-- Server: `uvicorn server.app:app --host 0.0.0.0 --port 8765`
+          ## Latency Measurement
+          - Server logs JSON `latency_histogram` with `p50_ms` and `p95_ms` per `session_id`.
+          - Client displays opt-in telemetry `p50` and `p95` without blocking UI.
 
-## Latency Measurement
-- Server logs JSON `latency_histogram` with `p50_ms` and `p95_ms` per `session_id`.
-- Client displays opt-in telemetry `p50` and `p95` without blocking UI.
+          ## Dependencies, Licenses, Cost & Local Fallbacks
+          | Dependency | License | Cost | Local Fallback |
+          |---|---|---|---|
+          | JUCE 8.0.6 | GPLv3 / Commercial | Free open-source / paid comm | Local CMake build |
+          | TinySoundFont (`tsf.h`) | MIT | Free | Vendored header |
+          | SoundFont (`.sf2`) | Check SF2 license | Free | Bundled binary asset |
+          | IXWebSocket `v11.4.4` | BSD-3-Clause | Free | Offline local metronome |
+          | FastAPI + Uvicorn | MIT / BSD-3-Clause | Free | Local Python process |
+          | Redis | RSALv2/SSPL/BSD | Free self-hosted | `REDIS_FALLBACK_MEMORY=true` |
+          | PyJWT + cryptography | MIT / Apache-2 / BSD | Free | Local token check |
+          | NumPy | BSD-3-Clause | Free | Local CPU math |
+          | librosa | ISC | Free | 120 BPM / C major fallback |
+          | onnxruntime | MIT | Free | Default `"unknown"` / fallback |
+          """,
+          }
 
-## Dependencies, Licenses, Cost & Local Fallbacks
-| Dependency | License | Cost | Local Fallback |
-|---|---|---|---|
-| JUCE 8.0.6 | GPLv3 / Commercial | Free open-source / paid comm | Local CMake build |
-| TinySoundFont (`tsf.h`) | MIT | Free | Vendored header |
-| SoundFont (`.sf2`) | Check SF2 license | Free | Bundled binary asset |
-| IXWebSocket `v11.4.4` | BSD-3-Clause | Free | Offline local metronome |
-| FastAPI + Uvicorn | MIT / BSD-3-Clause | Free | Local Python process |
-| Redis | RSALv2/SSPL/BSD | Free self-hosted | `REDIS_FALLBACK_MEMORY=true` |
-| PyJWT + cryptography | MIT / Apache-2 / BSD | Free | Local token check |
-| NumPy | BSD-3-Clause | Free | Local CPU math |
-| librosa | ISC | Free | 120 BPM / C major fallback |
-| onnxruntime | MIT | Free | Default `"unknown"` / fallback |
-EOF
+          import textwrap
+          for rel_path, raw_content in FILES.items():
+              parent = os.path.dirname(rel_path)
+              if parent:
+                  os.makedirs(parent, exist_ok=True)
+              cleaned = textwrap.dedent(raw_content).lstrip("\n")
+              with open(rel_path, "w", encoding="utf-8") as fh:
+                  fh.write(cleaned)
+              print(f"Wrote {rel_path}")
+
+          py_compile.compile("server/app.py", doraise=True)
+          py_compile.compile("eval/eval.py", doraise=True)
+          with open("eval/manifest_schema.json", "r", encoding="utf-8") as fh:
+              json.load(fh)
+          with open("eval/sample_manifest.json", "r", encoding="utf-8") as fh:
+              json.load(fh)
+          print("All Python and JSON files verified.")
+          PY
 
           python3 eval/eval.py --manifest eval/sample_manifest.json --mode smoke --min-clips 5
 
