@@ -728,8 +728,7 @@ jobs:
               }
               void SoundFontSynth::noteOn(int channel, int pitch, float velocity) {
                   std::lock_guard<std::mutex> lk(mtx);
-                  if (!tinyFont) return;
-                  tsf_channel_note_on(tinyFont, channel, juce::jlimit(0, 127, pitch), juce::jlimit(0.0f, 1.0f, velocity));
+                  if (tinyFont) tsf_channel_note_on(tinyFont, channel, juce::jlimit(0, 127, pitch), juce::jlimit(0.0f, 1.0f, velocity));
               }
               void SoundFontSynth::noteOff(int channel, int pitch) {
                   std::lock_guard<std::mutex> lk(mtx);
@@ -983,8 +982,7 @@ jobs:
               }
               void SoundFontSynth::noteOn(int channel, int pitch, float velocity) {
                   std::lock_guard<std::mutex> lk(mtx);
-                  if (!tinyFont) return;
-                  tsf_channel_note_on(tinyFont, channel, juce::jlimit(0, 127, pitch), juce::jlimit(0.0f, 1.0f, velocity));
+                  if (tinyFont) tsf_channel_note_on(tinyFont, channel, juce::jlimit(0, 127, pitch), juce::jlimit(0.0f, 1.0f, velocity));
               }
               void SoundFontSynth::noteOff(int channel, int pitch) {
                   std::lock_guard<std::mutex> lk(mtx);
