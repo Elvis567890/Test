@@ -2,10 +2,7 @@ name: Compile, Bundle, and Smoke Test (Server, Windows, Android)
 
 on:
   push:
-...
-
-
-    branches: [ main, master, first-prototype ]
+ branches: [ main, master, first-prototype ]
 
   pull_request:
 
