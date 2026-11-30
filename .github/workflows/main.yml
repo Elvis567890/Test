@@ -1382,7 +1382,7 @@ jobs:
             android-apk-build/compiled_res.zip
 
           mkdir -p android-apk-build/classes
-          javac -source 17 -target 17 \
+          javac --release 17 \
             -cp "$ANDROID_JAR" \
             -d android-apk-build/classes \
             $(find android-apk-build/src android-apk-build/gen -name "*.java")
@@ -1392,6 +1392,8 @@ jobs:
             --output android-apk-build/dex \
             $(find android-apk-build/classes -name "*.class")
 
+          test -f android-apk-build/dex/classes.dex
+          cp android-apk-build/dex/classes.dex android-apk-build/apk-staging/classes.dex
           cp android-apk-build/unsigned_base.apk android-apk-build/apk-staging/unaligned.apk
           (cd android-apk-build/apk-staging && zip -q unaligned.apk classes.dex && zip -qr unaligned.apk lib)
 
