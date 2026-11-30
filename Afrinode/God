@@ -184,7 +184,23 @@ jobs:
           EOF
 
           python3 - <<'PY'
-          import os, textwrap
+          import os, re, textwrap
+
+          arranger_path = "Source/Arranger.cpp"
+          if os.path.exists(arranger_path):
+              with open(arranger_path, "r", encoding="utf-8") as f:
+                  src = f.read()
+              # Fix const char* -> uint8_t* / unsigned char* qualifier-dropping casts
+              patched = re.sub(
+                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>",
+                  "reinterpret_cast<const uint8_t*>",
+                  src,
+              )
+              if patched != src:
+                  if "#include <cstdint>" not in patched:
+                      patched = "#include <cstdint>\n" + patched
+                  with open(arranger_path, "w", encoding="utf-8") as f:
+                      f.write(patched)
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -326,7 +342,10 @@ jobs:
       - name: Configure and Build Linux Release
         run: |
           set -euo pipefail
-          cmake -B build-linux -G Ninja "-DCMAKE_BUILD_TYPE=Release" "-DUSE_TLS=OFF"
+          cmake -B build-linux -G Ninja \
+            "-DCMAKE_BUILD_TYPE=Release" \
+            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
+            "-DUSE_TLS=OFF"
           cmake --build build-linux --parallel
 
       - name: Bundle and Upload Linux Artifact
@@ -421,7 +440,22 @@ jobs:
           '@ | Set-Content -Path CMakeLists.txt -Encoding UTF8
 
           @'
-          import os, textwrap
+          import os, re, textwrap
+
+          arranger_path = "Source/Arranger.cpp"
+          if os.path.exists(arranger_path):
+              with open(arranger_path, "r", encoding="utf-8") as f:
+                  src = f.read()
+              patched = re.sub(
+                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>",
+                  "reinterpret_cast<const uint8_t*>",
+                  src,
+              )
+              if patched != src:
+                  if "#include <cstdint>" not in patched:
+                      patched = "#include <cstdint>\n" + patched
+                  with open(arranger_path, "w", encoding="utf-8") as f:
+                      f.write(patched)
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -564,7 +598,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -B build-win -A x64 "-DUSE_TLS=OFF"
+          cmake -B build-win -A x64 "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DUSE_TLS=OFF"
           cmake --build build-win --config Release --parallel
 
       - name: Bundle and Upload Windows Artifact
@@ -657,7 +691,22 @@ jobs:
           EOF
 
           python3 - <<'PY'
-          import os, textwrap
+          import os, re, textwrap
+
+          arranger_path = "Source/Arranger.cpp"
+          if os.path.exists(arranger_path):
+              with open(arranger_path, "r", encoding="utf-8") as f:
+                  src = f.read()
+              patched = re.sub(
+                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>",
+                  "reinterpret_cast<const uint8_t*>",
+                  src,
+              )
+              if patched != src:
+                  if "#include <cstdint>" not in patched:
+                      patched = "#include <cstdint>\n" + patched
+                  with open(arranger_path, "w", encoding="utf-8") as f:
+                      f.write(patched)
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -802,6 +851,7 @@ jobs:
           cmake -B build-macos \
             "-DCMAKE_BUILD_TYPE=Release" \
             "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
+            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
             "-DUSE_TLS=OFF"
           cmake --build build-macos --config Release --parallel
 
@@ -911,7 +961,22 @@ jobs:
           EOF
 
           python3 - <<'PY'
-          import os, textwrap
+          import os, re, textwrap
+
+          arranger_path = "Source/Arranger.cpp"
+          if os.path.exists(arranger_path):
+              with open(arranger_path, "r", encoding="utf-8") as f:
+                  src = f.read()
+              patched = re.sub(
+                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>",
+                  "reinterpret_cast<const uint8_t*>",
+                  src,
+              )
+              if patched != src:
+                  if "#include <cstdint>" not in patched:
+                      patched = "#include <cstdint>\n" + patched
+                  with open(arranger_path, "w", encoding="utf-8") as f:
+                      f.write(patched)
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -1057,6 +1122,7 @@ jobs:
             "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_RESOLVED}/build/cmake/android.toolchain.cmake" \
             "-DANDROID_ABI=arm64-v8a" \
             "-DANDROID_PLATFORM=android-26" \
+            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
             "-DUSE_TLS=OFF"
           cmake --build build-android --parallel
 
