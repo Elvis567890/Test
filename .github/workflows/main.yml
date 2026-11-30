@@ -192,11 +192,16 @@ jobs:
                   with open(arranger_path, "r", encoding="utf-8") as f:
                       src = f.read()
 
-                  # Fix single-size-arg IXWebSocketSendData construction
+                  src = re.sub(
+                      r"ix::IXWebSocketBinaryData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
+                      r"std::string \1(\2, '\\0');",
+                      src,
+                  )
+
                   src = re.sub(
                       r"ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
                       lambda m: (
-                          f"ix::IXWebSocketBinaryData {m.group(1)}_bytes({m.group(2)});\n"
+                          f"std::string {m.group(1)}_bytes({m.group(2)}, '\\0');\n"
                           f"    ix::IXWebSocketSendData {m.group(1)}({m.group(1)}_bytes);"
                           if not m.group(2).strip().endswith("_bytes") and '"' not in m.group(2)
                           else m.group(0)
@@ -204,7 +209,6 @@ jobs:
                       src,
                   )
 
-                  # Fix const char* / const buffers cast to mutable uint8_t*
                   src = re.sub(
                       r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
                       lambda m: (
@@ -216,7 +220,7 @@ jobs:
                       flags=re.DOTALL,
                   )
 
-                  for hdr in ("#include <cstdint>", "#include <cstring>"):
+                  for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>"):
                       if hdr not in src:
                           src = hdr + "\n" + src
 
@@ -474,9 +478,15 @@ jobs:
                       src = f.read()
 
                   src = re.sub(
+                      r"ix::IXWebSocketBinaryData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
+                      r"std::string \1(\2, '\\0');",
+                      src,
+                  )
+
+                  src = re.sub(
                       r"ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
                       lambda m: (
-                          f"ix::IXWebSocketBinaryData {m.group(1)}_bytes({m.group(2)});\n"
+                          f"std::string {m.group(1)}_bytes({m.group(2)}, '\\0');\n"
                           f"    ix::IXWebSocketSendData {m.group(1)}({m.group(1)}_bytes);"
                           if not m.group(2).strip().endswith("_bytes") and '"' not in m.group(2)
                           else m.group(0)
@@ -495,7 +505,7 @@ jobs:
                       flags=re.DOTALL,
                   )
 
-                  for hdr in ("#include <cstdint>", "#include <cstring>"):
+                  for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>"):
                       if hdr not in src:
                           src = hdr + "\n" + src
 
@@ -747,9 +757,15 @@ jobs:
                       src = f.read()
 
                   src = re.sub(
+                      r"ix::IXWebSocketBinaryData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
+                      r"std::string \1(\2, '\\0');",
+                      src,
+                  )
+
+                  src = re.sub(
                       r"ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
                       lambda m: (
-                          f"ix::IXWebSocketBinaryData {m.group(1)}_bytes({m.group(2)});\n"
+                          f"std::string {m.group(1)}_bytes({m.group(2)}, '\\0');\n"
                           f"    ix::IXWebSocketSendData {m.group(1)}({m.group(1)}_bytes);"
                           if not m.group(2).strip().endswith("_bytes") and '"' not in m.group(2)
                           else m.group(0)
@@ -768,7 +784,7 @@ jobs:
                       flags=re.DOTALL,
                   )
 
-                  for hdr in ("#include <cstdint>", "#include <cstring>"):
+                  for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>"):
                       if hdr not in src:
                           src = hdr + "\n" + src
 
@@ -1044,9 +1060,15 @@ jobs:
                       src = f.read()
 
                   src = re.sub(
+                      r"ix::IXWebSocketBinaryData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
+                      r"std::string \1(\2, '\\0');",
+                      src,
+                  )
+
+                  src = re.sub(
                       r"ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
                       lambda m: (
-                          f"ix::IXWebSocketBinaryData {m.group(1)}_bytes({m.group(2)});\n"
+                          f"std::string {m.group(1)}_bytes({m.group(2)}, '\\0');\n"
                           f"    ix::IXWebSocketSendData {m.group(1)}({m.group(1)}_bytes);"
                           if not m.group(2).strip().endswith("_bytes") and '"' not in m.group(2)
                           else m.group(0)
@@ -1065,7 +1087,7 @@ jobs:
                       flags=re.DOTALL,
                   )
 
-                  for hdr in ("#include <cstdint>", "#include <cstring>"):
+                  for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>"):
                       if hdr not in src:
                           src = hdr + "\n" + src
 
