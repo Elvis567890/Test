@@ -1029,7 +1029,7 @@ jobs:
           sudo apt-get install -y \
             libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
             libxinerama-dev libxrandr-dev libxrender-dev \
-            libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev ninja-build zip
+            libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev ninja-build zip openjdk-17-jdk
 
           SDK_ROOT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
           SDKMGR=$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager | head -n 1)
@@ -1291,7 +1291,10 @@ jobs:
         run: |
           set -euo pipefail
           NINJA_BIN="$(command -v ninja)"
-          mkdir -p android-apk-project/app/src/main/jniLibs android-apk-project/app/src/main/java/com/ailiveband/app
+          BUILD_TOOLS="${ANDROID_SDK_RESOLVED}/build-tools/34.0.0"
+          ANDROID_JAR="${ANDROID_SDK_RESOLVED}/platforms/android-34/android.jar"
+          rm -rf android-apk-build dist-android
+          mkdir -p android-apk-build/src/com/ailiveband/app android-apk-build/res/values android-apk-build/dex android-apk-build/apk-staging/lib dist-android
 
           for ABI in arm64-v8a armeabi-v7a; do
             BUILD_DIR="build-android-${ABI}"
@@ -1304,30 +1307,34 @@ jobs:
               "-DUSE_TLS=OFF"
             cmake --build "${BUILD_DIR}" --parallel
 
-            mkdir -p "android-apk-project/app/src/main/jniLibs/${ABI}"
+            mkdir -p "android-apk-build/apk-staging/lib/${ABI}"
             SO_FILE=$(find "${BUILD_DIR}" -maxdepth 5 \( -name "libAILiveBand.so" -o -name "libAI Live Band.so" \) | head -n 1)
             if [ -z "$SO_FILE" ]; then
               SO_FILE=$(find "${BUILD_DIR}" -maxdepth 5 -name "*.so" ! -path "*/_deps/*" | head -n 1)
             fi
             test -n "$SO_FILE"
-            cp "$SO_FILE" "android-apk-project/app/src/main/jniLibs/${ABI}/libAILiveBand.so"
+            cp "$SO_FILE" "android-apk-build/apk-staging/lib/${ABI}/libAILiveBand.so"
           done
 
-          cat <<'EOF' > android-apk-project/settings.gradle
-          rootProject.name = "AILiveBand"
-          include(":app")
+          cat <<'EOF' > android-apk-build/res/values/strings.xml
+          <resources>
+              <string name="app_name">AI Live Band</string>
+          </resources>
           EOF
 
-          cat <<'EOF' > android-apk-project/app/src/main/AndroidManifest.xml
+          cat <<'EOF' > android-apk-build/AndroidManifest.xml
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              package="com.ailiveband.app">
+              package="com.ailiveband.app"
+              android:versionCode="5"
+              android:versionName="0.5.0">
+              <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <application
-                  android:label="AI Live Band"
+                  android:label="@string/app_name"
                   android:hasCode="true">
                   <activity
-                      android:name=".MainActivity"
+                      android:name="com.ailiveband.app.MainActivity"
                       android:exported="true"
                       android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
@@ -1339,7 +1346,7 @@ jobs:
           </manifest>
           EOF
 
-          cat <<'EOF' > android-apk-project/app/src/main/java/com/ailiveband/app/MainActivity.java
+          cat <<'EOF' > android-apk-build/src/com/ailiveband/app/MainActivity.java
           package com.ailiveband.app;
 
           import android.app.Activity;
@@ -1366,67 +1373,50 @@ jobs:
           }
           EOF
 
-          cat <<'EOF' > android-apk-project/app/build.gradle
-          plugins {
-              id "com.android.application" version "8.2.2" apply false
-          }
-          EOF
-          cat <<'EOF' > android-apk-project/build.gradle
-          buildscript {
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-              dependencies {
-                  classpath "com.android.tools.build:gradle:8.2.2"
-              }
-          }
-          allprojects {
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-          EOF
-          cat <<'EOF' > android-apk-project/app/build.gradle
-          apply plugin: "com.android.application"
+          "$BUILD_TOOLS/aapt2" compile --dir android-apk-build/res -o android-apk-build/compiled_res.zip
+          "$BUILD_TOOLS/aapt2" link \
+            -o android-apk-build/unsigned_base.apk \
+            -I "$ANDROID_JAR" \
+            --manifest android-apk-build/AndroidManifest.xml \
+            --java android-apk-build/gen \
+            android-apk-build/compiled_res.zip
 
-          android {
-              namespace "com.ailiveband.app"
-              compileSdk 34
+          mkdir -p android-apk-build/classes
+          javac -source 17 -target 17 \
+            -cp "$ANDROID_JAR" \
+            -d android-apk-build/classes \
+            $(find android-apk-build/src android-apk-build/gen -name "*.java")
 
-              defaultConfig {
-                  applicationId "com.ailiveband.app"
-                  minSdk 29
-                  targetSdk 34
-                  versionCode 5
-                  versionName "0.5.0"
-                  ndk {
-                      abiFilters "arm64-v8a", "armeabi-v7a"
-                  }
-              }
+          "$BUILD_TOOLS/d8" \
+            --lib "$ANDROID_JAR" \
+            --output android-apk-build/dex \
+            $(find android-apk-build/classes -name "*.class")
 
-              sourceSets {
-                  main {
-                      jniLibs.srcDirs = ["src/main/jniLibs"]
-                  }
-              }
-          }
-          EOF
+          cp android-apk-build/unsigned_base.apk android-apk-build/apk-staging/unaligned.apk
+          (cd android-apk-build/apk-staging && zip -q unaligned.apk classes.dex && zip -qr unaligned.apk lib)
 
-          echo "sdk.dir=${ANDROID_SDK_RESOLVED}" > android-apk-project/local.properties
-          GRADLE_BIN=$(command -v gradle || true)
-          if [ -z "$GRADLE_BIN" ]; then
-            curl -fsSL -o /tmp/gradle.zip "https://services.gradle.org/distributions/gradle-8.5-bin.zip"
-            unzip -q /tmp/gradle.zip -d /opt/gradle
-            GRADLE_BIN="/opt/gradle/gradle-8.5/bin/gradle"
-          fi
-          (cd android-apk-project && "$GRADLE_BIN" assembleDebug --no-daemon)
+          "$BUILD_TOOLS/zipalign" -p -f 4 android-apk-build/apk-staging/unaligned.apk android-apk-build/aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$ANDROID_NDK_RESOLVED/../debug.keystore" \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "dist-android/AILiveBand-0.5.0-debug.apk" \
+            android-apk-build/aligned.apk 2>/dev/null || (
+              keytool -genkeypair -v \
+                -keystore android-apk-build/debug.keystore \
+                -storepass android -keypass android \
+                -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=AILiveBand, OU=Dev, O=AILiveBand, L=City, S=State, C=US"
+              "$BUILD_TOOLS/apksigner" sign \
+                --ks android-apk-build/debug.keystore \
+                --ks-key-alias androiddebugkey \
+                --ks-pass pass:android \
+                --key-pass pass:android \
+                --out "dist-android/AILiveBand-0.5.0-debug.apk" \
+                android-apk-build/aligned.apk
+            )
 
-          mkdir -p dist-android
-          APK_PATH=$(find android-apk-project/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
-          test -n "$APK_PATH"
-          cp "$APK_PATH" "dist-android/AILiveBand-0.5.0-debug.apk"
           cat <<'EOF' > dist-android/install.sh
           #!/usr/bin/env bash
           set -euo pipefail
