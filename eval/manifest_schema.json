@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AI Live Band Eval Manifest",
+  "type": "object",
+  "required": ["version", "purpose", "clips"],
+  "properties": {
+    "version": { "type": "string" },
+    "purpose": { "type": "string", "enum": ["smoke_test", "deployment_gate"] },
+    "clips": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "path", "expected_bpm", "expected_key", "expected_style", "license"],
+        "properties": {
+          "id": { "type": "string" },
+          "path": { "type": "string" },
+          "expected_bpm": { "type": "number" },
+          "expected_key": { "type": "string" },
+          "expected_style": { "type": "string" },
+          "license": { "type": "string" }
+        }
+      }
+    }
+  }
+}

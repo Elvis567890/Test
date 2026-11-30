@@ -1,1 +1,8 @@
-websockets>=13,<16
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+redis>=5.0.0
+pyjwt>=2.9.0
+cryptography>=43.0.0
+numpy>=1.26.0
+librosa>=0.10.2
+onnxruntime>=1.19.0

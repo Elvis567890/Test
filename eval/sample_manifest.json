@@ -1,0 +1,11 @@
+{
+  "version": "1.0-smoke",
+  "purpose": "smoke_test",
+  "clips": [
+    {"id": "smoke_1", "path": "fixtures/smoke_1.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
+    {"id": "smoke_2", "path": "fixtures/smoke_2.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
+    {"id": "smoke_3", "path": "fixtures/smoke_3.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
+    {"id": "smoke_4", "path": "fixtures/smoke_4.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
+    {"id": "smoke_5", "path": "fixtures/smoke_5.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"}
+  ]
+}
