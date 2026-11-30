@@ -21,3 +21,4 @@
       - name: Build Android App Bundle
         run: |
           ./gradlew bundleRelease
+
