@@ -445,10 +445,14 @@ jobs:
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-26 \
             -DCMAKE_POLICY_VERSION_MINIMUM="3.5"
-          cmake --build build-android --parallel
+          cmake --build build-android --config Release --parallel
 
       - name: Upload Android Build Output
         uses: actions/upload-artifact@v4
         with:
           name: AILiveBand-Android-arm64
-          path: build-android/
+          path: |
+            build-android/**/*.apk
+            build-android/**/*.aab
+            build-android/
+          if-no-files-found: warn
