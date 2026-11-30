@@ -210,10 +210,16 @@ jobs:
                   )
 
                   src = re.sub(
+                      r"\buint8_t\s*\*\s*(\w+)\s*=\s*reinterpret_cast<\s*uint8_t\s*\*\s*>\(\s*([^;]+?)\s*\)\s*;",
+                      r"const uint8_t* \1 = reinterpret_cast<const uint8_t*>(\2);",
+                      src,
+                  )
+
+                  src = re.sub(
                       r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
                       lambda m: (
                           f"reinterpret_cast<const uint8_t*>({m.group(1).strip()})"
-                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", "std::string_view"))
+                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", ".data()", "std::string_view"))
                           else m.group(0)
                       ),
                       src,
@@ -495,10 +501,16 @@ jobs:
                   )
 
                   src = re.sub(
+                      r"\buint8_t\s*\*\s*(\w+)\s*=\s*reinterpret_cast<\s*uint8_t\s*\*\s*>\(\s*([^;]+?)\s*\)\s*;",
+                      r"const uint8_t* \1 = reinterpret_cast<const uint8_t*>(\2);",
+                      src,
+                  )
+
+                  src = re.sub(
                       r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
                       lambda m: (
                           f"reinterpret_cast<const uint8_t*>({m.group(1).strip()})"
-                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", "std::string_view"))
+                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", ".data()", "std::string_view"))
                           else m.group(0)
                       ),
                       src,
@@ -774,10 +786,16 @@ jobs:
                   )
 
                   src = re.sub(
+                      r"\buint8_t\s*\*\s*(\w+)\s*=\s*reinterpret_cast<\s*uint8_t\s*\*\s*>\(\s*([^;]+?)\s*\)\s*;",
+                      r"const uint8_t* \1 = reinterpret_cast<const uint8_t*>(\2);",
+                      src,
+                  )
+
+                  src = re.sub(
                       r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
                       lambda m: (
                           f"reinterpret_cast<const uint8_t*>({m.group(1).strip()})"
-                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", "std::string_view"))
+                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", ".data()", "std::string_view"))
                           else m.group(0)
                       ),
                       src,
@@ -1077,10 +1095,16 @@ jobs:
                   )
 
                   src = re.sub(
+                      r"\buint8_t\s*\*\s*(\w+)\s*=\s*reinterpret_cast<\s*uint8_t\s*\*\s*>\(\s*([^;]+?)\s*\)\s*;",
+                      r"const uint8_t* \1 = reinterpret_cast<const uint8_t*>(\2);",
+                      src,
+                  )
+
+                  src = re.sub(
                       r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
                       lambda m: (
                           f"reinterpret_cast<const uint8_t*>({m.group(1).strip()})"
-                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", "std::string_view"))
+                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", ".data()", "std::string_view"))
                           else m.group(0)
                       ),
                       src,
