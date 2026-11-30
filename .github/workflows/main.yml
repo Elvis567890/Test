@@ -1,10 +1,9 @@
-Name: Compile, Bundle, and Smoke Test (Server, Windows, Android)
-
-
+name: Compile, Bundle, and Smoke Test (Server, Windows, Android)
 
 on:
-
   push:
+...
+
 
     branches: [ main, master, first-prototype ]
 
