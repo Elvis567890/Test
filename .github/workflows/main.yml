@@ -117,7 +117,7 @@ jobs:
             libwebkit2gtk-4.1-dev libglu1-mesa-dev mesa-common-dev \
             libcurl4-openssl-dev ninja-build
 
-      - name: Prepare Sources, Assets, and JUCE
+      - name: Prepare Sources, CMake, Assets, and JUCE
         run: |
           set -euo pipefail
           mkdir -p Source
@@ -131,6 +131,58 @@ jobs:
           fi
           [ -d JUCE ] || git clone --depth 1 --branch "${JUCE_VERSION}" https://github.com/juce-framework/JUCE.git JUCE
 
+          cat <<'EOF' > CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22)
+          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+            add_subdirectory(JUCE)
+          endif()
+
+          set(USE_TLS OFF CACHE BOOL "" FORCE)
+          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+          set(USE_TEST OFF CACHE BOOL "" FORCE)
+          set(USE_WS OFF CACHE BOOL "" FORCE)
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+          include(FetchContent)
+          FetchContent_Declare(
+            ixwebsocket
+            GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+            GIT_TAG        v11.4.4
+          )
+          FetchContent_MakeAvailable(ixwebsocket)
+
+          if(COMMAND juce_add_binary_data)
+            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
+            juce_add_gui_app(AILiveBand
+              PRODUCT_NAME "AI Live Band"
+              COMPANY_NAME "AILiveBand"
+              VERSION "0.5.0"
+              MICROPHONE_PERMISSION_ENABLED TRUE
+              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+            )
+            juce_generate_juce_header(AILiveBand)
+            target_sources(AILiveBand PRIVATE
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
+            )
+            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+            target_link_libraries(AILiveBand
+              PRIVATE BinaryData
+                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+                juce::juce_gui_extra juce::juce_events ixwebsocket
+              PUBLIC
+                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+            )
+          endif()
+          EOF
+
           python3 - <<'PY'
           import os, textwrap
 
@@ -140,9 +192,7 @@ jobs:
               #include <JuceHeader.h>
               #include <mutex>
               #include <vector>
-
               struct tsf;
-
               class SoundFontSynth {
               public:
                   SoundFontSynth();
@@ -168,7 +218,6 @@ jobs:
               #include "tsf.h"
               #include "SoundFontSynth.h"
               #include "BinaryData.h"
-
               SoundFontSynth::SoundFontSynth() = default;
               SoundFontSynth::~SoundFontSynth() {
                   std::lock_guard<std::mutex> lk(mtx);
@@ -241,7 +290,6 @@ jobs:
               "Source/Main.cpp": """
               #include <JuceHeader.h>
               #include "MainComponent.h"
-
               class AILiveBandApplication : public juce::JUCEApplication {
               public:
                   const juce::String getApplicationName() override { return ProjectInfo::projectName; }
@@ -278,10 +326,7 @@ jobs:
       - name: Configure and Build Linux Release
         run: |
           set -euo pipefail
-          cmake -B build-linux -G Ninja \
-            "-DCMAKE_BUILD_TYPE=Release" \
-            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
-            "-DUSE_TLS=OFF"
+          cmake -B build-linux -G Ninja "-DCMAKE_BUILD_TYPE=Release" "-DUSE_TLS=OFF"
           cmake --build build-linux --parallel
 
       - name: Bundle and Upload Linux Artifact
@@ -304,7 +349,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Prepare Sources, Assets, and JUCE
+      - name: Prepare Sources, CMake, Assets, and JUCE
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -322,6 +367,58 @@ jobs:
           if (!(Test-Path JUCE)) {
             git clone --depth 1 --branch ${{ env.JUCE_VERSION }} https://github.com/juce-framework/JUCE.git JUCE
           }
+
+          @'
+          cmake_minimum_required(VERSION 3.22)
+          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+            add_subdirectory(JUCE)
+          endif()
+
+          set(USE_TLS OFF CACHE BOOL "" FORCE)
+          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+          set(USE_TEST OFF CACHE BOOL "" FORCE)
+          set(USE_WS OFF CACHE BOOL "" FORCE)
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+          include(FetchContent)
+          FetchContent_Declare(
+            ixwebsocket
+            GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+            GIT_TAG        v11.4.4
+          )
+          FetchContent_MakeAvailable(ixwebsocket)
+
+          if(COMMAND juce_add_binary_data)
+            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
+            juce_add_gui_app(AILiveBand
+              PRODUCT_NAME "AI Live Band"
+              COMPANY_NAME "AILiveBand"
+              VERSION "0.5.0"
+              MICROPHONE_PERMISSION_ENABLED TRUE
+              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+            )
+            juce_generate_juce_header(AILiveBand)
+            target_sources(AILiveBand PRIVATE
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
+            )
+            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+            target_link_libraries(AILiveBand
+              PRIVATE BinaryData
+                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+                juce::juce_gui_extra juce::juce_events ixwebsocket
+              PUBLIC
+                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+            )
+          endif()
+          '@ | Set-Content -Path CMakeLists.txt -Encoding UTF8
 
           @'
           import os, textwrap
@@ -467,7 +564,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -B build-win -A x64 "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DUSE_TLS=OFF"
+          cmake -B build-win -A x64 "-DUSE_TLS=OFF"
           cmake --build build-win --config Release --parallel
 
       - name: Bundle and Upload Windows Artifact
@@ -493,7 +590,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Prepare Sources, Assets, and JUCE
+      - name: Prepare Sources, CMake, Assets, and JUCE
         run: |
           set -euo pipefail
           mkdir -p Source
@@ -506,6 +603,58 @@ jobs:
             fi
           fi
           [ -d JUCE ] || git clone --depth 1 --branch "${JUCE_VERSION}" https://github.com/juce-framework/JUCE.git JUCE
+
+          cat <<'EOF' > CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22)
+          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+            add_subdirectory(JUCE)
+          endif()
+
+          set(USE_TLS OFF CACHE BOOL "" FORCE)
+          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+          set(USE_TEST OFF CACHE BOOL "" FORCE)
+          set(USE_WS OFF CACHE BOOL "" FORCE)
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+          include(FetchContent)
+          FetchContent_Declare(
+            ixwebsocket
+            GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+            GIT_TAG        v11.4.4
+          )
+          FetchContent_MakeAvailable(ixwebsocket)
+
+          if(COMMAND juce_add_binary_data)
+            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
+            juce_add_gui_app(AILiveBand
+              PRODUCT_NAME "AI Live Band"
+              COMPANY_NAME "AILiveBand"
+              VERSION "0.5.0"
+              MICROPHONE_PERMISSION_ENABLED TRUE
+              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+            )
+            juce_generate_juce_header(AILiveBand)
+            target_sources(AILiveBand PRIVATE
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
+            )
+            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+            target_link_libraries(AILiveBand
+              PRIVATE BinaryData
+                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+                juce::juce_gui_extra juce::juce_events ixwebsocket
+              PUBLIC
+                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+            )
+          endif()
+          EOF
 
           python3 - <<'PY'
           import os, textwrap
@@ -579,7 +728,8 @@ jobs:
               }
               void SoundFontSynth::noteOn(int channel, int pitch, float velocity) {
                   std::lock_guard<std::mutex> lk(mtx);
-                  if (tinyFont) tsf_channel_note_on(tinyFont, channel, juce::jlimit(0, 127, pitch), juce::jlimit(0.0f, 1.0f, velocity));
+                  if (!tinyFont) return;
+                  tsf_channel_note_on(tinyFont, channel, juce::jlimit(0, 127, pitch), juce::jlimit(0.0f, 1.0f, velocity));
               }
               void SoundFontSynth::noteOff(int channel, int pitch) {
                   std::lock_guard<std::mutex> lk(mtx);
@@ -653,7 +803,6 @@ jobs:
           cmake -B build-macos \
             "-DCMAKE_BUILD_TYPE=Release" \
             "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
-            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
             "-DUSE_TLS=OFF"
           cmake --build build-macos --config Release --parallel
 
@@ -678,9 +827,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Locate or Install Android NDK
+      - name: Install Host Dependencies for juceaide & Android NDK Build
         run: |
           set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
+            libxinerama-dev libxrandr-dev libxrender-dev \
+            libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev ninja-build
+
           SDK_ROOT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
           NDK_DIR="${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}"
           if [ ! -d "$NDK_DIR" ]; then
@@ -690,7 +845,7 @@ jobs:
           fi
           echo "ANDROID_NDK_RESOLVED=${NDK_DIR}" >> "$GITHUB_ENV"
 
-      - name: Prepare Sources, Assets, and JUCE
+      - name: Prepare Sources, CMake, Assets, and JUCE
         run: |
           set -euo pipefail
           mkdir -p Source
@@ -703,6 +858,58 @@ jobs:
             fi
           fi
           [ -d JUCE ] || git clone --depth 1 --branch "${JUCE_VERSION}" https://github.com/juce-framework/JUCE.git JUCE
+
+          cat <<'EOF' > CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22)
+          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+            add_subdirectory(JUCE)
+          endif()
+
+          set(USE_TLS OFF CACHE BOOL "" FORCE)
+          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+          set(USE_TEST OFF CACHE BOOL "" FORCE)
+          set(USE_WS OFF CACHE BOOL "" FORCE)
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+          include(FetchContent)
+          FetchContent_Declare(
+            ixwebsocket
+            GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+            GIT_TAG        v11.4.4
+          )
+          FetchContent_MakeAvailable(ixwebsocket)
+
+          if(COMMAND juce_add_binary_data)
+            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
+            juce_add_gui_app(AILiveBand
+              PRODUCT_NAME "AI Live Band"
+              COMPANY_NAME "AILiveBand"
+              VERSION "0.5.0"
+              MICROPHONE_PERMISSION_ENABLED TRUE
+              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+            )
+            juce_generate_juce_header(AILiveBand)
+            target_sources(AILiveBand PRIVATE
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
+            )
+            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+            target_link_libraries(AILiveBand
+              PRIVATE BinaryData
+                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+                juce::juce_gui_extra juce::juce_events ixwebsocket
+              PUBLIC
+                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+            )
+          endif()
+          EOF
 
           python3 - <<'PY'
           import os, textwrap
@@ -776,7 +983,8 @@ jobs:
               }
               void SoundFontSynth::noteOn(int channel, int pitch, float velocity) {
                   std::lock_guard<std::mutex> lk(mtx);
-                  if (tinyFont) tsf_channel_note_on(tinyFont, channel, juce::jlimit(0, 127, pitch), juce::jlimit(0.0f, 1.0f, velocity));
+                  if (!tinyFont) return;
+                  tsf_channel_note_on(tinyFont, channel, juce::jlimit(0, 127, pitch), juce::jlimit(0.0f, 1.0f, velocity));
               }
               void SoundFontSynth::noteOff(int channel, int pitch) {
                   std::lock_guard<std::mutex> lk(mtx);
@@ -847,11 +1055,10 @@ jobs:
       - name: Configure and Build Android Native Target (arm64-v8a)
         run: |
           set -euo pipefail
-          cmake -B build-android \
+          cmake -B build-android -G Ninja \
             "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_RESOLVED}/build/cmake/android.toolchain.cmake" \
             "-DANDROID_ABI=arm64-v8a" \
             "-DANDROID_PLATFORM=android-26" \
-            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
             "-DUSE_TLS=OFF"
           cmake --build build-android --parallel
 
