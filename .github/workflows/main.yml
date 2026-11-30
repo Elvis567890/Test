@@ -186,21 +186,42 @@ jobs:
           python3 - <<'PY'
           import os, re, textwrap
 
-          arranger_path = "Source/Arranger.cpp"
-          if os.path.exists(arranger_path):
-              with open(arranger_path, "r", encoding="utf-8") as f:
+          def sanitize_cpp_casts(path: str):
+              if not os.path.exists(path):
+                  return
+              with open(path, "r", encoding="utf-8") as f:
                   src = f.read()
-              # Fix const char* -> uint8_t* / unsigned char* qualifier-dropping casts
+              # Fix reinterpret_cast<uint8_t*>(expr) or reinterpret_cast<unsigned char*>(expr)
+              # when expr is const / string literal / .data() on const string / BinaryData
+              def repl(match):
+                  full = match.group(0)
+                  inner = match.group(1).strip()
+                  const_markers = (
+                      "const ",
+                      "\"\\x",
+                      "\"",
+                      "BinaryData::",
+                      ".c_str()",
+                      "std::string_view",
+                  )
+                  if any(k in inner for k in const_markers):
+                      return f"reinterpret_cast<const uint8_t*>({inner})"
+                  return full
+
               patched = re.sub(
-                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>",
-                  "reinterpret_cast<const uint8_t*>",
+                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
+                  repl,
                   src,
+                  flags=re.DOTALL,
               )
               if patched != src:
                   if "#include <cstdint>" not in patched:
                       patched = "#include <cstdint>\n" + patched
-                  with open(arranger_path, "w", encoding="utf-8") as f:
+                  with open(path, "w", encoding="utf-8") as f:
                       f.write(patched)
+
+          for cpp_file in ("Source/Arranger.cpp", "Source/Scheduler.cpp", "Source/MainComponent.cpp"):
+              sanitize_cpp_casts(cpp_file)
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -442,20 +463,40 @@ jobs:
           @'
           import os, re, textwrap
 
-          arranger_path = "Source/Arranger.cpp"
-          if os.path.exists(arranger_path):
-              with open(arranger_path, "r", encoding="utf-8") as f:
+          def sanitize_cpp_casts(path: str):
+              if not os.path.exists(path):
+                  return
+              with open(path, "r", encoding="utf-8") as f:
                   src = f.read()
+              def repl(match):
+                  full = match.group(0)
+                  inner = match.group(1).strip()
+                  const_markers = (
+                      "const ",
+                      "\"\\x",
+                      "\"",
+                      "BinaryData::",
+                      ".c_str()",
+                      "std::string_view",
+                  )
+                  if any(k in inner for k in const_markers):
+                      return f"reinterpret_cast<const uint8_t*>({inner})"
+                  return full
+
               patched = re.sub(
-                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>",
-                  "reinterpret_cast<const uint8_t*>",
+                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
+                  repl,
                   src,
+                  flags=re.DOTALL,
               )
               if patched != src:
                   if "#include <cstdint>" not in patched:
                       patched = "#include <cstdint>\n" + patched
-                  with open(arranger_path, "w", encoding="utf-8") as f:
+                  with open(path, "w", encoding="utf-8") as f:
                       f.write(patched)
+
+          for cpp_file in ("Source/Arranger.cpp", "Source/Scheduler.cpp", "Source/MainComponent.cpp"):
+              sanitize_cpp_casts(cpp_file)
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -693,20 +734,40 @@ jobs:
           python3 - <<'PY'
           import os, re, textwrap
 
-          arranger_path = "Source/Arranger.cpp"
-          if os.path.exists(arranger_path):
-              with open(arranger_path, "r", encoding="utf-8") as f:
+          def sanitize_cpp_casts(path: str):
+              if not os.path.exists(path):
+                  return
+              with open(path, "r", encoding="utf-8") as f:
                   src = f.read()
+              def repl(match):
+                  full = match.group(0)
+                  inner = match.group(1).strip()
+                  const_markers = (
+                      "const ",
+                      "\"\\x",
+                      "\"",
+                      "BinaryData::",
+                      ".c_str()",
+                      "std::string_view",
+                  )
+                  if any(k in inner for k in const_markers):
+                      return f"reinterpret_cast<const uint8_t*>({inner})"
+                  return full
+
               patched = re.sub(
-                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>",
-                  "reinterpret_cast<const uint8_t*>",
+                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
+                  repl,
                   src,
+                  flags=re.DOTALL,
               )
               if patched != src:
                   if "#include <cstdint>" not in patched:
                       patched = "#include <cstdint>\n" + patched
-                  with open(arranger_path, "w", encoding="utf-8") as f:
+                  with open(path, "w", encoding="utf-8") as f:
                       f.write(patched)
+
+          for cpp_file in ("Source/Arranger.cpp", "Source/Scheduler.cpp", "Source/MainComponent.cpp"):
+              sanitize_cpp_casts(cpp_file)
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -963,20 +1024,40 @@ jobs:
           python3 - <<'PY'
           import os, re, textwrap
 
-          arranger_path = "Source/Arranger.cpp"
-          if os.path.exists(arranger_path):
-              with open(arranger_path, "r", encoding="utf-8") as f:
+          def sanitize_cpp_casts(path: str):
+              if not os.path.exists(path):
+                  return
+              with open(path, "r", encoding="utf-8") as f:
                   src = f.read()
+              def repl(match):
+                  full = match.group(0)
+                  inner = match.group(1).strip()
+                  const_markers = (
+                      "const ",
+                      "\"\\x",
+                      "\"",
+                      "BinaryData::",
+                      ".c_str()",
+                      "std::string_view",
+                  )
+                  if any(k in inner for k in const_markers):
+                      return f"reinterpret_cast<const uint8_t*>({inner})"
+                  return full
+
               patched = re.sub(
-                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>",
-                  "reinterpret_cast<const uint8_t*>",
+                  r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
+                  repl,
                   src,
+                  flags=re.DOTALL,
               )
               if patched != src:
                   if "#include <cstdint>" not in patched:
                       patched = "#include <cstdint>\n" + patched
-                  with open(arranger_path, "w", encoding="utf-8") as f:
+                  with open(path, "w", encoding="utf-8") as f:
                       f.write(patched)
+
+          for cpp_file in ("Source/Arranger.cpp", "Source/Scheduler.cpp", "Source/MainComponent.cpp"):
+              sanitize_cpp_casts(cpp_file)
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -1115,12 +1196,12 @@ jobs:
                       f.write(textwrap.dedent(content).lstrip("\n"))
           PY
 
-      - name: Configure and Build Android Native Target (arm64-v8a)
+      - name: Configure and Build Android Native Target (Universal ARM)
         run: |
           set -euo pipefail
           cmake -B build-android -G Ninja \
             "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_RESOLVED}/build/cmake/android.toolchain.cmake" \
-            "-DANDROID_ABI=arm64-v8a" \
+            "-DANDROID_ABI=arm64-v8a;armeabi-v7a" \
             "-DANDROID_PLATFORM=android-26" \
             "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
             "-DUSE_TLS=OFF"
@@ -1131,9 +1212,9 @@ jobs:
           set -euo pipefail
           mkdir -p dist-android
           find build-android -name "*.so" -exec cp {} dist-android/ \;
-          tar -czf AILiveBand-Android-arm64.tar.gz -C dist-android .
+          tar -czf AILiveBand-Android-Universal.tar.gz -C dist-android .
 
       - uses: actions/upload-artifact@v4
         with:
-          name: AILiveBand-Android-arm64
-          path: AILiveBand-Android-arm64.tar.gz
+          name: AILiveBand-Android-Universal
+          path: AILiveBand-Android-Universal.tar.gz
