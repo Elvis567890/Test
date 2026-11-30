@@ -194,6 +194,21 @@ jobs:
               with open(arranger_path, "r", encoding="utf-8") as f:
                   src = f.read()
 
+              # Fix `ix::IXWebSocketSendData packet(4 + hdrJson.size() + pcmBytes);` -> `std::string packet(..., '\0');`
+              src = re.sub(
+                  r"\b(?:ix::IXWebSocketSendData|std::string)\s+(\w+)\s*\(\s*(4\s*\+\s*hdrJson\.size\(\)\s*\+\s*pcmBytes)\s*\)\s*;",
+                  r"std::string \1(\2, '\\0');",
+                  src,
+              )
+
+              # Fix `dst` pointer initialization from `packet.c_str()` / `packet.data()` so `dst` is mutable `uint8_t*`
+              src = re.sub(
+                  r"\b(?:const\s+)?uint8_t\s*\*\s*dst\s*=\s*reinterpret_cast<\s*(?:const\s+)?uint8_t\s*\*\s*>\(\s*packet\.(?:c_str|data)\(\)\s*\)\s*;",
+                  r"uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());",
+                  src,
+              )
+
+              # Undo any earlier regex that turned a written `dst` pointer into `const uint8_t*`
               src = re.sub(
                   r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)",
                   r"uint8_t* \1",
@@ -467,6 +482,18 @@ jobs:
                   src = f.read()
 
               src = re.sub(
+                  r"\b(?:ix::IXWebSocketSendData|std::string)\s+(\w+)\s*\(\s*(4\s*\+\s*hdrJson\.size\(\)\s*\+\s*pcmBytes)\s*\)\s*;",
+                  r"std::string \1(\2, '\\0');",
+                  src,
+              )
+
+              src = re.sub(
+                  r"\b(?:const\s+)?uint8_t\s*\*\s*dst\s*=\s*reinterpret_cast<\s*(?:const\s+)?uint8_t\s*\*\s*>\(\s*packet\.(?:c_str|data)\(\)\s*\)\s*;",
+                  r"uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());",
+                  src,
+              )
+
+              src = re.sub(
                   r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)",
                   r"uint8_t* \1",
                   src,
@@ -731,6 +758,18 @@ jobs:
 
               with open(arranger_path, "r", encoding="utf-8") as f:
                   src = f.read()
+
+              src = re.sub(
+                  r"\b(?:ix::IXWebSocketSendData|std::string)\s+(\w+)\s*\(\s*(4\s*\+\s*hdrJson\.size\(\)\s*\+\s*pcmBytes)\s*\)\s*;",
+                  r"std::string \1(\2, '\\0');",
+                  src,
+              )
+
+              src = re.sub(
+                  r"\b(?:const\s+)?uint8_t\s*\*\s*dst\s*=\s*reinterpret_cast<\s*(?:const\s+)?uint8_t\s*\*\s*>\(\s*packet\.(?:c_str|data)\(\)\s*\)\s*;",
+                  r"uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());",
+                  src,
+              )
 
               src = re.sub(
                   r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)",
@@ -1021,6 +1060,18 @@ jobs:
 
               with open(arranger_path, "r", encoding="utf-8") as f:
                   src = f.read()
+
+              src = re.sub(
+                  r"\b(?:ix::IXWebSocketSendData|std::string)\s+(\w+)\s*\(\s*(4\s*\+\s*hdrJson\.size\(\)\s*\+\s*pcmBytes)\s*\)\s*;",
+                  r"std::string \1(\2, '\\0');",
+                  src,
+              )
+
+              src = re.sub(
+                  r"\b(?:const\s+)?uint8_t\s*\*\s*dst\s*=\s*reinterpret_cast<\s*(?:const\s+)?uint8_t\s*\*\s*>\(\s*packet\.(?:c_str|data)\(\)\s*\)\s*;",
+                  r"uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());",
+                  src,
+              )
 
               src = re.sub(
                   r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)",
