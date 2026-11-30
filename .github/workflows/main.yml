@@ -188,50 +188,31 @@ jobs:
 
           def repair_cpp_sources():
               arranger_path = "Source/Arranger.cpp"
-              if os.path.exists(arranger_path):
-                  with open(arranger_path, "r", encoding="utf-8") as f:
-                      src = f.read()
+              if not os.path.exists(arranger_path):
+                  return
 
+              with open(arranger_path, "r", encoding="utf-8") as f:
+                  src = f.read()
+
+              src = re.sub(
+                  r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)",
+                  r"uint8_t* \1",
+                  src,
+              )
+
+              if re.search(r"\bdst\s*\[|\bmemcpy\s*\(\s*dst\b", src):
                   src = re.sub(
-                      r"ix::IXWebSocketBinaryData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
-                      r"std::string \1(\2, '\\0');",
+                      r"\bconst\s+uint8_t\s*\*\s*dst\b",
+                      "uint8_t* dst",
                       src,
                   )
 
-                  src = re.sub(
-                      r"ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
-                      lambda m: (
-                          f"std::string {m.group(1)}_bytes({m.group(2)}, '\\0');\n"
-                          f"    ix::IXWebSocketSendData {m.group(1)}({m.group(1)}_bytes);"
-                          if not m.group(2).strip().endswith("_bytes") and '"' not in m.group(2)
-                          else m.group(0)
-                      ),
-                      src,
-                  )
+              for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>", "#include <vector>"):
+                  if hdr not in src:
+                      src = hdr + "\n" + src
 
-                  src = re.sub(
-                      r"\buint8_t\s*\*\s*(\w+)\s*=\s*reinterpret_cast<\s*uint8_t\s*\*\s*>\(\s*([^;]+?)\s*\)\s*;",
-                      r"const uint8_t* \1 = reinterpret_cast<const uint8_t*>(\2);",
-                      src,
-                  )
-
-                  src = re.sub(
-                      r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
-                      lambda m: (
-                          f"reinterpret_cast<const uint8_t*>({m.group(1).strip()})"
-                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", ".data()", "std::string_view"))
-                          else m.group(0)
-                      ),
-                      src,
-                      flags=re.DOTALL,
-                  )
-
-                  for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>"):
-                      if hdr not in src:
-                          src = hdr + "\n" + src
-
-                  with open(arranger_path, "w", encoding="utf-8") as f:
-                      f.write(src)
+              with open(arranger_path, "w", encoding="utf-8") as f:
+                  f.write(src)
 
           repair_cpp_sources()
 
@@ -479,50 +460,31 @@ jobs:
 
           def repair_cpp_sources():
               arranger_path = "Source/Arranger.cpp"
-              if os.path.exists(arranger_path):
-                  with open(arranger_path, "r", encoding="utf-8") as f:
-                      src = f.read()
+              if not os.path.exists(arranger_path):
+                  return
 
+              with open(arranger_path, "r", encoding="utf-8") as f:
+                  src = f.read()
+
+              src = re.sub(
+                  r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)",
+                  r"uint8_t* \1",
+                  src,
+              )
+
+              if re.search(r"\bdst\s*\[|\bmemcpy\s*\(\s*dst\b", src):
                   src = re.sub(
-                      r"ix::IXWebSocketBinaryData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
-                      r"std::string \1(\2, '\\0');",
+                      r"\bconst\s+uint8_t\s*\*\s*dst\b",
+                      "uint8_t* dst",
                       src,
                   )
 
-                  src = re.sub(
-                      r"ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
-                      lambda m: (
-                          f"std::string {m.group(1)}_bytes({m.group(2)}, '\\0');\n"
-                          f"    ix::IXWebSocketSendData {m.group(1)}({m.group(1)}_bytes);"
-                          if not m.group(2).strip().endswith("_bytes") and '"' not in m.group(2)
-                          else m.group(0)
-                      ),
-                      src,
-                  )
+              for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>", "#include <vector>"):
+                  if hdr not in src:
+                      src = hdr + "\n" + src
 
-                  src = re.sub(
-                      r"\buint8_t\s*\*\s*(\w+)\s*=\s*reinterpret_cast<\s*uint8_t\s*\*\s*>\(\s*([^;]+?)\s*\)\s*;",
-                      r"const uint8_t* \1 = reinterpret_cast<const uint8_t*>(\2);",
-                      src,
-                  )
-
-                  src = re.sub(
-                      r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
-                      lambda m: (
-                          f"reinterpret_cast<const uint8_t*>({m.group(1).strip()})"
-                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", ".data()", "std::string_view"))
-                          else m.group(0)
-                      ),
-                      src,
-                      flags=re.DOTALL,
-                  )
-
-                  for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>"):
-                      if hdr not in src:
-                          src = hdr + "\n" + src
-
-                  with open(arranger_path, "w", encoding="utf-8") as f:
-                      f.write(src)
+              with open(arranger_path, "w", encoding="utf-8") as f:
+                  f.write(src)
 
           repair_cpp_sources()
 
@@ -764,50 +726,31 @@ jobs:
 
           def repair_cpp_sources():
               arranger_path = "Source/Arranger.cpp"
-              if os.path.exists(arranger_path):
-                  with open(arranger_path, "r", encoding="utf-8") as f:
-                      src = f.read()
+              if not os.path.exists(arranger_path):
+                  return
 
+              with open(arranger_path, "r", encoding="utf-8") as f:
+                  src = f.read()
+
+              src = re.sub(
+                  r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)",
+                  r"uint8_t* \1",
+                  src,
+              )
+
+              if re.search(r"\bdst\s*\[|\bmemcpy\s*\(\s*dst\b", src):
                   src = re.sub(
-                      r"ix::IXWebSocketBinaryData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
-                      r"std::string \1(\2, '\\0');",
+                      r"\bconst\s+uint8_t\s*\*\s*dst\b",
+                      "uint8_t* dst",
                       src,
                   )
 
-                  src = re.sub(
-                      r"ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
-                      lambda m: (
-                          f"std::string {m.group(1)}_bytes({m.group(2)}, '\\0');\n"
-                          f"    ix::IXWebSocketSendData {m.group(1)}({m.group(1)}_bytes);"
-                          if not m.group(2).strip().endswith("_bytes") and '"' not in m.group(2)
-                          else m.group(0)
-                      ),
-                      src,
-                  )
+              for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>", "#include <vector>"):
+                  if hdr not in src:
+                      src = hdr + "\n" + src
 
-                  src = re.sub(
-                      r"\buint8_t\s*\*\s*(\w+)\s*=\s*reinterpret_cast<\s*uint8_t\s*\*\s*>\(\s*([^;]+?)\s*\)\s*;",
-                      r"const uint8_t* \1 = reinterpret_cast<const uint8_t*>(\2);",
-                      src,
-                  )
-
-                  src = re.sub(
-                      r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
-                      lambda m: (
-                          f"reinterpret_cast<const uint8_t*>({m.group(1).strip()})"
-                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", ".data()", "std::string_view"))
-                          else m.group(0)
-                      ),
-                      src,
-                      flags=re.DOTALL,
-                  )
-
-                  for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>"):
-                      if hdr not in src:
-                          src = hdr + "\n" + src
-
-                  with open(arranger_path, "w", encoding="utf-8") as f:
-                      f.write(src)
+              with open(arranger_path, "w", encoding="utf-8") as f:
+                  f.write(src)
 
           repair_cpp_sources()
 
@@ -1073,50 +1016,31 @@ jobs:
 
           def repair_cpp_sources():
               arranger_path = "Source/Arranger.cpp"
-              if os.path.exists(arranger_path):
-                  with open(arranger_path, "r", encoding="utf-8") as f:
-                      src = f.read()
+              if not os.path.exists(arranger_path):
+                  return
 
+              with open(arranger_path, "r", encoding="utf-8") as f:
+                  src = f.read()
+
+              src = re.sub(
+                  r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)",
+                  r"uint8_t* \1",
+                  src,
+              )
+
+              if re.search(r"\bdst\s*\[|\bmemcpy\s*\(\s*dst\b", src):
                   src = re.sub(
-                      r"ix::IXWebSocketBinaryData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
-                      r"std::string \1(\2, '\\0');",
+                      r"\bconst\s+uint8_t\s*\*\s*dst\b",
+                      "uint8_t* dst",
                       src,
                   )
 
-                  src = re.sub(
-                      r"ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^(),;]+(?:\([^()]*\))?[^(),;]*)\s*\)\s*;",
-                      lambda m: (
-                          f"std::string {m.group(1)}_bytes({m.group(2)}, '\\0');\n"
-                          f"    ix::IXWebSocketSendData {m.group(1)}({m.group(1)}_bytes);"
-                          if not m.group(2).strip().endswith("_bytes") and '"' not in m.group(2)
-                          else m.group(0)
-                      ),
-                      src,
-                  )
+              for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>", "#include <vector>"):
+                  if hdr not in src:
+                      src = hdr + "\n" + src
 
-                  src = re.sub(
-                      r"\buint8_t\s*\*\s*(\w+)\s*=\s*reinterpret_cast<\s*uint8_t\s*\*\s*>\(\s*([^;]+?)\s*\)\s*;",
-                      r"const uint8_t* \1 = reinterpret_cast<const uint8_t*>(\2);",
-                      src,
-                  )
-
-                  src = re.sub(
-                      r"reinterpret_cast<\s*(?:uint8_t|unsigned\s+char)\s*\*\s*>\(\s*(.*?)\s*\)",
-                      lambda m: (
-                          f"reinterpret_cast<const uint8_t*>({m.group(1).strip()})"
-                          if any(k in m.group(1) for k in ("const ", '"', "BinaryData::", ".c_str()", ".data()", "std::string_view"))
-                          else m.group(0)
-                      ),
-                      src,
-                      flags=re.DOTALL,
-                  )
-
-                  for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>"):
-                      if hdr not in src:
-                          src = hdr + "\n" + src
-
-                  with open(arranger_path, "w", encoding="utf-8") as f:
-                      f.write(src)
+              with open(arranger_path, "w", encoding="utf-8") as f:
+                  f.write(src)
 
           repair_cpp_sources()
 
