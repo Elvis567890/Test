@@ -191,8 +191,7 @@ jobs:
                   return
               with open(path, "r", encoding="utf-8") as f:
                   src = f.read()
-              # Fix reinterpret_cast<uint8_t*>(expr) or reinterpret_cast<unsigned char*>(expr)
-              # when expr is const / string literal / .data() on const string / BinaryData
+
               def repl(match):
                   full = match.group(0)
                   inner = match.group(1).strip()
@@ -468,6 +467,7 @@ jobs:
                   return
               with open(path, "r", encoding="utf-8") as f:
                   src = f.read()
+
               def repl(match):
                   full = match.group(0)
                   inner = match.group(1).strip()
@@ -739,6 +739,7 @@ jobs:
                   return
               with open(path, "r", encoding="utf-8") as f:
                   src = f.read()
+
               def repl(match):
                   full = match.group(0)
                   inner = match.group(1).strip()
@@ -1029,6 +1030,7 @@ jobs:
                   return
               with open(path, "r", encoding="utf-8") as f:
                   src = f.read()
+
               def repl(match):
                   full = match.group(0)
                   inner = match.group(1).strip()
@@ -1196,22 +1198,30 @@ jobs:
                       f.write(textwrap.dedent(content).lstrip("\n"))
           PY
 
-      - name: Configure and Build Android Native Target (Universal ARM)
+      - name: Configure and Build Android Native Targets (arm64-v8a & armeabi-v7a)
         run: |
           set -euo pipefail
-          cmake -B build-android -G Ninja \
-            "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_RESOLVED}/build/cmake/android.toolchain.cmake" \
-            "-DANDROID_ABI=arm64-v8a;armeabi-v7a" \
-            "-DANDROID_PLATFORM=android-26" \
-            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
-            "-DUSE_TLS=OFF"
-          cmake --build build-android --parallel
+          NINJA_BIN="$(command -v ninja)"
+          for ABI in arm64-v8a armeabi-v7a; do
+            BUILD_DIR="build-android-${ABI}"
+            cmake -B "${BUILD_DIR}" -G Ninja \
+              "-DCMAKE_MAKE_PROGRAM=${NINJA_BIN}" \
+              "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_RESOLVED}/build/cmake/android.toolchain.cmake" \
+              "-DANDROID_ABI=${ABI}" \
+              "-DANDROID_PLATFORM=android-26" \
+              "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
+              "-DUSE_TLS=OFF"
+            cmake --build "${BUILD_DIR}" --parallel
+          done
 
       - name: Bundle and Upload Android Artifact
         run: |
           set -euo pipefail
           mkdir -p dist-android
-          find build-android -name "*.so" -exec cp {} dist-android/ \;
+          for ABI in arm64-v8a armeabi-v7a; do
+            mkdir -p "dist-android/${ABI}"
+            find "build-android-${ABI}" -name "*.so" -exec cp {} "dist-android/${ABI}/" \;
+          done
           tar -czf AILiveBand-Android-Universal.tar.gz -C dist-android .
 
       - uses: actions/upload-artifact@v4
