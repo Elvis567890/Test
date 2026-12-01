@@ -580,10 +580,10 @@ jobs:
           test -f scripts/generate_sources.py
           python3 scripts/generate_sources.py
 
-      - name: Configure and Build macOS Universal Release
+      - name: Configure and Build macOS Release
         run: |
           set -euo pipefail
-          cmake -B build-macos -G Xcode "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+          cmake -B build-macos -G Xcode
           cmake --build build-macos --config Release --parallel
 
       - name: Package Ready-to-Install macOS App Zip
@@ -603,12 +603,12 @@ jobs:
           echo "Installed AI Live Band to /Applications/AILiveBand.app"
           EOF
           chmod +x dist-macos/install.command
-          (cd dist-macos && zip -ry ../AILiveBand-macOS-Universal-Installer.zip AILiveBand.app install.command)
+          (cd dist-macos && zip -ry ../AILiveBand-macOS-Installer.zip AILiveBand.app install.command)
 
       - uses: actions/upload-artifact@v4
         with:
-          name: AILiveBand-macOS-Universal-Installer-Zip
-          path: AILiveBand-macOS-Universal-Installer.zip
+          name: AILiveBand-macOS-Installer-Zip
+          path: AILiveBand-macOS-Installer.zip
 
   build-android:
     runs-on: ubuntu-latest
@@ -644,7 +644,7 @@ jobs:
             JUCE
             third_party/IXWebSocket
             Source/tsf.h
-          key: deps-android-${{ env.JUCE_VERSION }}-${{ env.IXWS_VERSION }}
+          key: deps-android-v3-${{ env.JUCE_VERSION }}-${{ env.IXWS_VERSION }}
 
       - name: Ensure generate_sources.py Exists (Android)
         run: |
@@ -789,9 +789,10 @@ jobs:
           test -f scripts/generate_sources.py
           python3 scripts/generate_sources.py
 
-      - name: Guard Android API 29 Font Matcher Call for Older Targets
+      - name: Guard Android API 29 Font Calls Cleanly for Older Targets
         run: |
           set -euo pipefail
+          git -C JUCE checkout -- modules/juce_graphics/native/juce_Fonts_android.cpp 2>/dev/null || true
           python3 - <<'PY'
           from pathlib import Path
 
@@ -800,15 +801,48 @@ jobs:
               raise SystemExit(f"Missing {target}")
 
           src = target.read_text(encoding="utf-8")
-          guard_open = "#if __ANDROID_API__ >= 29\n"
-          guard_close = "\n#endif\n"
+          marker = "// AILIVEBAND_API29_GUARD_V3"
+          if marker in src:
+              raise SystemExit(0)
 
-          if "matchWithAFontMatcher (text, language);" in src and guard_open not in src:
-              src = src.replace(
-                  "matchWithAFontMatcher (text, language);",
-                  f"{guard_open}                return matchWithAFontMatcher (text, language);\n#else\n                return {{}};\n{guard_close}",
+          # Replace any return statement calling matchWithAFontMatcher (even across lines)
+          # with a balanced #if defined(__ANDROID_API__) && __ANDROID_API__ >= 29 block.
+          import re
+          pattern = re.compile(
+              r"([ \t]*)return\s+matchWithAFontMatcher\s*\([^;]*\)\s*;",
+              re.DOTALL,
+          )
+          def repl_match(m):
+              ind = m.group(1)
+              call = m.group(0).strip()
+              return (
+                  f"{ind}{marker}\n"
+                  f"{ind}#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29\n"
+                  f"{ind}{call}\n"
+                  f"{ind}#else\n"
+                  f"{ind}return {{}};\n"
+                  f"{ind}#endif"
               )
-              target.write_text(src, encoding="utf-8")
+
+          src = pattern.sub(repl_match, src)
+
+          # For standalone AFontMatcher_match / AFont_close calls, only wrap single complete
+          # statements ending in ';' so multi-line arguments are never split.
+          lines = src.splitlines(keepends=True)
+          out = []
+          for line in lines:
+              s = line.lstrip()
+              ind = line[: len(line) - len(s)]
+              if s.endswith(";\n") or s.endswith(";"):
+                  if re.search(r"\b(AFontMatcher_match|AFont_close)\b", s):
+                      out.append(f"{ind}{marker}\n")
+                      out.append(f"{ind}#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29\n")
+                      out.append(line)
+                      out.append(f"{ind}#endif\n")
+                      continue
+              out.append(line)
+
+          target.write_text("".join(out), encoding="utf-8")
           PY
 
       - name: Configure and Build Android arm64-v8a Release
