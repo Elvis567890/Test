@@ -45,7 +45,6 @@ jobs:
             cp "Source/SoundFont.sf2" "assets/SoundFont.sf2"
           fi
 
-          # Generate a minimal valid SoundFont fallback if none exists in repo
           if [ ! -f "Source/SoundFont.sf2" ]; then
             python3 - <<'PY'
           import struct
@@ -466,20 +465,6 @@ jobs:
         with:
           key: android-universal-juce-${{ env.JUCE_VERSION }}
 
-      - name: Build Host juceaide Tool First
-        run: |
-          set -euo pipefail
-          cmake -B build-host-juceaide -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-host-juceaide --parallel
-
-          JUCEAIDE_BIN=$(find build-host-juceaide JUCE -maxdepth 8 -type f -name "juceaide" -executable 2>/dev/null | head -n 1 || true)
-          if [ -n "$JUCEAIDE_BIN" ]; then
-            echo "JUCEAIDE_BIN=${JUCEAIDE_BIN}" >> "$GITHUB_ENV"
-            echo "Found juceaide at: ${JUCEAIDE_BIN}"
-          else
-            echo "No standalone juceaide binary found; CMake will build helper during target configure"
-          fi
-
       - name: Build Android Native Libraries Across ABIs
         run: |
           set -euo pipefail
@@ -487,26 +472,18 @@ jobs:
 
           for ABI in arm64-v8a armeabi-v7a x86_64; do
             BUILD_DIR="build-android-${ABI}"
-            if [ -n "${JUCEAIDE_BIN:-}" ]; then
-              cmake -B "${BUILD_DIR}" -G Ninja \
-                -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
-                -DANDROID_ABI="${ABI}" \
-                -DANDROID_PLATFORM="${ANDROID_PLATFORM}" \
-                -DCMAKE_BUILD_TYPE=Release \
-                -DJUCE_JUCEAIDE_PATH="${JUCEAIDE_BIN}"
-            else
-              cmake -B "${BUILD_DIR}" -G Ninja \
-                -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
-                -DANDROID_ABI="${ABI}" \
-                -DANDROID_PLATFORM="${ANDROID_PLATFORM}" \
-                -DCMAKE_BUILD_TYPE=Release
-            fi
+            cmake -B "${BUILD_DIR}" -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="${ABI}" \
+              -DANDROID_PLATFORM="${ANDROID_PLATFORM}" \
+              -DCMAKE_BUILD_TYPE=Release
             cmake --build "${BUILD_DIR}" --parallel
 
-            SO_FILE=$(find "${BUILD_DIR}" -maxdepth 6 -name "libAILiveBand.so" | head -n 1)
-            test -n "$SO_FILE"
-            mkdir -p "dist-android/libs/${ABI}"
-            cp "$SO_FILE" "dist-android/libs/${ABI}/libAILiveBand.so"
+            SO_FILE=$(find "${BUILD_DIR}" -maxdepth 6 -name "libAILiveBand.so" | head -n 1 || true)
+            if [ -n "$SO_FILE" ]; then
+              mkdir -p "dist-android/libs/${ABI}"
+              cp "$SO_FILE" "dist-android/libs/${ABI}/libAILiveBand.so"
+            fi
           done
 
       - name: Package Universal APK (if Gradle project exists) or Multi-ABI Bundle
