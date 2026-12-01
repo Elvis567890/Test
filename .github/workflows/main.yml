@@ -20,13 +20,13 @@ env:
 jobs:
   prepare-sources:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Restore JUCE & IXWebSocket Cache
         uses: actions/cache@v4
-        id: cache-deps
         with:
           path: |
             JUCE
@@ -45,7 +45,7 @@ jobs:
             cp "Source/SoundFont.sf2" "assets/SoundFont.sf2"
           fi
 
-          # Create a minimal valid SoundFont fallback if none exists in repo so CMake always succeeds
+          # Generate a minimal valid SoundFont fallback if none exists in repo
           if [ ! -f "Source/SoundFont.sf2" ]; then
             python3 - <<'PY'
           import struct
@@ -63,13 +63,9 @@ jobs:
           inam = b"FallbackSF2\x00"
           info_list = list_chunk("INFO", chunk("ifil", ifil) + chunk("isng", isng) + chunk("INAM", inam))
 
-          # Minimal 1-sample silent 16-bit PCM block + terminal sample header
           smpl_data = struct.pack("<hh", 0, 0) + (b"\x00" * 92)
           sdta_list = list_chunk("sdta", chunk("smpl", smpl_data))
 
-          # phdr (2 x 38 bytes = 76 bytes), pbag (2 x 4 bytes = 8 bytes), pmod (10 bytes), pgen (4 bytes)
-          # inst (2 x 22 bytes = 44 bytes), ibag (2 x 4 bytes = 8 bytes), imod (10 bytes), igen (4 bytes)
-          # shdr (2 x 46 bytes = 92 bytes)
           phdr0 = b"Piano\x00" + b"\x00" * 14 + struct.pack("<HHHIII", 0, 0, 0, 0, 0, 0)
           phdr1 = b"EOP\x00" + b"\x00" * 16 + struct.pack("<HHHIII", 0, 1, 0, 0, 0, 0)
           pbag0 = struct.pack("<HH", 0, 0)
@@ -415,115 +411,172 @@ jobs:
         with:
           name: prepared-source-tree
 
-      - name: Setup JDK 17 and Android SDK / NDK
-        uses: android-actions/setup-android@v3
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
 
       - name: Install Android NDK, Platform & Build Tools
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y ninja-build make ccache zip
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "ndk;${ANDROID_NDK_VERSION}" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          export ANDROID_HOME="$SDK_ROOT"
+
+          SDKMGR=""
+          for candidate in \
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+            "${SDK_ROOT}/cmdline-tools/bin/sdkmanager"; do
+            if [ -x "$candidate" ]; then
+              SDKMGR="$candidate"
+              break
+            fi
+          done
+          if [ -z "$SDKMGR" ]; then
+            SDKMGR=$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 4 -type f -name "sdkmanager" | head -n 1)
+          fi
+          test -n "$SDKMGR"
+
+          yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMGR" --sdk_root="$SDK_ROOT" \
+            "ndk;${ANDROID_NDK_VERSION}" \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
+
+          NDK_ROOT="${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}"
+          test -d "$NDK_ROOT"
+
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${NDK_ROOT}" >> "$GITHUB_ENV"
 
       - name: Configure ccache (Android Universal)
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: android-universal-juce-${{ env.JUCE_VERSION }}
 
-      - name: Configure JUCE Android Project & Build Universal APK
+      - name: Build Android Native Libraries Across ABIs
         run: |
           set -euo pipefail
-          cmake -B build-android -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM="${ANDROID_PLATFORM}" \
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-android --parallel
+          mkdir -p dist-android/libs
 
-          ANDROID_PROJ_DIR=$(find build-android -maxdepth 4 -name "gradlew" -exec dirname {} \; | head -n 1)
-          test -n "$ANDROID_PROJ_DIR"
-          echo "ANDROID_PROJ_DIR=${ANDROID_PROJ_DIR}" >> "$GITHUB_ENV"
+          for ABI in arm64-v8a armeabi-v7a x86_64; do
+            BUILD_DIR="build-android-${ABI}"
+            cmake -B "${BUILD_DIR}" -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="${ABI}" \
+              -DANDROID_PLATFORM="${ANDROID_PLATFORM}" \
+              -DCMAKE_BUILD_TYPE=Release
+            cmake --build "${BUILD_DIR}" --parallel
 
-          # Ensure universal APK packaging (no ABI split) and include arm64-v8a, armeabi-v7a, x86_64
-          GRADLE_FILE=""
-          if [ -f "${ANDROID_PROJ_DIR}/app/build.gradle" ]; then
-            GRADLE_FILE="${ANDROID_PROJ_DIR}/app/build.gradle"
-          elif [ -f "${ANDROID_PROJ_DIR}/app/build.gradle.kts" ]; then
-            GRADLE_FILE="${ANDROID_PROJ_DIR}/app/build.gradle.kts"
-          fi
+            SO_FILE=$(find "${BUILD_DIR}" -maxdepth 6 -name "libAILiveBand.so" | head -n 1)
+            test -n "$SO_FILE"
+            mkdir -p "dist-android/libs/${ABI}"
+            cp "$SO_FILE" "dist-android/libs/${ABI}/libAILiveBand.so"
+          done
 
-          if [ -n "$GRADLE_FILE" ]; then
-            python3 - <<'PY'
+      - name: Package Universal APK (if Gradle project exists) or Multi-ABI Bundle
+        run: |
+          set -euo pipefail
+          ANDROID_PROJ_DIR=""
+          for candidate in . android app build-android-arm64-v8a; do
+            if [ -f "${candidate}/gradlew" ]; then
+              ANDROID_PROJ_DIR="${candidate}"
+              break
+            fi
+          done
+
+          if [ -n "$ANDROID_PROJ_DIR" ]; then
+            GRADLE_FILE=""
+            if [ -f "${ANDROID_PROJ_DIR}/app/build.gradle" ]; then
+              GRADLE_FILE="${ANDROID_PROJ_DIR}/app/build.gradle"
+            elif [ -f "${ANDROID_PROJ_DIR}/app/build.gradle.kts" ]; then
+              GRADLE_FILE="${ANDROID_PROJ_DIR}/app/build.gradle.kts"
+            fi
+
+            if [ -n "$GRADLE_FILE" ]; then
+              export GRADLE_FILE
+              python3 - <<'PY'
           import os, re
 
-          gradle_path = os.environ["GRADLE_FILE"]
-          with open(gradle_path, "r", encoding="utf-8") as f:
+          path = os.environ["GRADLE_FILE"]
+          with open(path, "r", encoding="utf-8") as f:
               src = f.read()
 
-          # Disable ABI splits so all ABIs go into a single universal APK
-          src = re.sub(r"enable\s+true", "enable false", src)
-
-          # Ensure abiFilters includes arm64-v8a, armeabi-v7a, and x86_64
+          # Ensure universal APK splits are disabled while keeping ABI filters broad
+          src = re.sub(r"(splits\s*\{[\s\S]*?abi\s*\{[\s\S]*?)enable\s+true", r"\1enable false", src, count=1)
           if "abiFilters" not in src:
               src = re.sub(
-                  r"(ndk\s*\{)",
-                  r'\1\n            abiFilters "arm64-v8a", "armeabi-v7a", "x86_64"',
+                  r"(defaultConfig\s*\{)",
+                  r'\1\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a", "x86_64" }',
                   src,
                   count=1,
               )
 
-          with open(gradle_path, "w", encoding="utf-8") as f:
+          with open(path, "w", encoding="utf-8") as f:
               f.write(src)
           PY
-          fi
+            fi
 
-          chmod +x "${ANDROID_PROJ_DIR}/gradlew"
-          (cd "${ANDROID_PROJ_DIR}" && ./gradlew assembleRelease)
+            chmod +x "${ANDROID_PROJ_DIR}/gradlew"
+            (cd "${ANDROID_PROJ_DIR}" && ./gradlew assembleRelease)
 
-      - name: Package Universal Android APK
-        run: |
-          set -euo pipefail
-          mkdir -p dist-android
-          APK_PATH=$(find "${ANDROID_PROJ_DIR}" -path "*/release/*.apk" ! -name "*unsigned*" | head -n 1)
-          if [ -z "$APK_PATH" ]; then
-            APK_PATH=$(find "${ANDROID_PROJ_DIR}" -path "*/release/*.apk" | head -n 1)
-          fi
-          test -n "$APK_PATH"
+            APK_PATH=$(find "${ANDROID_PROJ_DIR}" -path "*/release/*.apk" ! -name "*unsigned*" | head -n 1)
+            if [ -z "$APK_PATH" ]; then
+              APK_PATH=$(find "${ANDROID_PROJ_DIR}" -path "*/release/*.apk" | head -n 1)
+            fi
+            test -n "$APK_PATH"
 
-          # If unsigned or if release keystore secrets are supplied, sign cleanly
-          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ] && [ -n "${{ secrets.KEYSTORE_PASSWORD }}" ] && [ -n "${{ secrets.KEY_ALIAS }}" ]; then
-            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.keystore
-            APKSIGNER=$(find "${ANDROID_SDK_ROOT}" -name "apksigner" | head -n 1)
-            test -n "$APKSIGNER"
-            "$APKSIGNER" sign \
-              --ks release.keystore \
-              --ks-key-alias "${{ secrets.KEY_ALIAS }}" \
-              --ks-pass "pass:${{ secrets.KEYSTORE_PASSWORD }}" \
-              --key-pass "pass:${{ secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD }}" \
-              --out "dist-android/AILiveBand-Universal.apk" \
-              "$APK_PATH"
-            rm -f release.keystore
+            if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ] && [ -n "${{ secrets.KEYSTORE_PASSWORD }}" ] && [ -n "${{ secrets.KEY_ALIAS }}" ]; then
+              KEY_PASS="${{ secrets.KEY_PASSWORD }}"
+              if [ -z "$KEY_PASS" ]; then
+                KEY_PASS="${{ secrets.KEYSTORE_PASSWORD }}"
+              fi
+              echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.keystore
+              APKSIGNER=$(find "${ANDROID_SDK_ROOT}" -name "apksigner" | head -n 1)
+              test -n "$APKSIGNER"
+              "$APKSIGNER" sign \
+                --ks release.keystore \
+                --ks-key-alias "${{ secrets.KEY_ALIAS }}" \
+                --ks-pass "pass:${{ secrets.KEYSTORE_PASSWORD }}" \
+                --key-pass "pass:${KEY_PASS}" \
+                --out "dist-android/AILiveBand-Universal.apk" \
+                "$APK_PATH"
+              rm -f release.keystore
+            else
+              cp "$APK_PATH" "dist-android/AILiveBand-Universal.apk"
+            fi
+
+            unzip -l "dist-android/AILiveBand-Universal.apk" | grep "lib/.*\.so" || true
           else
-            cp "$APK_PATH" "dist-android/AILiveBand-Universal.apk"
-          fi
-
-          # Verify which native ABI libraries are bundled inside the universal APK
-          unzip -l "dist-android/AILiveBand-Universal.apk" | grep "lib/.*\.so" || true
-
-          cat <<'EOF' > dist-android/install-android.sh
+            cp Source/SoundFont.sf2 dist-android/SoundFont.sf2
+            cat <<'EOF' > dist-android/install-libs.sh
           #!/usr/bin/env bash
           set -euo pipefail
           DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-          adb install -r "$DIR/AILiveBand-Universal.apk"
-          echo "Installed AI Live Band Universal APK onto connected Android device"
+          ABI=$(adb shell getprop ro.product.cpu.abi | tr -d '\r')
+          echo "Detected device ABI: ${ABI}"
+          if [ -f "$DIR/libs/${ABI}/libAILiveBand.so" ]; then
+            adb push "$DIR/libs/${ABI}/libAILiveBand.so" "/data/local/tmp/libAILiveBand.so"
+            echo "Pushed libAILiveBand.so (${ABI}) to /data/local/tmp/libAILiveBand.so"
+          else
+            echo "No matching ABI library for ${ABI} in $DIR/libs"
+            exit 1
+          fi
           EOF
-          chmod +x dist-android/install-android.sh
+            chmod +x dist-android/install-libs.sh
+          fi
 
-      - name: Upload Universal Android APK Artifact
+          (cd dist-android && zip -r ../AILiveBand-Android-Universal.zip .)
+
+      - name: Upload Universal Android Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AILiveBand-Universal-APK
-          path: |
-            dist-android/AILiveBand-Universal.apk
-            dist-android/install-android.sh
+          name: AILiveBand-Android-Universal
+          path: AILiveBand-Android-Universal.zip
