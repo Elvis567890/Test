@@ -6,6 +6,7 @@ on:
       confirm:
         description: 'Type RECOVER to confirm'
         required: true
+
 jobs:
   bootstrap:
     runs-on: ubuntu-latest
@@ -371,7 +372,7 @@ jobs:
               std::atomic<float> rttMs { 0.0f };
               mutable juce::CriticalSection statusLock;
               juce::String statusDetail { "idle" };
-              juce::CriticalSection plansLock;
+              mutable juce::CriticalSection plansLock;
               std::vector<std::shared_ptr<PlanPayload>> pendingPlans;
           };
           EOF
@@ -617,51 +618,328 @@ jobs:
           EOF
 
           # ════════════════════════════════════════════════════════
+          # Source/PitchDetector.cpp
           # ════════════════════════════════════════════════════════
-          # THE 6 LARGE FILES — PASTE FROM YOUR EARLIER MESSAGE
-          # ════════════════════════════════════════════════════════
-          # ════════════════════════════════════════════════════════
-          # Scroll up to your earlier paste in this conversation.
-          # Copy the content between `cat > Source/X.cpp << 'EOF'` and `EOF`.
-          # Replace the placeholder marker below with that content.
-          # ════════════════════════════════════════════════════════
-
           cat > Source/PitchDetector.cpp <<'EOF'
           #include "PitchDetector.h"
-          /* PASTE_HERE_PITCHDETECTOR_CPP */
-          EOF
-
-          cat > Source/NoteTracker.cpp <<'EOF'
-          #include "NoteTracker.h"
-          /* PASTE_HERE_NOTETRACKER_CPP */
-          EOF
-
-          cat > Source/SoundFontSynth.cpp <<'EOF'
-          #include "SoundFontSynth.h"
-          #define TSF_IMPLEMENTATION
-          #include "tsf.h"
-          /* PASTE_HERE_SOUNDFONTSYNTH_CPP */
-          EOF
-
-          cat > Source/Scheduler.cpp <<'EOF'
-          #include "Scheduler.h"
-          #include "SoundFontSynth.h"
-          /* PASTE_HERE_SCHEDULER_CPP */
-          EOF
-
-          cat > Source/Arranger.cpp <<'EOF'
-          #include <ixwebsocket/IXNetSystem.h>
-          #include <ixwebsocket/IXWebSocket.h>
-          #include "Arranger.h"
-          #include "Config.h"
-          /* PASTE_HERE_ARRANGER_CPP */
-          EOF
-
-          cat > Source/MainComponent.cpp <<'EOF'
-          #include "MainComponent.h"
-          #include "GMNames.h"
+          #include <algorithm>
           #include <cmath>
-          /* PASTE_HERE_MAINCOMPONENT_CPP */
+
+          namespace {
+          const char* const kNoteNames[12] = {
+              "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
+          };
+
+          float medianOf(std::array<float, 8>& vals, int n) {
+              if (n <= 0) return 0.0f;
+              std::array<float, 8> sorted{};
+              for (int i = 0; i < n; ++i) sorted[(size_t)i] = vals[(size_t)i];
+              std::sort(sorted.begin(), sorted.begin() + n);
+              if (n % 2 == 1) return sorted[(size_t)(n / 2)];
+              return 0.5f * (sorted[(size_t)(n / 2 - 1)] + sorted[(size_t)(n / 2)]);
+          }
+
+          int modeMidiOf(const std::array<int, 8>& vals, int n) {
+              if (n <= 0) return -1;
+              int bestMidi = vals[0];
+              int bestCount = 0;
+              for (int i = 0; i < n; ++i) {
+                  int candidate = vals[(size_t)i];
+                  if (candidate < 0) continue;
+                  int cnt = 0;
+                  for (int j = 0; j < n; ++j) {
+                      if (vals[(size_t)j] == candidate) ++cnt;
+                  }
+                  if (cnt > bestCount || (cnt == bestCount && i > 0)) {
+                      bestCount = cnt;
+                      bestMidi = candidate;
+                  }
+              }
+              return bestMidi;
+          }
+          } // namespace
+
+          PitchDetector::PitchDetector()
+              : juce::Thread("PitchDetectorThread") {
+              ring.fill(0.0f);
+              buf.fill(0.0f);
+              yin.fill(0.0f);
+              cmnd.fill(0.0f);
+              pitchHist.fill(0.0f);
+              midiHist.fill(-1);
+          }
+
+          PitchDetector::~PitchDetector() {
+              stopThread(2000);
+          }
+
+          void PitchDetector::prepare(double sampleRate) {
+              stopThread(2000);
+
+              inputSr = (sampleRate > 1000.0) ? sampleRate : 44100.0;
+              int factor = (int)std::llround(inputSr / 14700.0);
+              if (factor < 1) factor = 1;
+              decimFactor = factor;
+              analysisSr = inputSr / (double)decimFactor;
+
+              ring.fill(0.0f);
+              writePos.store(0, std::memory_order_release);
+              lastAnalyzed.store(0, std::memory_order_release);
+
+              buf.fill(0.0f);
+              yin.fill(0.0f);
+              cmnd.fill(0.0f);
+              pitchHist.fill(0.0f);
+              pitchHistCount = 0;
+              midiHist.fill(-1);
+              midiHistCount = 0;
+              lastMidiLocal = -1;
+
+              outFreq.store(0.0f, std::memory_order_relaxed);
+              outConf.store(0.0f, std::memory_order_relaxed);
+              outRms.store(0.0f, std::memory_order_relaxed);
+              outMidi.store(-1, std::memory_order_relaxed);
+              outVoiced.store(false, std::memory_order_release);
+
+              startThread(juce::Thread::Priority::normal);
+          }
+
+          void PitchDetector::feed(const float* samples, int numSamples) {
+              if (samples == nullptr || numSamples <= 0) return;
+
+              const int factor = (decimFactor >= 1) ? decimFactor : 1;
+              int64_t pos = writePos.load(std::memory_order_relaxed);
+
+              for (int i = 0; i < numSamples; i += factor) {
+                  float acc = 0.0f;
+                  int count = 0;
+                  for (int k = 0; k < factor && (i + k) < numSamples; ++k) {
+                      acc += samples[i + k];
+                      ++count;
+                  }
+                  const float s = (count > 0) ? (acc / (float)count) : 0.0f;
+                  ring[(size_t)(pos % kRingSize)] = s;
+                  ++pos;
+              }
+
+              writePos.store(pos, std::memory_order_release);
+              notify();
+          }
+
+          void PitchDetector::setVoicedThreshold(float rmsThreshold) {
+              voicedThreshold.store(std::max(0.0001f, rmsThreshold), std::memory_order_relaxed);
+          }
+
+          float PitchDetector::getVoicedThreshold() const {
+              return voicedThreshold.load(std::memory_order_relaxed);
+          }
+
+          PitchDetector::Frame PitchDetector::latestFrame() const {
+              Frame f;
+              f.voiced = outVoiced.load(std::memory_order_acquire);
+              f.frequency = outFreq.load(std::memory_order_relaxed);
+              f.confidence = outConf.load(std::memory_order_relaxed);
+              f.rms = outRms.load(std::memory_order_relaxed);
+              f.midi = outMidi.load(std::memory_order_relaxed);
+              return f;
+          }
+
+          juce::String PitchDetector::freqToNote(float freq) {
+              if (freq <= 20.0f || !std::isfinite(freq)) return "-";
+              const int midi = freqToMidi(freq);
+              if (midi < 0 || midi > 127) return "-";
+              const int pc = ((midi % 12) + 12) % 12;
+              const int octave = (midi / 12) - 1;
+              return juce::String(kNoteNames[pc]) + juce::String(octave);
+          }
+
+          int PitchDetector::freqToMidi(float freq) {
+              if (freq <= 1.0f || !std::isfinite(freq)) return -1;
+              const double midiExact = 69.0 + 12.0 * std::log2((double)freq / 440.0);
+              const int midi = (int)std::llround(midiExact);
+              if (midi < 0 || midi > 127) return -1;
+              return midi;
+          }
+
+          float PitchDetector::midiToFreq(int midi) {
+              if (midi < 0 || midi > 127) return 0.0f;
+              return (float)(440.0 * std::pow(2.0, ((double)midi - 69.0) / 12.0));
+          }
+
+          void PitchDetector::run() {
+              constexpr int64_t halfWin = kWindow / 2;
+              constexpr float yinThreshold = 0.15f;
+
+              while (!threadShouldExit()) {
+                  const int64_t latestWrite = writePos.load(std::memory_order_acquire);
+                  int64_t analyzed = lastAnalyzed.load(std::memory_order_relaxed);
+
+                  if (analyzed == 0 && latestWrite >= kWindow) {
+                      analyzed = latestWrite - kWindow;
+                  }
+
+                  bool processedAny = false;
+                  while (!threadShouldExit() && (latestWrite - analyzed) >= kHop && latestWrite >= kWindow) {
+                      const int64_t winStart = analyzed;
+
+                      double sumSq = 0.0;
+                      for (int64_t i = 0; i < kWindow; ++i) {
+                          const float v = ring[(size_t)((winStart + i) % kRingSize)];
+                          buf[(size_t)i] = v;
+                          sumSq += (double)v * (double)v;
+                      }
+
+                      const float rms = (float)std::sqrt(sumSq / (double)kWindow);
+                      const float thresh = voicedThreshold.load(std::memory_order_relaxed);
+
+                      if (rms < thresh || !std::isfinite(rms)) {
+                          pitchHistCount = 0;
+                          midiHistCount = 0;
+                          lastMidiLocal = -1;
+                          outFreq.store(0.0f, std::memory_order_relaxed);
+                          outConf.store(0.0f, std::memory_order_relaxed);
+                          outRms.store(std::isfinite(rms) ? rms : 0.0f, std::memory_order_relaxed);
+                          outMidi.store(-1, std::memory_order_relaxed);
+                          outVoiced.store(false, std::memory_order_release);
+                      } else {
+                          const int minTau = std::max(2, (int)std::floor(analysisSr / 1400.0));
+                          const int maxTau = std::min((int)halfWin - 1, (int)std::ceil(analysisSr / 65.0));
+
+                          yin[0] = 0.0f;
+                          cmnd[0] = 1.0f;
+                          double runningSum = 0.0;
+
+                          int bestTau = -1;
+                          float bestCmnd = 1.0f;
+
+                          for (int tau = 1; tau < (int)halfWin; ++tau) {
+                              double diffSum = 0.0;
+                              for (int64_t j = 0; j < halfWin; ++j) {
+                                  const double delta = (double)buf[(size_t)j] - (double)buf[(size_t)(j + (int64_t)tau)];
+                                  diffSum += delta * delta;
+                              }
+                              yin[(size_t)tau] = (float)diffSum;
+                              runningSum += diffSum;
+
+                              if (runningSum > 1e-12) {
+                                  cmnd[(size_t)tau] = (float)(diffSum * (double)tau / runningSum);
+                              } else {
+                                  cmnd[(size_t)tau] = 1.0f;
+                              }
+
+                              if (tau >= minTau && tau <= maxTau) {
+                                  const float val = cmnd[(size_t)tau];
+                                  if (val < bestCmnd) {
+                                      bestCmnd = val;
+                                  }
+                                  if (bestTau < 0 && val < yinThreshold) {
+                                      while (tau + 1 <= maxTau && cmnd[(size_t)(tau + 1)] < cmnd[(size_t)tau]) {
+                                          ++tau;
+                                          double d2 = 0.0;
+                                          for (int64_t j = 0; j < halfWin; ++j) {
+                                              const double delta = (double)buf[(size_t)j] - (double)buf[(size_t)(j + (int64_t)tau)];
+                                              d2 += delta * delta;
+                                          }
+                                          yin[(size_t)tau] = (float)d2;
+                                          runningSum += d2;
+                                          cmnd[(size_t)tau] = (runningSum > 1e-12)
+                                              ? (float)(d2 * (double)tau / runningSum)
+                                              : 1.0f;
+                                      }
+                                      bestTau = tau;
+                                      bestCmnd = cmnd[(size_t)tau];
+                                      break;
+                                  }
+                              }
+                          }
+
+                          if (bestTau < 0 && bestCmnd < 0.35f) {
+                              int minIdx = minTau;
+                              for (int tau = minTau + 1; tau <= maxTau; ++tau) {
+                                  if (cmnd[(size_t)tau] < cmnd[(size_t)minIdx]) {
+                                      minIdx = tau;
+                                  }
+                              }
+                              bestTau = minIdx;
+                              bestCmnd = cmnd[(size_t)minIdx];
+                          }
+
+                          if (bestTau >= minTau && bestTau <= maxTau && bestCmnd < 0.5f) {
+                              double refinedTau = (double)bestTau;
+                              if (bestTau > 1 && bestTau + 1 < (int)halfWin) {
+                                  const double s0 = (double)cmnd[(size_t)(bestTau - 1)];
+                                  const double s1 = (double)cmnd[(size_t)bestTau];
+                                  const double s2 = (double)cmnd[(size_t)(bestTau + 1)];
+                                  const double denom = 2.0 * (s0 - 2.0 * s1 + s2);
+                                  if (std::abs(denom) > 1e-12) {
+                                      double delta = (s0 - s2) / denom;
+                                      if (delta > -0.5 && delta < 0.5) {
+                                          refinedTau += delta;
+                                      }
+                                  }
+                              }
+
+                              const float rawFreq = (refinedTau > 1e-6) ? (float)(analysisSr / refinedTau) : 0.0f;
+                              const float conf = juce::jlimit(0.0f, 1.0f, 1.0f - bestCmnd);
+
+                              if (rawFreq >= 65.0f && rawFreq <= 1400.0f && std::isfinite(rawFreq)) {
+                                  if (pitchHistCount < 8) {
+                                      pitchHist[(size_t)pitchHistCount++] = rawFreq;
+                                  } else {
+                                      for (int k = 0; k < 7; ++k) pitchHist[(size_t)k] = pitchHist[(size_t)(k + 1)];
+                                      pitchHist[7] = rawFreq;
+                                  }
+
+                                  const float medFreq = medianOf(pitchHist, pitchHistCount);
+                                  const int rawMidi = freqToMidi(medFreq);
+
+                                  int smoothedMidi = rawMidi;
+                                  if (rawMidi >= 0) {
+                                      if (midiHistCount < 8) {
+                                          midiHist[(size_t)midiHistCount++] = rawMidi;
+                                      } else {
+                                          for (int k = 0; k < 7; ++k) midiHist[(size_t)k] = midiHist[(size_t)(k + 1)];
+                                          midiHist[7] = rawMidi;
+                                      }
+                                      smoothedMidi = modeMidiOf(midiHist, midiHistCount);
+                                  }
+
+                                  const float outF = (smoothedMidi >= 0 && std::abs(smoothedMidi - rawMidi) <= 1)
+                                      ? midiToFreq(smoothedMidi)
+                                      : medFreq;
+
+                                  lastMidiLocal = smoothedMidi;
+                                  outFreq.store(outF, std::memory_order_relaxed);
+                                  outConf.store(conf, std::memory_order_relaxed);
+                                  outRms.store(rms, std::memory_order_relaxed);
+                                  outMidi.store(smoothedMidi, std::memory_order_relaxed);
+                                  outVoiced.store(smoothedMidi >= 0, std::memory_order_release);
+                              } else {
+                                  outFreq.store(0.0f, std::memory_order_relaxed);
+                                  outConf.store(0.0f, std::memory_order_relaxed);
+                                  outRms.store(rms, std::memory_order_relaxed);
+                                  outMidi.store(-1, std::memory_order_relaxed);
+                                  outVoiced.store(false, std::memory_order_release);
+                              }
+                          } else {
+                              outFreq.store(0.0f, std::memory_order_relaxed);
+                              outConf.store(0.0f, std::memory_order_relaxed);
+                              outRms.store(rms, std::memory_order_relaxed);
+                              outMidi.store(-1, std::memory_order_relaxed);
+                              outVoiced.store(false, std::memory_order_release);
+                          }
+                      }
+
+                      analyzed += kHop;
+                      lastAnalyzed.store(analyzed, std::memory_order_release);
+                      processedAny = true;
+                  }
+
+                  if (!processedAny) {
+                      wait(10);
+                  }
+              }
+          }
           EOF
 
           # ════════════════════════════════════════════════════════
