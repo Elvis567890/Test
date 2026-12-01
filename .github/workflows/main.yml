@@ -1665,6 +1665,7 @@ jobs:
 
           MainComponent::MainComponent()
               : micLevelMeter(micLevelNormalized) {
+              (void)nextPingMs;
               for (int i = 0; i < 16; ++i) channelIds[i] = i;
 
               addAndMakeVisible(noteLabel);
@@ -1855,12 +1856,13 @@ jobs:
           void MainComponent::audioDeviceAboutToStart(juce::AudioIODevice* device) {
               double sr = 44100.0;
               int bs = 512;
+              double outLatMs = 0.0;
               if (device != nullptr) {
                   sr = device->getCurrentSampleRate();
                   bs = device->getCurrentBufferSizeSamples();
-                  const double outLatMs = (device->getOutputLatencySamples() * 1000.0) / std::max(1.0, sr);
-                  measuredOutputDelayMs.store((float)outLatMs, std::memory_order_relaxed);
+                  outLatMs = (bs * 1000.0) / std::max(1.0, sr);
               }
+              measuredOutputDelayMs.store((float)outLatMs, std::memory_order_relaxed);
               currentSampleRate.store(sr, std::memory_order_release);
               currentBufferSize.store(bs, std::memory_order_release);
 
@@ -2086,7 +2088,12 @@ jobs:
           FetchContent_Declare(ixwebsocket
               GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
               GIT_TAG v11.4.4)
-          set(USE_TLS ON CACHE BOOL "" FORCE)
+          if(WIN32)
+              set(USE_TLS OFF CACHE BOOL "" FORCE)
+              set(USE_SSL OFF CACHE BOOL "" FORCE)
+          else()
+              set(USE_TLS ON CACHE BOOL "" FORCE)
+          endif()
           set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
           set(USE_ZLIB OFF CACHE BOOL "" FORCE)
           set(USE_TEST OFF CACHE BOOL "" FORCE)
@@ -2359,11 +2366,16 @@ jobs:
           accept-android-sdk-licenses: true
           packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;26.3.11579264"
 
-      - name: Install build tools
+      - name: Install host and build tools
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build
+          sudo apt-get install -y \
+            cmake ninja-build g++ pkg-config \
+            libasound2-dev libjack-jackd2-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
+            libfreetype6-dev libfontconfig1-dev \
+            libgl1-mesa-dev libcurl4-openssl-dev libssl-dev
 
       - name: Configure and build universal Android ABIs
         run: |
