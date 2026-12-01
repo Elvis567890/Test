@@ -1,5 +1,4 @@
-name: Bootstrap Source Files (RUN ONCE)
-
+name: Bootstrap Source Files 
 on:
   workflow_dispatch:
     inputs:
