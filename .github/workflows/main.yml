@@ -2132,8 +2132,11 @@ jobs:
           if(WIN32)
               target_compile_definitions(AILiveBand PRIVATE NOMINMAX)
           endif()
+          if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+              target_compile_options(AILiveBand PRIVATE -Wno-error=availability)
+          endif()
           if(NOT MSVC)
-              target_compile_options(AILiveBand PRIVATE -Wno-zero-as-null-pointer-constant -Wno-unused-function -Wno-error=availability)
+              target_compile_options(AILiveBand PRIVATE -Wno-zero-as-null-pointer-constant -Wno-unused-function)
           endif()
           target_link_libraries(AILiveBand
               PRIVATE BinaryData
@@ -2409,8 +2412,9 @@ jobs:
         run: |
           set -euo pipefail
           JUCE_SRC="build-android-arm64-v8a/_deps/juce-src"
-          cmake --build build-android-arm64-v8a --target juceaide -j"$(nproc)"
-          JUCEAIDE=$(find build-android-arm64-v8a -name "juceaide" -type f | head -n 1)
+          cmake -B build-juceaide -G Ninja "$JUCE_SRC/extras/Build/juceaide" -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-juceaide --target juceaide -j"$(nproc)"
+          JUCEAIDE=$(find build-juceaide -name "juceaide" -type f | head -n 1)
           "$JUCEAIDE" android AILiveBand.jucer
           cd Builds/Android
           if [ ! -f ./gradlew ]; then
