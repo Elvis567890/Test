@@ -22,7 +22,7 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Write all headers, sources, and build files
+      - name: Write application headers and sources
         run: |
           set -euo pipefail
           rm -rf Source assets
@@ -31,6 +31,7 @@ jobs:
           cat > Source/Config.h <<'EOF'
           #pragma once
           #include <JuceHeader.h>
+
           class AppConfig {
           public:
               static juce::String serverUrl()      { return load().getValue("serverUrl", "wss://your-server.example.com/ws/session"); }
@@ -38,24 +39,34 @@ jobs:
               static bool consentGiven()           { return load().getBoolValue("consent", false); }
               static bool contributeToTraining()   { return load().getBoolValue("contributeToTraining", false); }
               static int  retentionDays()          { return (int)load().getIntValue("retentionDays", 7); }
+
               static void setServerUrl(const juce::String& u)   { save("serverUrl", u); }
               static void setAccessToken(const juce::String& t) { save("accessToken", t); }
               static void setConsentGiven(bool v)               { save("consent", v); }
               static void setContributeToTraining(bool v)       { save("contributeToTraining", v); }
               static void setRetentionDays(int d)               { save("retentionDays", d); }
+
           private:
               static juce::PropertiesFile& load() {
                   static juce::PropertiesFile::Options o;
-                  o.applicationName = "AILiveBand"; o.filenameSuffix = ".settings";
-                  o.folderName = "AILiveBand"; o.osxLibrarySubFolder = "Application Support";
-                  static juce::PropertiesFile f(o); return f;
+                  o.applicationName = "AILiveBand";
+                  o.filenameSuffix = ".settings";
+                  o.folderName = "AILiveBand";
+                  o.osxLibrarySubFolder = "Application Support";
+                  static juce::PropertiesFile f(o);
+                  return f;
               }
-              static void save(const juce::String& k, const juce::var& v) { load().setValue(k, v); load().saveIfNeeded(); }
+
+              static void save(const juce::String& k, const juce::var& v) {
+                  load().setValue(k, v);
+                  load().saveIfNeeded();
+              }
           };
           EOF
 
           cat > Source/GMNames.h <<'EOF'
           #pragma once
+
           static const char* const GM_NAMES[128] = {
             "Acoustic Grand","Bright Piano","Elec Grand","Honky-Tonk","Elec Piano 1","Elec Piano 2","Harpsichord","Clavinet",
             "Celesta","Glockenspiel","Music Box","Vibraphone","Marimba","Xylophone","Tubular Bells","Dulcimer",
@@ -74,7 +85,10 @@ jobs:
             "Tinkle Bell","Agogo","Steel Drums","Woodblock","Taiko Drum","Melodic Tom","Syn Drum","Reverse Cymbal",
             "Guitar Fret","Breath","Seashore","Bird Tweet","Telephone","Helicopter","Applause","Gunshot"
           };
-          static const char* const GM_KEYS[12] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
+
+          static const char* const GM_KEYS[12] = {
+            "C","C#","D","D#","E","F","F#","G","G#","A","A#","B"
+          };
           EOF
 
           cat > Source/PitchDetector.h <<'EOF'
@@ -83,10 +97,20 @@ jobs:
           #include <array>
           #include <atomic>
           #include <cstdint>
+
           class PitchDetector : private juce::Thread {
           public:
-              struct Frame { float frequency = 0.0f, confidence = 0.0f, rms = 0.0f; int midi = -1; bool voiced = false; };
-              PitchDetector(); ~PitchDetector() override;
+              struct Frame {
+                  float frequency = 0.0f;
+                  float confidence = 0.0f;
+                  float rms = 0.0f;
+                  int midi = -1;
+                  bool voiced = false;
+              };
+
+              PitchDetector();
+              ~PitchDetector() override;
+
               void prepare(double sampleRate);
               double getInputSampleRate() const { return inputSr; }
               double getAnalysisSampleRate() const { return analysisSr; }
@@ -94,26 +118,39 @@ jobs:
               void setVoicedThreshold(float rmsThreshold);
               float getVoicedThreshold() const;
               Frame latestFrame() const;
+
               static juce::String freqToNote(float freq);
-              static int   freqToMidi(float freq);
+              static int freqToMidi(float freq);
               static float midiToFreq(int midi);
+
           private:
               void run() override;
+
               static constexpr int64_t kRingSize = 16384;
               static constexpr int64_t kWindow   = 1024;
               static constexpr int64_t kHop      = 256;
+
               std::array<float, (size_t)kRingSize> ring{};
               std::atomic<int64_t> writePos { 0 };
               std::atomic<int64_t> lastAnalyzed { 0 };
               std::atomic<float>   voicedThreshold { 0.015f };
-              double inputSr = 44100.0; int decimFactor = 3; double analysisSr = 14700.0;
-              std::atomic<float> outFreq { 0.0f }, outConf { 0.0f }, outRms { 0.0f };
+
+              double inputSr = 44100.0;
+              int decimFactor = 3;
+              double analysisSr = 14700.0;
+
+              std::atomic<float> outFreq { 0.0f };
+              std::atomic<float> outConf { 0.0f };
+              std::atomic<float> outRms { 0.0f };
               std::atomic<int>   outMidi { -1 };
               std::atomic<bool>  outVoiced { false };
+
               std::array<float, (size_t)kWindow> buf{};
               std::array<float, (size_t)(kWindow / 2)> yin{}, cmnd{};
-              std::array<float, 8> pitchHist{}; int pitchHistCount = 0;
-              std::array<int, 8> midiHist{}; int midiHistCount = 0;
+              std::array<float, 8> pitchHist{};
+              int pitchHistCount = 0;
+              std::array<int, 8> midiHist{};
+              int midiHistCount = 0;
               int lastMidiLocal = -1;
           };
           EOF
@@ -124,7 +161,17 @@ jobs:
           #include "PitchDetector.h"
           #include <atomic>
           #include <vector>
-          struct NoteEventRecord { double bar = 0, beat = 0; int midi = 0; float velocity = 0.8f; double durationBeats = 0.5; float confidence = 0.0f; double onsetTimeSec = 0.0; };
+
+          struct NoteEventRecord {
+              double bar = 0;
+              double beat = 0;
+              int midi = 0;
+              float velocity = 0.8f;
+              double durationBeats = 0.5;
+              float confidence = 0.0f;
+              double onsetTimeSec = 0.0;
+          };
+
           class NoteTracker {
           public:
               void setBeatsPerBar(int b) { beatsPerBar = b; }
@@ -132,39 +179,63 @@ jobs:
               void processBlockFrames(const PitchDetector::Frame& f, double beat, int bar, int numSamples, double sampleRate);
               std::vector<NoteEventRecord> drainEvents();
               bool drainPhraseEnd();
-              bool  isSinging()  const { return singing.load(std::memory_order_relaxed); }
+              bool isSinging() const { return singing.load(std::memory_order_relaxed); }
               float getLoudness() const { return loudness.load(std::memory_order_relaxed); }
               float getLoudnessTrend() const { return loudnessTrend.load(std::memory_order_relaxed); }
+
           private:
               void pushEvent(const NoteEventRecord& e);
               void finishCurrentNote(double beat);
+
               int beatsPerBar = 4;
               std::atomic<bool> singing { false };
-              std::atomic<float> loudness { 0.0f }, loudnessTrend { 0.0f };
-              float lastLoudness = 0.0f; double audioTimeSec = 0.0;
+              std::atomic<float> loudness { 0.0f };
+              std::atomic<float> loudnessTrend { 0.0f };
+              float lastLoudness = 0.0f;
+              double audioTimeSec = 0.0;
+
               static constexpr int kMaxQueued = 64;
               NoteEventRecord queue[kMaxQueued];
               juce::AbstractFifo fifo { kMaxQueued };
+
               std::atomic<bool> phraseEndPending { false };
-              bool inNote = false, inSilence = true, phraseEndFired = false, everSang = false;
-              int currentMidi = -1, pendingMidi = -1;
+              bool inNote = false;
+              bool inSilence = true;
+              bool phraseEndFired = false;
+              bool everSang = false;
+
+              int currentMidi = -1;
+              int pendingMidi = -1;
               double pendingMidiStartTimeSec = 0.0;
-              double noteStartBeat = 0.0, noteStartBar = 0.0, noteStartAudioTimeSec = 0.0;
-              float currentVelocity = 0.8f, currentConfidence = 0.0f;
+              double noteStartBeat = 0.0;
+              double noteStartBar = 0.0;
+              double noteStartAudioTimeSec = 0.0;
+              float currentVelocity = 0.8f;
+              float currentConfidence = 0.0f;
               double silenceStartBeat = 0.0;
-              static constexpr double kPhraseGapBeats = 1.0, kMinNoteBeats = 0.08, kNoteHoldSeconds = 0.060;
+
+              static constexpr double kPhraseGapBeats = 1.0;
+              static constexpr double kMinNoteBeats = 0.08;
+              static constexpr double kNoteHoldSeconds = 0.060;
               static constexpr int kMaxFlickerSemitones = 1;
           };
           EOF
 
           cat > Source/KeyEstimator.h <<'EOF'
           #pragma once
+
           class KeyEstimator {
           public:
-              struct Result { int tonic; bool isMinor; float confidence; };
+              struct Result {
+                  int tonic;
+                  bool isMinor;
+                  float confidence;
+              };
+
               void reset();
               void addNoteDuration(int midi, double durationBeats);
               Result estimate() const;
+
           private:
               float weights[12] = {0};
               float total = 0.0f;
@@ -174,16 +245,23 @@ jobs:
           cat > Source/TempoEstimator.h <<'EOF'
           #pragma once
           #include <array>
+
           class TempoEstimator {
           public:
-              struct Result { double bpm; float confidence; };
+              struct Result {
+                  double bpm;
+                  float confidence;
+              };
+
               void reset();
               void addOnset(double timeSec);
               Result estimate() const;
+
           private:
               static constexpr int kMax = 16;
               std::array<double, kMax> iois{};
-              int count = 0, idx = 0;
+              int count = 0;
+              int idx = 0;
               double lastOnset = -1.0;
           };
           EOF
@@ -192,6 +270,7 @@ jobs:
           #pragma once
           #include <JuceHeader.h>
           #include <vector>
+
           class ChordInference {
           public:
               void addNote(int midi);
@@ -199,6 +278,7 @@ jobs:
               int getRootNote() const;
               std::vector<int> getChordNotes() const;
               void clear();
+
           private:
               std::vector<int> recent;
           };
@@ -207,11 +287,16 @@ jobs:
           cat > Source/SoundFontSynth.h <<'EOF'
           #pragma once
           #include <JuceHeader.h>
+
           struct tsf;
+
           class SoundFontSynth {
           public:
               static constexpr int kMaxVoices = 64;
-              SoundFontSynth(); ~SoundFontSynth();
+
+              SoundFontSynth();
+              ~SoundFontSynth();
+
               void initialize(double sampleRate);
               void noteOn(int channel, int midiNote, float velocity);
               void noteOff(int channel, int midiNote);
@@ -221,21 +306,35 @@ jobs:
               void setChannelPan(int channel, float panMinus1ToPlus1);
               void renderSlice(float* left, float* right, int startSample, int numSamples);
               void prepareLimiterForBlock(int maxBlock);
+
           private:
               static bool isReverbChannel(int ch) { return ch == 0 || ch == 2 || ch == 4; }
               void enforcePolyphony(tsf* targetSynth, int maxVoices);
               void recordVoice(int ch, int midi, bool reverbBus);
               void removeVoice(int ch, int midi, bool reverbBus);
-              tsf* drySynth = nullptr; tsf* wetSynth = nullptr;
+
+              tsf* drySynth = nullptr;
+              tsf* wetSynth = nullptr;
               juce::HeapBlock<float> scratch, wetLeft, wetRight;
-              int scratchSize = 0, wetBufSize = 0;
+              int scratchSize = 0;
+              int wetBufSize = 0;
+
               juce::Reverb reverb;
               juce::dsp::Compressor<float> compressor;
               juce::dsp::Limiter<float> limiter;
               juce::AudioBuffer<float> busBuf;
-              double sr = 44100.0; int maxBlock = 512;
-              struct ActiveVoice { int ch; int midi; bool reverbBus; };
-              ActiveVoice active[kMaxVoices]; int numActive = 0;
+
+              double sr = 44100.0;
+              int maxBlock = 512;
+
+              struct ActiveVoice {
+                  int ch;
+                  int midi;
+                  bool reverbBus;
+              };
+
+              ActiveVoice active[kMaxVoices];
+              int numActive = 0;
           };
           EOF
 
@@ -245,15 +344,47 @@ jobs:
           #include <array>
           #include <atomic>
           #include <random>
+
           class SoundFontSynth;
-          struct ScheduledEvent { double beat = 0.0; int channel = 0; int midi = 60; float velocity = 0.8f; double duration = 0.5; };
+
+          struct ScheduledEvent {
+              double beat = 0.0;
+              int channel = 0;
+              int midi = 60;
+              float velocity = 0.8f;
+              double duration = 0.5;
+          };
+
           static constexpr int kMaxEventsPerBar = 64;
-          struct ChannelMix { bool present = false; int preset = -1; float volume = 0.8f; float pan = 0.0f; bool mute = false; float fade = 0.0f; };
-          struct RawPlan { int bar = -1; double tempo = 120.0; int numEvents = 0; ScheduledEvent events[kMaxEventsPerBar]; ChannelMix mixer[16]; };
-          struct InstrumentSnapshot { struct Ch { int preset = -1; bool present = false; } ch[16]; };
+
+          struct ChannelMix {
+              bool present = false;
+              int preset = -1;
+              float volume = 0.8f;
+              float pan = 0.0f;
+              bool mute = false;
+              float fade = 0.0f;
+          };
+
+          struct RawPlan {
+              int bar = -1;
+              double tempo = 120.0;
+              int numEvents = 0;
+              ScheduledEvent events[kMaxEventsPerBar];
+              ChannelMix mixer[16];
+          };
+
+          struct InstrumentSnapshot {
+              struct Ch {
+                  int preset = -1;
+                  bool present = false;
+              } ch[16];
+          };
+
           class Scheduler {
           public:
               Scheduler();
+
               void setSampleRate(double sr) { sampleRate = sr; }
               void setTempo(double bpm) { tempo.store(bpm); }
               double getTempo() const { return tempo.load(); }
@@ -264,47 +395,103 @@ jobs:
               bool isCountingIn() const { return countInRemaining > 0.0; }
               int getCurrentBar() const { return currentBar.load(); }
               double getBeatPosition() const { return beatPosition.load(); }
-              void start(); void stop();
+
+              void start();
+              void stop();
               void queuePlan(const RawPlan& plan);
               void queueSliderChange(int channel, float value);
               InstrumentSnapshot getInstrumentSnapshot() const;
+
               void processBlock(int numSamples, SoundFontSynth& synth);
               void processBlockStereo(float* left, float* right, int numSamples, SoundFontSynth& synth);
-              struct SliderMsg { int channel; float value; };
+
+              struct SliderMsg {
+                  int channel;
+                  float value;
+              };
+
           private:
               void applyStartRequestOnAudioThread(SoundFontSynth& synth);
               void seedDefaultGroove();
               void applyPlanAtBar(const RawPlan& plan, SoundFontSynth& synth);
               void applyPendingPlansUpToBar(int bar, SoundFontSynth& synth);
-              void drainPlanRing(); void drainSliderFifo();
+              void drainPlanRing();
+              void drainSliderFifo();
               void advanceFades(double beatsThisBlock);
               void loadBarEventsFor(int bar, SoundFontSynth& synth);
               void applyVolumeForChannel(int ch, SoundFontSynth& synth);
-              void clearBarSlots(); void resetSnapshot();
+              void clearBarSlots();
+              void resetSnapshot();
               float humanizeVelocity(float baseVel);
               void triggerNoteOnClean(int ch, int midi, float vel, double offBeat, SoundFontSynth& synth);
               void scheduleNoteOff(double offBeat, int ch, int midi, SoundFontSynth& synth);
               void fireDueNoteOffs(double upToBeat, SoundFontSynth& synth);
-              static constexpr int kPlanRingSize = 16, kMaxBarSlots = 16, kMaxOffs = 256, kMaxSliderMsgs = 64, kClickMidi = 76;
-              double sampleRate = 44100.0, beatsPerBar = 4.0;
-              std::atomic<bool> startRequested { false }, running { false }, followServerTempo { false };
-              std::atomic<double> tempo { 120.0 }, beatPosition { 0.0 };
+
+              static constexpr int kPlanRingSize = 16;
+              static constexpr int kMaxBarSlots = 16;
+              static constexpr int kMaxOffs = 256;
+              static constexpr int kMaxSliderMsgs = 64;
+              static constexpr int kClickMidi = 76;
+
+              double sampleRate = 44100.0;
+              double beatsPerBar = 4.0;
+
+              std::atomic<bool> startRequested { false };
+              std::atomic<bool> running { false };
+              std::atomic<bool> followServerTempo { false };
+              std::atomic<double> tempo { 120.0 };
+              std::atomic<double> beatPosition { 0.0 };
               std::atomic<int> currentBar { 0 };
-              double countInRemaining = 0.0; int lastCountInIdx = -1; double countInBeatsElapsed = 0.0;
-              struct BarSlot { int bar = -1; int count = 0; ScheduledEvent events[kMaxEventsPerBar]; };
+
+              double countInRemaining = 0.0;
+              int lastCountInIdx = -1;
+              double countInBeatsElapsed = 0.0;
+
+              struct BarSlot {
+                  int bar = -1;
+                  int count = 0;
+                  ScheduledEvent events[kMaxEventsPerBar];
+              };
+
               BarSlot barSlots[kMaxBarSlots];
-              RawPlan pendingPlans[kMaxBarSlots]; int numPending = 0;
-              ScheduledEvent activeEvents[kMaxEventsPerBar]; int numActiveEvents = 0, eventCursor = 0;
-              ScheduledEvent lastGoodEvents[kMaxEventsPerBar]; int lastGoodEventCount = 0, lastGoodBar = -1;
-              ScheduledEvent defaultGroove[kMaxEventsPerBar]; int defaultGrooveCount = 0;
-              struct PendingOff { double beat; int ch; int midi; };
-              PendingOff offs[kMaxOffs]; int numOffs = 0;
+              RawPlan pendingPlans[kMaxBarSlots];
+              int numPending = 0;
+
+              ScheduledEvent activeEvents[kMaxEventsPerBar];
+              int numActiveEvents = 0;
+              int eventCursor = 0;
+
+              ScheduledEvent lastGoodEvents[kMaxEventsPerBar];
+              int lastGoodEventCount = 0;
+              int lastGoodBar = -1;
+
+              ScheduledEvent defaultGroove[kMaxEventsPerBar];
+              int defaultGrooveCount = 0;
+
+              struct PendingOff {
+                  double beat;
+                  int ch;
+                  int midi;
+              };
+
+              PendingOff offs[kMaxOffs];
+              int numOffs = 0;
+
               RawPlan planRing[kPlanRingSize];
-              std::atomic<int> planRingWrite { 0 }, planRingRead { 0 };
+              std::atomic<int> planRingWrite { 0 };
+              std::atomic<int> planRingRead { 0 };
+
               SliderMsg sliderMsgs[kMaxSliderMsgs];
               juce::AbstractFifo sliderFifo { kMaxSliderMsgs };
-              float userVolume[16], serverVolumeCur[16], serverVolumeTgt[16], serverVolumeStep[16], fadeRemainingBeats[16];
-              InstrumentSnapshot instSnap[2]; std::atomic<int> instSnapIdx { 0 };
+
+              float userVolume[16];
+              float serverVolumeCur[16];
+              float serverVolumeTgt[16];
+              float serverVolumeStep[16];
+              float fadeRemainingBeats[16];
+
+              InstrumentSnapshot instSnap[2];
+              std::atomic<int> instSnapIdx { 0 };
               std::minstd_rand rng { 0xA11EBu };
           };
           EOF
@@ -316,35 +503,62 @@ jobs:
           #include <atomic>
           #include <memory>
           #include <vector>
+
           namespace ix { class WebSocket; }
+
           struct PlanPayload {
-              int bar = 0; double tempo = 120.0;
-              juce::String section, chord;
-              struct Event { double bar, beat; int channel, midi; float velocity; double duration; };
+              int bar = 0;
+              double tempo = 120.0;
+              juce::String section;
+              juce::String chord;
+
+              struct Event {
+                  double bar;
+                  double beat;
+                  int channel;
+                  int midi;
+                  float velocity;
+                  double duration;
+              };
+
               std::vector<Event> events;
               std::array<ChannelMix, 16> mixer {};
           };
+
           class Arranger {
           public:
-              enum class ConnectionState { Disconnected, Connecting, Connected };
-              Arranger(); ~Arranger();
-              void start(); void stop();
+              enum class ConnectionState {
+                  Disconnected,
+                  Connecting,
+                  Connected
+              };
+
+              Arranger();
+              ~Arranger();
+
+              void start();
+              void stop();
               void sendStateJson(const juce::String& json);
               std::vector<std::shared_ptr<PlanPayload>> drainPlans();
+
               bool isConnected() const { return connectionState.load() == ConnectionState::Connected; }
               ConnectionState getConnectionState() const { return connectionState.load(); }
               juce::String getStatusDetail() const;
               float getRttMs() const { return rttMs.load(); }
               bool consumeJustOpened();
+
           private:
               void setStatusDetail(const juce::String& s);
               void handleMessage(const std::string& text);
+
               std::unique_ptr<ix::WebSocket> webSocket;
               std::atomic<ConnectionState> connectionState { ConnectionState::Disconnected };
               std::atomic<bool> justOpened { false };
               std::atomic<float> rttMs { 0.0f };
+
               mutable juce::CriticalSection statusLock;
               juce::String statusDetail { "idle" };
+
               mutable juce::CriticalSection plansLock;
               std::vector<std::shared_ptr<PlanPayload>> pendingPlans;
           };
@@ -363,19 +577,29 @@ jobs:
           #include "SoundFontSynth.h"
           #include <atomic>
           #include <memory>
-          class MainComponent : public juce::Component, public juce::AudioIODeviceCallback, private juce::Timer {
+
+          class MainComponent : public juce::Component,
+                                public juce::AudioIODeviceCallback,
+                                private juce::Timer {
           public:
-              MainComponent(); ~MainComponent() override;
+              MainComponent();
+              ~MainComponent() override;
+
               void paint(juce::Graphics&) override;
               void resized() override;
+
               void audioDeviceIOCallbackWithContext(const float* const*, int, float* const*, int, int, const juce::AudioIODeviceCallbackContext&) override;
               void audioDeviceAboutToStart(juce::AudioIODevice*) override;
               void audioDeviceStopped() override;
+
           private:
               static constexpr float kDefaultMicThreshold = 0.015f;
               static constexpr float kSpeakerModeThresholdFloor = 0.060f;
+
               void timerCallback() override;
-              void startAudio(); void stopAudio(); void showAudioSettings();
+              void startAudio();
+              void stopAudio();
+              void showAudioSettings();
               void sendState(bool phraseEnd);
               void resetMixerSliders();
               void rebuildMixerFromSnapshot(const InstrumentSnapshot& snap);
@@ -383,13 +607,21 @@ jobs:
               void createDetectorForSampleRateOnUiThread(double sr);
               void destroyDetectorOnUiThread();
               void scheduleDetectorRecreateOnUiThread(double sr);
+
               juce::AudioDeviceManager deviceManager;
               std::atomic<PitchDetector*> activeDetector { nullptr };
               std::unique_ptr<PitchDetector> ownedDetector;
-              NoteTracker noteTracker; Scheduler scheduler;
-              ChordInference chordInference; KeyEstimator keyEstimator; TempoEstimator tempoEstimator;
-              SoundFontSynth synth; std::unique_ptr<Arranger> arranger;
+
+              NoteTracker noteTracker;
+              Scheduler scheduler;
+              ChordInference chordInference;
+              KeyEstimator keyEstimator;
+              TempoEstimator tempoEstimator;
+              SoundFontSynth synth;
+              std::unique_ptr<Arranger> arranger;
+
               double micLevelNormalized = 0.0;
+
               juce::Label noteLabel, chordLabel, stateLabel, keyLabel, tempoLabel,
                            instrumentsLabel, speakerHintLabel, rttLabel, latencyLabel,
                            micSensitivityLabel, styleTitleLabel;
@@ -399,20 +631,31 @@ jobs:
               juce::ComboBox styleComboBox;
               juce::Slider tempoSlider, micSensitivitySlider;
               juce::ProgressBar micLevelMeter;
+
               juce::OwnedArray<juce::Slider> channelSliders;
               juce::OwnedArray<juce::Label>  channelLabels;
               int channelIds[16];
-              std::atomic<float> currentFreq { 0.0f }, currentConfidence { 0.0f }, currentEnergy { 0.0f };
+
+              std::atomic<float> currentFreq { 0.0f };
+              std::atomic<float> currentConfidence { 0.0f };
+              std::atomic<float> currentEnergy { 0.0f };
               std::atomic<float> micThresholdSetting { kDefaultMicThreshold };
-              std::atomic<bool> speakerModeOn { false }, audioSessionActive { false };
-              std::atomic<double> currentSampleRate { 44100.0 }, detectorSampleRate { 44100.0 };
+              std::atomic<bool> speakerModeOn { false };
+              std::atomic<bool> audioSessionActive { false };
+              std::atomic<double> currentSampleRate { 44100.0 };
+              std::atomic<double> detectorSampleRate { 44100.0 };
               std::atomic<int> currentBufferSize { 512 };
               std::atomic<float> measuredOutputDelayMs { 0.0f };
-              std::atomic<float> userTempoBpm { 120.0f }, userTempoConf { 0.0f };
-              std::atomic<int> userKeyPc { 0 }, userKeyMinor { 0 };
+              std::atomic<float> userTempoBpm { 120.0f };
+              std::atomic<float> userTempoConf { 0.0f };
+              std::atomic<int> userKeyPc { 0 };
+              std::atomic<int> userKeyMinor { 0 };
               std::atomic<float> userKeyConf { 0.0f };
+
               std::vector<NoteEventRecord> pendingNotesForSend;
-              double lastSendMs = 0.0; int64_t nextPingMs = 0;
+              double lastSendMs = 0.0;
+              int64_t nextPingMs = 0;
+
               juce::Component::SafePointer<MainComponent> safeThis { this };
           };
           EOF
@@ -423,37 +666,74 @@ jobs:
           #include <algorithm>
           #include <cmath>
           #include <cstddef>
-          void KeyEstimator::reset() { for (auto& w : weights) w = 0.0f; total = 0.0f; }
+
+          void KeyEstimator::reset() {
+              for (auto& w : weights) w = 0.0f;
+              total = 0.0f;
+          }
+
           void KeyEstimator::addNoteDuration(int midi, double durationBeats) {
               for (auto& w : weights) w *= 0.995f;
               float d = (float)juce::jlimit(0.05, 4.0, durationBeats);
               size_t pc = (size_t)(((midi % 12) + 12) % 12);
               weights[pc] += d;
-              total = 0.0f; for (auto w : weights) total += w;
-              if (total > 200.0f) { float k = 200.0f / total; for (auto& w : weights) w *= k; total = 200.0f; }
+              total = 0.0f;
+              for (auto w : weights) total += w;
+              if (total > 200.0f) {
+                  float k = 200.0f / total;
+                  for (auto& w : weights) w *= k;
+                  total = 200.0f;
+              }
           }
+
           KeyEstimator::Result KeyEstimator::estimate() const {
-              static const float MAJ[12] = {6.35f,2.23f,3.48f,2.33f,4.38f,4.09f,2.52f,5.19f,2.39f,3.66f,2.29f,2.88f};
-              static const float MIN[12] = {6.33f,2.68f,3.52f,5.38f,2.60f,3.53f,2.54f,4.75f,3.98f,2.69f,3.34f,3.17f};
+              static const float MAJ[12] = {
+                  6.35f, 2.23f, 3.48f, 2.33f, 4.38f, 4.09f,
+                  2.52f, 5.19f, 2.39f, 3.66f, 2.29f, 2.88f
+              };
+              static const float MIN[12] = {
+                  6.33f, 2.68f, 3.52f, 5.38f, 2.60f, 3.53f,
+                  2.54f, 4.75f, 3.98f, 2.69f, 3.34f, 3.17f
+              };
+
               auto corr = [&](const float* p, size_t tonic) {
-                  float mP = 0.0f; for (size_t i = 0; i < 12; ++i) mP += p[i]; mP /= 12.0f;
+                  float mP = 0.0f;
+                  for (size_t i = 0; i < 12; ++i) mP += p[i];
+                  mP /= 12.0f;
                   float mW = total / 12.0f;
-                  float num = 0, dw2 = 0, dp2 = 0;
+                  float num = 0.0f;
+                  float dw2 = 0.0f;
+                  float dp2 = 0.0f;
                   for (size_t i = 0; i < 12; ++i) {
                       float dw = weights[(tonic + i) % 12] - mW;
                       float dp = p[i] - mP;
-                      num += dw * dp; dw2 += dw * dw; dp2 += dp * dp;
+                      num += dw * dp;
+                      dw2 += dw * dw;
+                      dp2 += dp * dp;
                   }
                   float den = std::sqrt(dw2 * dp2);
                   return den > 1e-6f ? num / den : 0.0f;
               };
-              float best = -2.0f; int bestTonic = 0; bool bestMinor = false;
+
+              float best = -2.0f;
+              int bestTonic = 0;
+              bool bestMinor = false;
+
               for (size_t T = 0; T < 12; ++T) {
                   float cM = corr(MAJ, T);
-                  if (cM > best) { best = cM; bestTonic = (int)T; bestMinor = false; }
+                  if (cM > best) {
+                      best = cM;
+                      bestTonic = (int)T;
+                      bestMinor = false;
+                  }
                   float cm = corr(MIN, T);
-                  if (cm > best) { best = cm; bestTonic = (int)T; bestMinor = true; }
+                  if (cm > best) {
+                      best = cm;
+                      bestTonic = (int)T;
+                      bestMinor = true;
+                  }
               }
+
               return { bestTonic, bestMinor, juce::jlimit(0.0f, 1.0f, best) };
           }
           EOF
@@ -463,14 +743,26 @@ jobs:
           #include <JuceHeader.h>
           #include <algorithm>
           #include <cstddef>
-          void TempoEstimator::reset() { iois.fill(0.0); count = 0; idx = 0; lastOnset = -1.0; }
+
+          void TempoEstimator::reset() {
+              iois.fill(0.0);
+              count = 0;
+              idx = 0;
+              lastOnset = -1.0;
+          }
+
           void TempoEstimator::addOnset(double t) {
               if (lastOnset > 0) {
                   double ioi = t - lastOnset;
-                  if (ioi > 0.1 && ioi < 2.0) { iois[(size_t)idx] = ioi; idx = (idx + 1) % kMax; if (count < kMax) ++count; }
+                  if (ioi > 0.1 && ioi < 2.0) {
+                      iois[(size_t)idx] = ioi;
+                      idx = (idx + 1) % kMax;
+                      if (count < kMax) ++count;
+                  }
               }
               lastOnset = t;
           }
+
           TempoEstimator::Result TempoEstimator::estimate() const {
               if (count < 3) return {120.0, 0.0f};
               std::array<double, kMax> s = iois;
@@ -488,55 +780,115 @@ jobs:
 
           cat > Source/ChordInference.cpp <<'EOF'
           #include "ChordInference.h"
+
           namespace {
-              const char* ROOTS[] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
-              struct T { const char* name; std::vector<int> iv; };
-              const std::vector<T> TEMPLATES = {
-                  {"maj",{0,4,7}},{"min",{0,3,7}},{"dim",{0,3,6}},{"aug",{0,4,8}},
-                  {"sus4",{0,5,7}},{"maj7",{0,4,7,11}},{"min7",{0,3,7,10}}
-              };
-              int parseRoot(const juce::String& chord, juce::String& quality) {
-                  quality = juce::String();
-                  if (chord.isEmpty()) return -1;
-                  int len = (chord.length() > 1 && chord[1] == '#') ? 2 : 1;
-                  juce::String name = chord.substring(0, len);
-                  quality = chord.substring(len);
-                  for (int i = 0; i < 12; ++i) if (name == ROOTS[i]) return i;
-                  return -1;
+          const char* ROOTS[] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
+
+          struct T {
+              const char* name;
+              std::vector<int> iv;
+          };
+
+          const std::vector<T> TEMPLATES = {
+              {"maj",  {0, 4, 7}},
+              {"min",  {0, 3, 7}},
+              {"dim",  {0, 3, 6}},
+              {"aug",  {0, 4, 8}},
+              {"sus4", {0, 5, 7}},
+              {"maj7", {0, 4, 7, 11}},
+              {"min7", {0, 3, 7, 10}}
+          };
+
+          int parseRoot(const juce::String& chord, juce::String& quality) {
+              quality = juce::String();
+              if (chord.isEmpty()) return -1;
+              int len = (chord.length() > 1 && chord[1] == '#') ? 2 : 1;
+              juce::String name = chord.substring(0, len);
+              quality = chord.substring(len);
+              for (int i = 0; i < 12; ++i) {
+                  if (name == ROOTS[i]) return i;
               }
+              return -1;
           }
-          void ChordInference::addNote(int m) { if (m <= 0) return; recent.push_back(m); if (recent.size() > 12) recent.erase(recent.begin()); }
-          void ChordInference::clear() { recent.clear(); }
+          } // namespace
+
+          void ChordInference::addNote(int m) {
+              if (m <= 0) return;
+              recent.push_back(m);
+              if (recent.size() > 12) recent.erase(recent.begin());
+          }
+
+          void ChordInference::clear() {
+              recent.clear();
+          }
+
           juce::String ChordInference::getChord() const {
               if (recent.empty()) return "-";
               int counts[12] = {0};
               for (int n : recent) counts[((n % 12) + 12) % 12]++;
-              int bestRoot = -1, bestScore = -1000000; juce::String bestName;
+
+              int bestRoot = -1;
+              int bestScore = -1000000;
+              juce::String bestName;
+
               for (int root = 0; root < 12; ++root) {
                   for (auto& t : TEMPLATES) {
-                      int score = 0, outside = 0; bool in[12] = {false};
+                      int score = 0;
+                      int outside = 0;
+                      bool in[12] = {false};
                       for (int iv : t.iv) in[(root + iv) % 12] = true;
-                      for (int pc = 0; pc < 12; ++pc) { if (in[pc]) score += counts[pc]; else outside += counts[pc]; }
+                      for (int pc = 0; pc < 12; ++pc) {
+                          if (in[pc]) score += counts[pc];
+                          else outside += counts[pc];
+                      }
                       score -= outside / 2;
-                      if (score > bestScore) { bestScore = score; bestRoot = root; bestName = juce::String(ROOTS[root]) + t.name; }
+                      if (score > bestScore) {
+                          bestScore = score;
+                          bestRoot = root;
+                          bestName = juce::String(ROOTS[root]) + t.name;
+                      }
                   }
               }
+
               return bestRoot < 0 ? juce::String("-") : bestName;
           }
+
           int ChordInference::getRootNote() const {
-              juce::String c = getChord(); if (c == "-") return 48;
-              juce::String q; int r = parseRoot(c, q); return r < 0 ? 48 : 48 + r;
+              juce::String c = getChord();
+              if (c == "-") return 48;
+              juce::String q;
+              int r = parseRoot(c, q);
+              return r < 0 ? 48 : 48 + r;
           }
+
           std::vector<int> ChordInference::getChordNotes() const {
               std::vector<int> notes;
-              juce::String c = getChord(); if (c == "-") return notes;
-              juce::String q; int r = parseRoot(c, q); if (r < 0) return notes;
-              int root = 60 + r; notes.push_back(root);
-              if (q.contains("maj")) { notes.push_back(root+4); notes.push_back(root+7); if (q.contains("7")) notes.push_back(root+11); }
-              else if (q.contains("min")) { notes.push_back(root+3); notes.push_back(root+7); if (q.contains("7")) notes.push_back(root+10); }
-              else if (q.contains("dim")) { notes.push_back(root+3); notes.push_back(root+6); }
-              else if (q.contains("aug")) { notes.push_back(root+4); notes.push_back(root+8); }
-              else if (q.contains("sus4")) { notes.push_back(root+5); notes.push_back(root+7); }
+              juce::String c = getChord();
+              if (c == "-") return notes;
+              juce::String q;
+              int r = parseRoot(c, q);
+              if (r < 0) return notes;
+
+              int root = 60 + r;
+              notes.push_back(root);
+              if (q.contains("maj")) {
+                  notes.push_back(root + 4);
+                  notes.push_back(root + 7);
+                  if (q.contains("7")) notes.push_back(root + 11);
+              } else if (q.contains("min")) {
+                  notes.push_back(root + 3);
+                  notes.push_back(root + 7);
+                  if (q.contains("7")) notes.push_back(root + 10);
+              } else if (q.contains("dim")) {
+                  notes.push_back(root + 3);
+                  notes.push_back(root + 6);
+              } else if (q.contains("aug")) {
+                  notes.push_back(root + 4);
+                  notes.push_back(root + 8);
+              } else if (q.contains("sus4")) {
+                  notes.push_back(root + 5);
+                  notes.push_back(root + 7);
+              }
               return notes;
           }
           EOF
@@ -544,34 +896,47 @@ jobs:
           cat > Source/Main.cpp <<'EOF'
           #include <JuceHeader.h>
           #include "MainComponent.h"
+
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
               const juce::String getApplicationVersion() override { return "0.5.0"; }
               bool moreThanOneInstanceAllowed() override { return true; }
-              void initialise(const juce::String&) override { mainWindow = std::make_unique<MainWindow>(getApplicationName()); }
+
+              void initialise(const juce::String&) override {
+                  mainWindow = std::make_unique<MainWindow>(getApplicationName());
+              }
+
               void shutdown() override { mainWindow = nullptr; }
               void systemRequestedQuit() override { quit(); }
               void anotherInstanceStarted(const juce::String&) override {}
+
               class MainWindow : public juce::DocumentWindow {
               public:
                   explicit MainWindow(juce::String name)
-                      : DocumentWindow(name,
-                          juce::Desktop::getInstance().getDefaultLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId),
-                          DocumentWindow::allButtons) {
+                      : DocumentWindow(
+                            name,
+                            juce::Desktop::getInstance().getDefaultLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId),
+                            DocumentWindow::allButtons) {
                       setUsingNativeTitleBar(true);
                       setContentOwned(new MainComponent(), true);
                       setResizable(true, false);
                       centreWithSize(getWidth(), getHeight());
                       setVisible(true);
                   }
-                  void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
+
+                  void closeButtonPressed() override {
+                      juce::JUCEApplication::getInstance()->systemRequestedQuit();
+                  }
+
               private:
                   JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MainWindow)
               };
+
           private:
               std::unique_ptr<MainWindow> mainWindow;
           };
+
           START_JUCE_APPLICATION(AILiveBandApplication)
           EOF
 
@@ -1179,6 +1544,7 @@ jobs:
                       outR[i] += scratch[i * 2 + 1];
                   }
               }
+
               if (wetSynth) {
                   std::fill_n(scratch.get(), (size_t)(numSamples * 2), 0.0f);
                   tsf_render_float(wetSynth, scratch.get(), numSamples, 0);
@@ -1901,9 +2267,13 @@ jobs:
                       raw.tempo = p->tempo;
                       raw.numEvents = std::min((int)p->events.size(), kMaxEventsPerBar);
                       for (int i = 0; i < raw.numEvents; ++i) {
-                          raw.events[i] = { p->events[(size_t)i].beat, p->events[(size_t)i].channel,
-                                            p->events[(size_t)i].midi, p->events[(size_t)i].velocity,
-                                            p->events[(size_t)i].duration };
+                          raw.events[i] = {
+                              p->events[(size_t)i].beat,
+                              p->events[(size_t)i].channel,
+                              p->events[(size_t)i].midi,
+                              p->events[(size_t)i].velocity,
+                              p->events[(size_t)i].duration
+                          };
                       }
                       for (int ch = 0; ch < 16; ++ch) raw.mixer[ch] = p->mixer[(size_t)ch];
                       scheduler.queuePlan(raw);
@@ -1928,7 +2298,10 @@ jobs:
               chordLabel.setText("Chord: " + chordInference.getChord(), juce::dontSendNotification);
 
               auto kr = keyEstimator.estimate();
-              keyLabel.setText("Key: " + juce::String(GM_KEYS[((kr.tonic % 12) + 12) % 12]) + (kr.isMinor ? "m" : ""), juce::dontSendNotification);
+              keyLabel.setText(
+                  "Key: " + juce::String(GM_KEYS[((kr.tonic % 12) + 12) % 12]) + (kr.isMinor ? "m" : ""),
+                  juce::dontSendNotification
+              );
 
               auto tr = tempoEstimator.estimate();
               if (tr.confidence > 0.2f) {
@@ -1939,7 +2312,10 @@ jobs:
                   stateLabel.setText("Status: " + arranger->getStatusDetail(), juce::dontSendNotification);
                   rttLabel.setText("RTT: " + juce::String((int)std::round(arranger->getRttMs())) + " ms", juce::dontSendNotification);
               }
-              latencyLabel.setText("Latency: " + juce::String((int)std::round(measuredOutputDelayMs.load(std::memory_order_relaxed))) + " ms", juce::dontSendNotification);
+              latencyLabel.setText(
+                  "Latency: " + juce::String((int)std::round(measuredOutputDelayMs.load(std::memory_order_relaxed))) + " ms",
+                  juce::dontSendNotification
+              );
 
               if (phraseEnd || (!pendingNotesForSend.empty() && (nowMs - lastSendMs) >= 120.0)) {
                   sendState(phraseEnd);
@@ -2032,7 +2408,10 @@ jobs:
               for (int ch = 0; ch < 16; ++ch) {
                   if (auto* lbl = channelLabels[ch]) {
                       if (snap.ch[ch].present && snap.ch[ch].preset >= 0 && snap.ch[ch].preset < 128) {
-                          lbl->setText(juce::String(ch + 1) + ":" + GM_NAMES[snap.ch[ch].preset], juce::dontSendNotification);
+                          lbl->setText(
+                              juce::String(ch + 1) + ":" + GM_NAMES[snap.ch[ch].preset],
+                              juce::dontSendNotification
+                          );
                       }
                   }
               }
@@ -2052,7 +2431,9 @@ jobs:
               auto next = std::make_unique<PitchDetector>();
               next->prepare(sr);
               float t = micThresholdSetting.load(std::memory_order_relaxed);
-              if (speakerModeOn.load(std::memory_order_relaxed)) t = std::max(t, kSpeakerModeThresholdFloor);
+              if (speakerModeOn.load(std::memory_order_relaxed)) {
+                  t = std::max(t, kSpeakerModeThresholdFloor);
+              }
               next->setVoicedThreshold(t);
               activeDetector.store(next.get(), std::memory_order_release);
               ownedDetector = std::move(next);
@@ -2077,9 +2458,11 @@ jobs:
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
           project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
           set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+
           if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
               add_subdirectory(JUCE)
           else()
@@ -2090,30 +2473,37 @@ jobs:
                   GIT_SHALLOW TRUE)
               FetchContent_MakeAvailable(juce)
           endif()
+
           if(WIN32 OR ANDROID)
               set(USE_TLS OFF CACHE BOOL "" FORCE)
               set(USE_SSL OFF CACHE BOOL "" FORCE)
           else()
               set(USE_TLS ON CACHE BOOL "" FORCE)
           endif()
+
           set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
           set(USE_ZLIB OFF CACHE BOOL "" FORCE)
           set(USE_TEST OFF CACHE BOOL "" FORCE)
           set(USE_WS OFF CACHE BOOL "" FORCE)
           set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
           include(FetchContent)
           FetchContent_Declare(ixwebsocket
               GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
               GIT_TAG v11.4.4)
           FetchContent_MakeAvailable(ixwebsocket)
+
           juce_add_binary_data(BinaryData SOURCES assets/SoundFont.sf2)
+
           juce_add_gui_app(AILiveBand
               PRODUCT_NAME "AI Live Band"
               COMPANY_NAME "AILiveBand"
               VERSION "0.5.0"
               MICROPHONE_PERMISSION_ENABLED TRUE
               MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
+
           juce_generate_juce_header(AILiveBand)
+
           target_sources(AILiveBand PRIVATE
               ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
               ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
@@ -2125,25 +2515,37 @@ jobs:
               ${CMAKE_CURRENT_SOURCE_DIR}/Source/TempoEstimator.cpp
               ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
               ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp)
+
           target_compile_definitions(AILiveBand PRIVATE
-              JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
+              JUCE_WEB_BROWSER=0
+              JUCE_USE_CURL=0
               JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:AILiveBand,JUCE_PRODUCT_NAME>"
               JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:AILiveBand,JUCE_VERSION>")
+
           if(WIN32)
               target_compile_definitions(AILiveBand PRIVATE NOMINMAX)
           endif()
+
           if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
               target_compile_options(AILiveBand PRIVATE -Wno-error=availability)
           endif()
+
           if(NOT MSVC)
               target_compile_options(AILiveBand PRIVATE -Wno-zero-as-null-pointer-constant -Wno-unused-function)
           endif()
+
           target_link_libraries(AILiveBand
-              PRIVATE BinaryData
-                  juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
-                  juce::juce_gui_extra juce::juce_events ixwebsocket
+              PRIVATE
+                  BinaryData
+                  juce::juce_audio_utils
+                  juce::juce_audio_devices
+                  juce::juce_dsp
+                  juce::juce_gui_extra
+                  juce::juce_events
+                  ixwebsocket
               PUBLIC
-                  juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+                  juce::juce_recommended_config_flags
+                  juce::juce_recommended_warning_flags)
           EOF
 
           cat > AILiveBand.jucer <<'EOF'
@@ -2210,6 +2612,7 @@ jobs:
           [ -f Source/tsf.h ] || curl -fsSL --retry 3 -o Source/tsf.h \
             https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h
           grep -q TSF_IMPLEMENTATION Source/tsf.h
+
           [ -f assets/SoundFont.sf2 ] || curl -fsSL --retry 3 -o assets/SoundFont.sf2 \
             https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/master/GeneralUser-GS.sf2
           python3 -c "d=open('assets/SoundFont.sf2','rb').read(); assert d[:4]==b'RIFF' and d[8:12]==b'sfbk'"
@@ -2230,9 +2633,11 @@ jobs:
             "Source/Config.h" "Source/GMNames.h" "Source/tsf.h"
             "assets/SoundFont.sf2" "CMakeLists.txt" "AILiveBand.jucer"
           )
+
           for f in "${required[@]}"; do
             test -f "$f" || { echo "::error::Missing required file: $f"; exit 1; }
           done
+
           if grep -rn "PASTE_HERE_" Source/ 2>/dev/null; then
             echo "::error::Found PASTE_HERE_ placeholder in Source/"
             exit 1
@@ -2396,6 +2801,7 @@ jobs:
           set -euo pipefail
           NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
           TOOLCHAIN="$NDK_DIR/build/cmake/android.toolchain.cmake"
+
           for abi in arm64-v8a armeabi-v7a x86_64 x86; do
             cmake -B "build-android-$abi" -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
@@ -2413,8 +2819,10 @@ jobs:
           set -euo pipefail
           JUCE_SRC="build-android-arm64-v8a/_deps/juce-src"
           mkdir -p "$PWD/juceaide-sub-build"
+
           python3 - "$JUCE_SRC/extras/Build/juceaide/CMakeLists.txt" "$PWD/juceaide-sub-build" <<'PYEOF'
           import sys
+
           src_cmake, sub_build = sys.argv[1], sys.argv[2]
           txt = open(src_cmake, "r", encoding="utf-8").read()
           # Avoid nested configure trying to use read-only /tools/CMakeFiles/pkgRedirects
@@ -2424,10 +2832,13 @@ jobs:
           )
           open(src_cmake, "w", encoding="utf-8").write(txt)
           PYEOF
+
           cmake -B build-juceaide -G Ninja "$JUCE_SRC/extras/Build/juceaide" -DCMAKE_BUILD_TYPE=Release
           cmake --build build-juceaide --target juceaide -j"$(nproc)"
+
           JUCEAIDE=$(find build-juceaide -name "juceaide" -type f | head -n 1)
           "$JUCEAIDE" android AILiveBand.jucer
+
           cd Builds/Android
           if [ ! -f ./gradlew ]; then
             gradle wrapper --gradle-version 8.7
