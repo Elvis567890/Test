@@ -1,988 +1,486 @@
-name: Build AI Live Band System
+name: Bootstrap Source Files (RUN ONCE)
 
 on:
-  push:
-    branches: [ main, master, first-prototype ]
-  pull_request:
   workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type RECOVER to confirm'
+        required: true
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  JUCE_VERSION: 8.0.6
-  ANDROID_NDK_VERSION: 26.3.11579264
-  APP_VERSION: "0.5.0"
+  group: bootstrap-recover
+  cancel-in-progress: false
 
 jobs:
-  scaffold:
+  bootstrap:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    if: ${{ inputs.confirm == 'RECOVER' }}
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: true
 
-      - name: Download TinySoundFont and Validate Repository SoundFont
+      - name: Write source files
         run: |
           set -euo pipefail
+          mkdir -p Source assets .github/workflows eval server tools
 
-          TSF_URLS="https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h https://raw.githubusercontent.com/schellingb/TinySoundFont/HEAD/tsf.h https://raw.githubusercontent.com/schellingb/TinySoundFont/main/tsf.h"
-          got_tsf=0
-          for url in $TSF_URLS; do
-            if curl -fsSL --retry 3 --retry-delay 3 -o tsf.h "$url"; then
-              echo "Downloaded tsf.h from $url"
-              got_tsf=1
-              break
-            fi
-          done
-          if [ "$got_tsf" != "1" ] || ! grep -q "TSF_IMPLEMENTATION" tsf.h; then
-            echo "::error::Failed to download valid tsf.h"
-            exit 1
-          fi
+          # ============================================================
+          # Source/Config.h
+          # ============================================================
+          cat > Source/Config.h <<'EOF'
+          #pragma once
+          #include <JuceHeader.h>
 
-          cat > verify_sf2.py <<'PY'
-          import os, struct, sys
-          path = sys.argv[1]
-          max_bytes = 45 * 1024 * 1024
-          if not os.path.isfile(path):
-              sys.exit(1)
-          size = os.path.getsize(path)
-          if size <= 0 or size >= max_bytes:
-              sys.exit(1)
-          with open(path, "rb") as f:
-              data = f.read()
-          if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"sfbk":
-              sys.exit(1)
-          idx = data.find(b"LIST")
-          pdta_offset = -1
-          while idx >= 0 and idx + 12 <= len(data):
-              if data[idx + 8:idx + 12] == b"pdta":
-                  pdta_offset = idx
-                  break
-              chunk_len = struct.unpack("<I", data[idx + 4:idx + 8])[0]
-              idx = data.find(b"LIST", idx + 8 + chunk_len)
-          if pdta_offset < 0:
-              sys.exit(1)
-          pos = pdta_offset + 12
-          pdta_size = struct.unpack("<I", data[pdta_offset + 4:pdta_offset + 8])[0]
-          end = min(len(data), pdta_offset + 8 + pdta_size)
-          presets = set()
-          has_drums = False
-          while pos + 8 <= end:
-              ct = data[pos:pos + 4]
-              cs = struct.unpack("<I", data[pos + 4:pos + 8])[0]
-              payload_start = pos + 8
-              payload_end = min(end, payload_start + cs)
-              if ct == b"phdr" and (payload_end - payload_start) >= 38:
-                  n = ((payload_end - payload_start) // 38) - 1
-                  phdr = data[payload_start:payload_end]
-                  for i in range(max(0, n)):
-                      o = i * 38
-                      preset = struct.unpack("<H", phdr[o + 20:o + 22])[0]
-                      bank = struct.unpack("<H", phdr[o + 22:o + 24])[0]
-                      if bank == 0 and preset < 128:
-                          presets.add(preset)
-                      if bank == 128:
-                          has_drums = True
-              pos = payload_start + cs + (cs & 1)
-          if len(presets) < 128 or not has_drums:
-              sys.exit(1)
-          PY
-
-          REPO_SF2="assets/SoundFont.sf2"
-          if [ -f "$REPO_SF2" ]; then
-            python3 verify_sf2.py "$REPO_SF2"
-            cp "$REPO_SF2" SoundFont.sf2
-          else
-            SF2_FALLBACK_URLS="https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/master/GeneralUser-GS.sf2 https://github.com/mrbumpy409/GeneralUser-GS/raw/main/GeneralUser-GS.sf2"
-            got_sf2=0
-            for sf_url in $SF2_FALLBACK_URLS; do
-              if curl -fsSL --retry 3 --retry-delay 3 -o SoundFont.sf2 "$sf_url" && python3 verify_sf2.py SoundFont.sf2; then
-                got_sf2=1
-                break
-              fi
-              rm -f SoundFont.sf2
-            done
-            [ "$got_sf2" = "1" ] || exit 1
-          fi
-
-      - name: Write Contract, Client Changes Guide, Eval, Server, and README
-        run: |
-          set -euo pipefail
-          mkdir -p Source server eval /models
-
-          cat > MESSAGE_CONTRACT.md <<'EOF'
-          # AI Live Band — Frozen WebSocket Message Contract
-
-          Transport: `wss://` (TLS required in production; no secrets in client binary).
-          Endpoint: `/ws/session`
-          Field names are frozen.
-
-          ## Binary Framing (`audio_chunk`)
-          Single WebSocket binary frame:
-          `[4 bytes uint32 big-endian header_len][N bytes UTF-8 JSON header][M bytes audio payload]`
-          - Phase 1 default: `codec: "pcm_s16le"`, 16000 Hz mono, 16-bit signed little-endian, 20 ms hop (`320` samples = `640` bytes).
-          - Phase 1 optional (behind `USE_OPUS=ON`): `codec: "opus"`.
-          - No silent codec switching; header declares `codec` explicitly.
-
-          ## Client -> Server Messages
-          1. `audio_chunk` (binary frame + JSON header every 20 ms hop):
-             `{"type":"audio_chunk","session_id":"uuid","seq":1042,"t_ms":20840,"codec":"pcm_s16le","sample_rate":16000,"channels":1,"consent":true,"contribute_to_training":false}`
-             Rejected with `error` (`CONSENT_REQUIRED`) if `consent != true`.
-          2. `session_start` (text JSON):
-             `{"type":"session_start","session_id":"uuid","t_ms":0,"consent":true,"contribute_to_training":false,"retention_days":7,"codec":"pcm_s16le","sample_rate":16000,"channels":1,"preferred_style":"auto","density":0.7,"telemetry_opt_in":false}`
-          3. `session_end` (text JSON):
-             `{"type":"session_end","session_id":"uuid","t_ms":45000,"reason":"user_end_confirmed","purge_requested":true}`
-             - MUTE: stops sending audio, keeps session alive, accompaniment continues (or fades per user setting), no server purge.
-             - END: confirmed by second tap within 3 seconds; sends `session_end`, server purges session state and any opt-in artifacts within 1 minute.
-          4. `resync_request` (text JSON):
-             `{"type":"resync_request","session_id":"uuid","t_ms":25100,"last_rx_seq":1040,"client_beat_ms":25080,"buffered_until_ms":26400}`
-
-          ## Server -> Client Messages
-          1. `musical_state` (text JSON, every ~250-500 ms or on change; 500 ms in `FAKE_BRAIN`):
-             `{"type":"musical_state","session_id":"uuid","t_ms":21000,"tempo":{"bpm":96.0,"confidence":0.82,"beat_phase_ms":120},"key":{"tonic":"D","mode":"minor","confidence":0.71},"chords":[{"bar":8,"beat":1,"symbol":"Bbmaj7","confidence":0.66}],"style":{"label":"afrobeat","confidence":0.44,"fallback":"unknown"},"energy":0.63,"phrase_boundary_at_ms":22400,"notes":[{"pitch":62,"onset_ms":20980,"dur_ms":240,"vel":0.71}]}`
-             Before tempo/key confidence >= 0.50: `tempo: {"bpm":120.0,"confidence":0.0,"beat_phase_ms":0}`, `key: {"tonic":"C","mode":"major","confidence":0.0}`, `style: {"label":"unknown","confidence":0.0,"fallback":"unknown"}`.
-          2. `accompaniment` (text JSON, scheduled ahead):
-             `{"type":"accompaniment","session_id":"uuid","format":"midi_events","valid_from_ms":22400,"valid_until_ms":32000,"tracks":[{"instrument":"bass","notes":[{"pitch":38,"onset_ms":22400,"dur_ms":480,"vel":0.8}]},{"instrument":"drums","notes":[{"pitch":36,"onset_ms":22400,"dur_ms":120,"vel":0.9}]}]}`
-             - Server lead time: >= 1 beat at detected BPM (hard floor 400 ms). If budget missed, skip boundary and target next reachable boundary; never emit late accompaniment.
-             - Client buffers >= 1 bar ahead independently.
-          3. `resync_response` (text JSON):
-             `{"type":"resync_response","session_id":"uuid","t_ms":25150,"tempo":{"bpm":120.0,"confidence":0.0,"beat_phase_ms":0},"next_phrase_boundary_at_ms":26000,"accepted_seq":1040}`
-          4. `error` (text JSON):
-             `{"type":"error","session_id":"uuid","t_ms":20850,"code":"CONSENT_REQUIRED","message":"Audio chunk rejected because consent != true","fatal":false}`
-
-          ## `FAKE_BRAIN=true` Spec
-          - Zero ML loaded or executed.
-          - Emits `musical_state` every 500 ms: 120.0 BPM (`confidence: 0.0`), C major (`confidence: 0.0`), I-V-vi-IV chords (`C`, `G`, `Am`, `F`), `style: {"label":"unknown","confidence":0.0,"fallback":"unknown"}`, `notes: []`.
-          - Emits `accompaniment` (`format: "midi_events"`) ahead of each 4-beat bar boundary with bass root notes, kick/snare/hat pattern, and block chords.
-          EOF
-
-          cat > CLIENT_CHANGES.md <<'EOF'
-          # Client Changes Summary
-
-          - `Source/Config.h`: Removed hardcoded server URL and token secrets (`AI_LIVE_BAND_SERVER_URL` / `AI_LIVE_BAND_ACCESS_TOKEN`). Satisfies non-negotiable constraint #4 (no secrets in app binary).
-          - `Source/Arranger.h` & `Source/Arranger.cpp`: Binary frame encoder `[4-byte uint32 BE header_len][JSON header][PCM/Opus payload]` with explicit `codec` declaration (`pcm_s16le` default; `opus` behind `USE_OPUS=ON`), `session_start`, `session_end`, `resync_request` / `resync_response`, `musical_state`, `accompaniment`, `error`, `seq` tracking, and exponential backoff reconnect + resync. Satisfies client items #3, #4, #13, and constraints #1, #4.
-          - `Source/Scheduler.h` & `Source/Scheduler.cpp`: Local beat grid & metronome on device clock (`120.0` BPM default), `beat_phase_ms` correction only, `accompaniment` scheduling by `valid_from_ms` with >= 1-bar lookahead buffer, degraded offline mode, per-instrument mutes, and density control. Satisfies client items #5, #6, #8, #12, and constraints #5, #6, #8.
-          - `Source/MainComponent.h` & `Source/MainComponent.cpp`: Consent gate before mic access, persistent recording indicator, distinct **MUTE** (keeps session alive, no purge) and **END** (double-tap within 3s confirms, sends `session_end` for purge within 1m) controls, low-confidence UI indicators (`"unknown"` style, `"?"` chord), piano roll/notation strip, privacy screen (`contribute_to_training`, retention days, delete session), opt-in anonymized telemetry, and CC-BY attribution screen. Satisfies client items #1, #2, #8, #9, #10, #11, #13, and constraints #1, #2, #3, #7.
-          - `Source/SoundFontSynth.h`, `Source/SoundFontSynth.cpp`, `Source/GMNames.h`: Retains JUCE Oboe Android audio backend and TinySoundFont (`tsf.h` + `SoundFont.sf2`), adding track/instrument routing (`bass`, `drums`, `keys`, `pad`, `lead`), mutes, and density filtering. Satisfies client item #7 and scope confirmation #6.
-          - `CMakeLists.txt`, `AILiveBand.jucer`, `.github/workflows/main.yml`: Adds `USE_OPUS` option (default `OFF` in Phase 1), `USE_TLS` support, and keeps `SoundFont.sf2` validation and Android APK packaging. Satisfies amendment #1 and #6.
-          EOF
-
-          cat > server/requirements.txt <<'EOF'
-          fastapi>=0.115.0
-          uvicorn[standard]>=0.30.0
-          redis>=5.0.0
-          pyjwt>=2.9.0
-          cryptography>=43.0.0
-          numpy>=1.26.0
-          EOF
-
-          cat > server/pipeline_real.py <<'EOF'
-          from __future__ import annotations
-
-          import math
-          from typing import Any, Dict, List, Optional
-          import numpy as np
-
-          try:
-              import librosa  # type: ignore
-          except Exception:
-              librosa = None
-
-          try:
-              import onnxruntime as ort  # type: ignore
-          except Exception:
-              ort = None
-
-
-          class RealAnalysisPipeline:
-              """Parallelizable analysis & MIDI accompaniment behind REAL_PIPELINE=true."""
-
-              def __init__(self, models_dir: str = "/models") -> None:
-                  self.models_dir = models_dir
-                  self.basic_pitch_sess = None
-                  self.style_sess = None
-                  if ort is not None:
-                      import os
-                      bp_path = os.path.join(models_dir, "basic_pitch.onnx")
-                      if os.path.isfile(bp_path):
-                          self.basic_pitch_sess = ort.InferenceSession(bp_path, providers=["CPUExecutionProvider"])
-                      st_path = os.path.join(models_dir, "style_classifier.onnx")
-                      if os.path.isfile(st_path):
-                          self.style_sess = ort.InferenceSession(st_path, providers=["CPUExecutionProvider"])
-
-              def decode_pcm_s16le(self, payload: bytes) -> np.ndarray:
-                  if not payload:
-                      return np.zeros(0, dtype=np.float32)
-                  samples = np.frombuffer(payload, dtype="<i2").astype(np.float32) / 32768.0
-                  return samples
-
-              def analyze_audio_window(self, samples: np.ndarray, sample_rate: int = 16000) -> Dict[str, Any]:
-                  if samples.size == 0:
-                      return {
-                          "energy": 0.0,
-                          "tempo": {"bpm": 120.0, "confidence": 0.0, "beat_phase_ms": 0},
-                          "key": {"tonic": "C", "mode": "major", "confidence": 0.0},
-                          "notes": [],
-                      }
-                  energy = float(np.clip(np.sqrt(np.mean(np.square(samples))) * 4.0, 0.0, 1.0))
-                  bpm = 120.0
-                  tempo_conf = 0.0
-                  key_tonic = "C"
-                  key_mode = "major"
-                  key_conf = 0.0
-
-                  if librosa is not None and samples.size >= sample_rate:
-                      onset_env = librosa.onset.onset_strength(y=samples, sr=sample_rate)
-                      if onset_env.size > 0:
-                          est_tempo = librosa.feature.tempo(onset_envelope=onset_env, sr=sample_rate)
-                          if len(est_tempo) > 0 and float(est_tempo[0]) > 40.0:
-                              bpm = float(np.clip(est_tempo[0], 60.0, 200.0))
-                              tempo_conf = 0.65 if energy > 0.05 else 0.25
-                      chroma = librosa.feature.chroma_cqt(y=samples, sr=sample_rate)
-                      if chroma.size > 0:
-                          mean_c = np.mean(chroma, axis=1)
-                          idx = int(np.argmax(mean_c))
-                          tonic_names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-                          key_tonic = tonic_names[idx % 12]
-                          key_conf = 0.60 if energy > 0.05 else 0.20
-
-                  notes: List[Dict[str, Any]] = []
-                  if self.basic_pitch_sess is not None and samples.size >= 2048:
-                      inp_name = self.basic_pitch_sess.get_inputs()[0].name
-                      mel = samples[:2048].reshape(1, 2048, 1).astype(np.float32)
-                      _ = self.basic_pitch_sess.run(None, {inp_name: mel})
-
-                  return {
-                      "energy": round(energy, 3),
-                      "tempo": {
-                          "bpm": round(bpm, 2) if tempo_conf >= 0.50 else 120.0,
-                          "confidence": round(tempo_conf, 2) if tempo_conf >= 0.50 else 0.0,
-                          "beat_phase_ms": 0,
-                      },
-                      "key": {
-                          "tonic": key_tonic if key_conf >= 0.50 else "C",
-                          "mode": key_mode if key_conf >= 0.50 else "major",
-                          "confidence": round(key_conf, 2) if key_conf >= 0.50 else 0.0,
-                      },
-                      "notes": notes,
-                  }
-
-              def classify_style(self, samples: np.ndarray, preferred_style: str = "auto") -> Dict[str, Any]:
-                  if preferred_style and preferred_style != "auto":
-                      return {"label": preferred_style, "confidence": 0.75, "fallback": "unknown"}
-                  if self.style_sess is None:
-                      return {"label": "unknown", "confidence": 0.0, "fallback": "unknown"}
-                  return {"label": "unknown", "confidence": 0.0, "fallback": "unknown"}
-
-              def build_accompaniment_tracks(
-                  self,
-                  bpm: float,
-                  tempo_conf: float,
-                  key_tonic: str,
-                  key_mode: str,
-                  key_conf: float,
-                  style_label: str,
-                  style_conf: float,
-                  bar_index: int,
-                  valid_from_ms: int,
-                  density: float = 0.7,
-              ) -> List[Dict[str, Any]]:
-                  beat_ms = 60000.0 / max(40.0, min(240.0, bpm))
-                  progression = [36, 43, 33, 41]  # C2, G1, A1, F1 (I-V-vi-IV neutral default)
-                  if tempo_conf >= 0.50 and key_conf >= 0.50:
-                      tonic_map = {"C": 36, "C#": 37, "D": 38, "D#": 39, "E": 40, "F": 41,
-                                   "F#": 42, "G": 43, "G#": 44, "A": 45, "A#": 46, "B": 47}
-                      base_root = tonic_map.get(key_tonic, 36)
-                      if key_mode == "minor":
-                          progression = [base_root, base_root + 7, base_root + 3, base_root + 5]
-                      else:
-                          progression = [base_root, base_root + 7, base_root + 9, base_root + 5]
-
-                  root = progression[bar_index % len(progression)]
-                  bass_notes = [
-                      {"pitch": root, "onset_ms": valid_from_ms, "dur_ms": int(beat_ms * 1.8), "vel": 0.8},
-                      {"pitch": root, "onset_ms": int(valid_from_ms + 2 * beat_ms), "dur_ms": int(beat_ms * 1.8), "vel": 0.78},
-                  ]
-                  drum_notes = [
-                      {"pitch": 36, "onset_ms": valid_from_ms, "dur_ms": 120, "vel": 0.9},
-                      {"pitch": 38, "onset_ms": int(valid_from_ms + beat_ms), "dur_ms": 120, "vel": 0.85},
-                      {"pitch": 36, "onset_ms": int(valid_from_ms + 2 * beat_ms), "dur_ms": 120, "vel": 0.9},
-                      {"pitch": 38, "onset_ms": int(valid_from_ms + 3 * beat_ms), "dur_ms": 120, "vel": 0.85},
-                  ]
-                  if density >= 0.4:
-                      for b in range(4):
-                          drum_notes.append({"pitch": 42, "onset_ms": int(valid_from_ms + b * beat_ms), "dur_ms": 80, "vel": 0.55})
-                  return [
-                      {"instrument": "bass", "notes": bass_notes},
-                      {"instrument": "drums", "notes": drum_notes},
-                  ]
-          EOF
-
-          cat > server/app.py <<'EOF'
-          from __future__ import annotations
-
-          import asyncio
-          import base64
-          import hashlib
-          import json
-          import logging
-          import os
-          import struct
-          import time
-          import uuid
-          from typing import Any, Dict, List, Optional
-
-          from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-          import jwt
-          from cryptography.fernet import Fernet
-
-          try:
-              import redis.asyncio as aioredis  # type: ignore
-          except Exception:
-              aioredis = None
-
-          from server.pipeline_real import RealAnalysisPipeline
-
-
-          def env_bool(name: str, default: bool = False) -> bool:
-              val = os.getenv(name)
-              if val is None:
-                  return default
-              return val.strip().lower() in ("1", "true", "yes", "on")
-
-
-          APP_VERSION = os.getenv("APP_VERSION", "0.5.0")
-          FAKE_BRAIN = env_bool("FAKE_BRAIN", True)
-          REAL_PIPELINE = env_bool("REAL_PIPELINE", False)
-          MODELS_DIR = os.getenv("MODELS_DIR", "/models")
-          REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-          REDIS_FALLBACK_MEMORY = env_bool("REDIS_FALLBACK_MEMORY", True)
-          SESSION_TTL_SEC = int(os.getenv("SESSION_TTL_SEC", "3600"))
-          MAX_CONCURRENT_SESSIONS = int(os.getenv("MAX_CONCURRENT_SESSIONS", "64"))
-          RATE_LIMIT_PER_SEC = int(os.getenv("RATE_LIMIT_PER_SEC", "120"))
-          DEV_AUTH_ALLOW_ANON = env_bool("DEV_AUTH_ALLOW_ANON", False)
-          JWT_SECRET = os.getenv("JWT_SECRET", "")
-          JWT_PUBLIC_KEY = os.getenv("JWT_PUBLIC_KEY", "")
-          DEVICE_TOKENS = {t.strip() for t in os.getenv("DEVICE_TOKENS", "").split(",") if t.strip()}
-          OPTIN_DATA_DIR = os.getenv("OPTIN_DATA_DIR", "/data/training_optin")
-          OPTIN_FERNET_KEY = os.getenv("OPTIN_FERNET_KEY", "")
-
-
-          class JsonFormatter(logging.Formatter):
-              def format(self, record: logging.LogRecord) -> str:
-                  payload: Dict[str, Any] = {
-                      "ts_ms": int(time.time() * 1000),
-                      "level": record.levelname,
-                      "msg": record.getMessage(),
-                  }
-                  for k in ("session_id", "latency_ms", "p50_ms", "p95_ms", "code"):
-                      if hasattr(record, k):
-                          payload[k] = getattr(record, k)
-                  return json.dumps(payload)
-
-
-          logger = logging.getLogger("ai_live_band")
-          logger.setLevel(logging.INFO)
-          handler = logging.StreamHandler()
-          handler.setFormatter(JsonFormatter())
-          logger.handlers = [handler]
-
-
-          class SessionStore:
-              def __init__(self) -> None:
-                  self._mem: Dict[str, Dict[str, Any]] = {}
-                  self._redis = None
-
-              async def connect(self) -> None:
-                  if aioredis is not None:
-                      try:
-                          self._redis = aioredis.from_url(REDIS_URL, decode_responses=True)
-                          await self._redis.ping()
-                          return
-                      except Exception:
-                          self._redis = None
-                  if not REDIS_FALLBACK_MEMORY:
-                      raise RuntimeError("Redis unavailable and REDIS_FALLBACK_MEMORY is false")
-
-              async def close(self) -> None:
-                  if self._redis is not None:
-                      await self._redis.aclose()
-
-              async def set_session(self, session_id: str, data: Dict[str, Any]) -> None:
-                  data["_expires_at"] = time.time() + SESSION_TTL_SEC
-                  if self._redis is not None:
-                      await self._redis.setex(f"sess:{session_id}", SESSION_TTL_SEC, json.dumps(data))
-                  else:
-                      self._mem[session_id] = data
-
-              async def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
-                  if self._redis is not None:
-                      raw = await self._redis.get(f"sess:{session_id}")
-                      return json.loads(raw) if raw else None
-                  item = self._mem.get(session_id)
-                  if item and item.get("_expires_at", 0) > time.time():
-                      return item
-                  self._mem.pop(session_id, None)
-                  return None
-
-              async def delete_session(self, session_id: str) -> None:
-                  if self._redis is not None:
-                      await self._redis.delete(f"sess:{session_id}")
-                  self._mem.pop(session_id, None)
-                  session_dir = os.path.join(OPTIN_DATA_DIR, os.path.basename(session_id))
-                  if os.path.isdir(session_dir):
-                      for fname in os.listdir(session_dir):
-                          try:
-                              os.remove(os.path.join(session_dir, fname))
-                          except OSError:
-                              pass
-                      try:
-                          os.rmdir(session_dir)
-                      except OSError:
-                          pass
-
-
-          app = FastAPI(title="AI Live Band Musical Brain", version=APP_VERSION)
-          store = SessionStore()
-          active_sessions: Dict[str, asyncio.Task] = {}
-          real_pipeline: Optional[RealAnalysisPipeline] = None
-          fernet_cipher: Optional[Fernet] = None
-
-
-          def _init_fernet() -> Optional[Fernet]:
-              if not OPTIN_FERNET_KEY:
-                  return None
-              key_bytes = OPTIN_FERNET_KEY.encode("utf-8")
-              if len(key_bytes) != 44:
-                  digest = hashlib.sha256(key_bytes).digest()
-                  key_bytes = base64.urlsafe_b64encode(digest)
-              return Fernet(key_bytes)
-
-
-          @app.on_event("startup")
-          async def on_startup() -> None:
-              global real_pipeline, fernet_cipher
-              await store.connect()
-              fernet_cipher = _init_fernet()
-              if not FAKE_BRAIN and REAL_PIPELINE:
-                  real_pipeline = RealAnalysisPipeline(MODELS_DIR)
-              logger.info("startup_complete")
-
-
-          @app.on_event("shutdown")
-          async def on_shutdown() -> None:
-              await store.close()
-
-
-          @app.get("/health")
-          async def health() -> Dict[str, Any]:
-              return {
-                  "status": "ok",
-                  "fake_brain": FAKE_BRAIN,
-                  "real_pipeline": (not FAKE_BRAIN) and REAL_PIPELINE,
-                  "active_sessions": len(active_sessions),
+          class AppConfig {
+          public:
+              static juce::String serverUrl() {
+                  return load().getValue("serverUrl", "wss://your-server.example.com/ws/session");
               }
-
-
-          @app.get("/version")
-          async def version() -> Dict[str, Any]:
-              return {
-                  "version": APP_VERSION,
-                  "fake_brain": FAKE_BRAIN,
-                  "real_pipeline": (not FAKE_BRAIN) and REAL_PIPELINE,
-                  "models_dir": MODELS_DIR,
+              static juce::String accessToken() {
+                  return load().getValue("accessToken", "");
               }
-
-
-          def verify_token(token: Optional[str]) -> bool:
-              if DEV_AUTH_ALLOW_ANON and not JWT_SECRET and not JWT_PUBLIC_KEY and not DEVICE_TOKENS:
-                  return True
-              if not token:
-                  return False
-              if token in DEVICE_TOKENS:
-                  return True
-              if JWT_PUBLIC_KEY:
-                  try:
-                      jwt.decode(token, JWT_PUBLIC_KEY, algorithms=["RS256"])
-                      return True
-                  except Exception:
-                      return False
-              if JWT_SECRET:
-                  try:
-                      jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
-                      return True
-                  except Exception:
-                      return False
-              return False
-
-
-          def parse_binary_audio_frame(data: bytes) -> Optional[tuple[Dict[str, Any], bytes]]:
-              if len(data) < 4:
-                  return None
-              header_len = struct.unpack(">I", data[:4])[0]
-              if header_len <= 0 or 4 + header_len > len(data):
-                  return None
-              try:
-                  header = json.loads(data[4:4 + header_len].decode("utf-8"))
-              except Exception:
-                  return None
-              payload = data[4 + header_len:]
-              return header, payload
-
-
-          def store_optin_chunk(session_id: str, seq: int, payload: bytes, retention_days: int) -> None:
-              if fernet_cipher is None or not payload:
-                  return
-              safe_id = os.path.basename(session_id)
-              session_dir = os.path.join(OPTIN_DATA_DIR, safe_id)
-              os.makedirs(session_dir, exist_ok=True)
-              meta = json.dumps({"seq": seq, "retention_days": retention_days, "ts_ms": int(time.time() * 1000)}).encode("utf-8")
-              blob = fernet_cipher.encrypt(meta + b"\n" + base64.b64encode(payload))
-              with open(os.path.join(session_dir, f"{seq:08d}.bin"), "wb") as f:
-                  f.write(blob)
-
-
-          async def send_error(ws: WebSocket, session_id: str, code: str, message: str, fatal: bool = False) -> None:
-              await ws.send_text(json.dumps({
-                  "type": "error",
-                  "session_id": session_id,
-                  "t_ms": int(time.time() * 1000),
-                  "code": code,
-                  "message": message,
-                  "fatal": fatal,
-              }))
-
-
-          @app.websocket("/ws/session")
-          async def ws_session(ws: WebSocket) -> None:
-              auth_header = ws.headers.get("authorization", "")
-              token = auth_header.replace("Bearer ", "").strip() if auth_header.lower().startswith("bearer ") else ws.query_params.get("token", "")
-              if not verify_token(token):
-                  await ws.close(code=4401)
-                  return
-
-              if len(active_sessions) >= MAX_CONCURRENT_SESSIONS:
-                  await ws.close(code=4429)
-                  return
-
-              await ws.accept()
-              session_id = str(uuid.uuid4())
-              session_state: Dict[str, Any] = {
-                  "session_id": session_id,
-                  "consent": False,
-                  "contribute_to_training": False,
-                  "retention_days": 7,
-                  "codec": "pcm_s16le",
-                  "sample_rate": 16000,
-                  "channels": 1,
-                  "preferred_style": "auto",
-                  "density": 0.7,
-                  "last_seq": 0,
-                  "bpm": 120.0,
-                  "tempo_conf": 0.0,
-                  "tonic": "C",
-                  "mode": "major",
-                  "key_conf": 0.0,
-                  "style_label": "unknown",
-                  "style_conf": 0.0,
-                  "energy": 0.0,
-                  "bar_index": 0,
+              static bool consentGiven() {
+                  return load().getBoolValue("consent", false);
               }
-              await store.set_session(session_id, session_state)
-
-              latencies_ms: List[float] = []
-              msg_timestamps: List[float] = []
-              stop_event = asyncio.Event()
-              lock = asyncio.Lock()
-
-              def record_latency(ms: float) -> None:
-                  latencies_ms.append(ms)
-                  if len(latencies_ms) > 200:
-                      del latencies_ms[:-200]
-                  if len(latencies_ms) >= 10:
-                      s = sorted(latencies_ms)
-                      p50 = s[len(s) // 2]
-                      p95 = s[int(len(s) * 0.95)]
-                      logger.info("latency_stats", extra={"session_id": session_id, "p50_ms": round(p50, 2), "p95_ms": round(p95, 2)})
-
-              async def scheduler_loop() -> None:
-                  chords_cycle = ["C", "G", "Am", "F"]
-                  bar_idx = 0
-                  while not stop_event.is_set():
-                      now_ms = int(time.time() * 1000)
-                      async with lock:
-                          bpm = float(session_state.get("bpm", 120.0))
-                          tempo_conf = float(session_state.get("tempo_conf", 0.0))
-                          tonic = session_state.get("tonic", "C")
-                          mode = session_state.get("mode", "major")
-                          key_conf = float(session_state.get("key_conf", 0.0))
-                          style_label = session_state.get("style_label", "unknown")
-                          style_conf = float(session_state.get("style_conf", 0.0))
-                          energy = float(session_state.get("energy", 0.0))
-                          density = float(session_state.get("density", 0.7))
-
-                      eff_bpm = bpm if tempo_conf >= 0.50 else 120.0
-                      eff_tonic = tonic if key_conf >= 0.50 else "C"
-                      eff_mode = mode if key_conf >= 0.50 else "major"
-                      eff_style = style_label if style_conf >= 0.50 else "unknown"
-
-                      beat_ms = 60000.0 / max(40.0, min(240.0, eff_bpm))
-                      bar_ms = beat_ms * 4.0
-                      lead_needed_ms = max(400.0, beat_ms)
-
-                      next_bar_num = int((now_ms + lead_needed_ms) // bar_ms) + 1
-                      valid_from_ms = int(next_bar_num * bar_ms)
-                      valid_until_ms = int(valid_from_ms + bar_ms)
-
-                      t_gen_start = time.perf_counter()
-                      if FAKE_BRAIN or real_pipeline is None:
-                          chord_sym = chords_cycle[bar_idx % len(chords_cycle)]
-                          state_msg = {
-                              "type": "musical_state",
-                              "session_id": session_id,
-                              "t_ms": now_ms,
-                              "tempo": {"bpm": 120.0, "confidence": 0.0, "beat_phase_ms": 0},
-                              "key": {"tonic": "C", "mode": "major", "confidence": 0.0},
-                              "chords": [{"bar": bar_idx, "beat": 1, "symbol": chord_sym, "confidence": 0.0}],
-                              "style": {"label": "unknown", "confidence": 0.0, "fallback": "unknown"},
-                              "energy": 0.0,
-                              "phrase_boundary_at_ms": valid_from_ms,
-                              "notes": [],
-                          }
-                          root_midi = [36, 31, 33, 29][bar_idx % 4]
-                          triad = {
-                              "C": [60, 64, 67],
-                              "G": [55, 59, 62],
-                              "Am": [57, 60, 64],
-                              "F": [53, 57, 60],
-                          }[chord_sym]
-                          tracks = [
-                              {
-                                  "instrument": "bass",
-                                  "notes": [
-                                      {"pitch": root_midi, "onset_ms": valid_from_ms, "dur_ms": int(beat_ms * 1.8), "vel": 0.8},
-                                      {"pitch": root_midi, "onset_ms": int(valid_from_ms + 2 * beat_ms), "dur_ms": int(beat_ms * 1.8), "vel": 0.8},
-                                  ],
-                              },
-                              {
-                                  "instrument": "drums",
-                                  "notes": [
-                                      {"pitch": 36, "onset_ms": valid_from_ms, "dur_ms": 120, "vel": 0.9},
-                                      {"pitch": 38, "onset_ms": int(valid_from_ms + beat_ms), "dur_ms": 120, "vel": 0.85},
-                                      {"pitch": 36, "onset_ms": int(valid_from_ms + 2 * beat_ms), "dur_ms": 120, "vel": 0.9},
-                                      {"pitch": 38, "onset_ms": int(valid_from_ms + 3 * beat_ms), "dur_ms": 120, "vel": 0.85},
-                                      {"pitch": 42, "onset_ms": valid_from_ms, "dur_ms": 80, "vel": 0.55},
-                                      {"pitch": 42, "onset_ms": int(valid_from_ms + beat_ms), "dur_ms": 80, "vel": 0.55},
-                                      {"pitch": 42, "onset_ms": int(valid_from_ms + 2 * beat_ms), "dur_ms": 80, "vel": 0.55},
-                                      {"pitch": 42, "onset_ms": int(valid_from_ms + 3 * beat_ms), "dur_ms": 80, "vel": 0.55},
-                                  ],
-                              },
-                              {
-                                  "instrument": "chords",
-                                  "notes": [
-                                      {"pitch": m, "onset_ms": valid_from_ms, "dur_ms": int(beat_ms * 3.8), "vel": 0.65}
-                                      for m in triad
-                                  ],
-                              },
-                          ]
-                      else:
-                          chord_sym = chords_cycle[bar_idx % len(chords_cycle)] if (tempo_conf < 0.50 or key_conf < 0.50) else f"{eff_tonic}{'m' if eff_mode == 'minor' else ''}"
-                          state_msg = {
-                              "type": "musical_state",
-                              "session_id": session_id,
-                              "t_ms": now_ms,
-                              "tempo": {"bpm": eff_bpm, "confidence": tempo_conf if tempo_conf >= 0.50 else 0.0, "beat_phase_ms": 0},
-                              "key": {"tonic": eff_tonic, "mode": eff_mode, "confidence": key_conf if key_conf >= 0.50 else 0.0},
-                              "chords": [{"bar": bar_idx, "beat": 1, "symbol": chord_sym, "confidence": min(tempo_conf, key_conf) if min(tempo_conf, key_conf) >= 0.50 else 0.0}],
-                              "style": {"label": eff_style, "confidence": style_conf if style_conf >= 0.50 else 0.0, "fallback": "unknown"},
-                              "energy": energy,
-                              "phrase_boundary_at_ms": valid_from_ms,
-                              "notes": session_state.get("last_notes", []),
-                          }
-                          tracks = real_pipeline.build_accompaniment_tracks(
-                              bpm=eff_bpm,
-                              tempo_conf=tempo_conf,
-                              key_tonic=eff_tonic,
-                              key_mode=eff_mode,
-                              key_conf=key_conf,
-                              style_label=eff_style,
-                              style_conf=style_conf,
-                              bar_index=bar_idx,
-                              valid_from_ms=valid_from_ms,
-                              density=density,
-                          )
-
-                      gen_elapsed_ms = (time.perf_counter() - t_gen_start) * 1000.0
-                      record_latency(gen_elapsed_ms)
-
-                      # Skip boundary if generation exceeded lead time budget
-                      remaining_lead_ms = valid_from_ms - int(time.time() * 1000)
-                      if remaining_lead_ms < lead_needed_ms:
-                          next_bar_num += 1
-                          valid_from_ms = int(next_bar_num * bar_ms)
-                          valid_until_ms = int(valid_from_ms + bar_ms)
-                          state_msg["phrase_boundary_at_ms"] = valid_from_ms
-
-                      acc_msg = {
-                          "type": "accompaniment",
-                          "session_id": session_id,
-                          "format": "midi_events",
-                          "valid_from_ms": valid_from_ms,
-                          "valid_until_ms": valid_until_ms,
-                          "tracks": tracks,
-                      }
-
-                      try:
-                          await ws.send_text(json.dumps(state_msg))
-                          await ws.send_text(json.dumps(acc_msg))
-                      except Exception:
-                          stop_event.set()
-                          break
-
-                      bar_idx += 1
-                      sleep_s = 0.5 if FAKE_BRAIN else min(0.5, max(0.25, bar_ms / 1000.0))
-                      try:
-                          await asyncio.wait_for(stop_event.wait(), timeout=sleep_s)
-                      except asyncio.TimeoutError:
-                          pass
-
-              sched_task = asyncio.create_task(scheduler_loop())
-              active_sessions[session_id] = sched_task
-
-              try:
-                  while not stop_event.is_set():
-                      msg = await ws.receive()
-                      now_s = time.monotonic()
-                      msg_timestamps = [t for t in msg_timestamps if now_s - t <= 1.0]
-                      msg_timestamps.append(now_s)
-                      if len(msg_timestamps) > RATE_LIMIT_PER_SEC:
-                          await send_error(ws, session_id, "RATE_LIMIT_EXCEEDED", "Session rate limit exceeded", fatal=False)
-                          continue
-
-                      if msg.get("type") == "websocket.disconnect":
-                          break
-
-                      if msg.get("bytes") is not None:
-                          parsed = parse_binary_audio_frame(msg["bytes"])
-                          if parsed is None:
-                              await send_error(ws, session_id, "INVALID_MESSAGE", "Malformed binary audio_chunk frame", fatal=False)
-                              continue
-                          header, payload = parsed
-                          if header.get("type") != "audio_chunk":
-                              await send_error(ws, session_id, "INVALID_MESSAGE", "Binary frame header type must be audio_chunk", fatal=False)
-                              continue
-                          consent = header.get("consent") is True
-                          async with lock:
-                              sess_consent = session_state.get("consent") is True
-                          if not consent or not sess_consent:
-                              await send_error(ws, session_id, "CONSENT_REQUIRED", "Audio chunk rejected because consent != true", fatal=False)
-                              continue
-
-                          codec = header.get("codec", "pcm_s16le")
-                          async with lock:
-                              expected_codec = session_state.get("codec", "pcm_s16le")
-                              optin_train = bool(header.get("contribute_to_training", False)) and bool(session_state.get("contribute_to_training", False))
-                              ret_days = int(session_state.get("retention_days", 7))
-                              seq = int(header.get("seq", session_state.get("last_seq", 0) + 1))
-                              session_state["last_seq"] = seq
-
-                          if codec != expected_codec:
-                              await send_error(ws, session_id, "CODEC_MISMATCH", f"Expected codec {expected_codec}, got {codec}", fatal=False)
-                              continue
-
-                          if optin_train:
-                              store_optin_chunk(session_id, seq, payload, ret_days)
-
-                          if not FAKE_BRAIN and real_pipeline is not None and codec == "pcm_s16le":
-                              t0 = time.perf_counter()
-                              samples = real_pipeline.decode_pcm_s16le(payload)
-                              analysis_task = asyncio.to_thread(real_pipeline.analyze_audio_window, samples, int(header.get("sample_rate", 16000)))
-                              style_task = asyncio.to_thread(real_pipeline.classify_style, samples, session_state.get("preferred_style", "auto"))
-                              res, st = await asyncio.gather(analysis_task, style_task)
-                              record_latency((time.perf_counter() - t0) * 1000.0)
-                              async with lock:
-                                  session_state["energy"] = res["energy"]
-                                  session_state["tempo"] = res["tempo"]["bpm"]
-                                  session_state["tempo_conf"] = res["tempo"]["confidence"]
-                                  session_state["tonic"] = res["key"]["tonic"]
-                                  session_state["mode"] = res["key"]["mode"]
-                                  session_state["key_conf"] = res["key"]["confidence"]
-                                  session_state["style_label"] = st["label"]
-                                  session_state["style_conf"] = st["confidence"]
-                                  session_state["last_notes"] = res["notes"]
-                              await store.set_session(session_id, session_state)
-
-                      elif msg.get("text") is not None:
-                          try:
-                              obj = json.loads(msg["text"])
-                          except Exception:
-                              await send_error(ws, session_id, "INVALID_MESSAGE", "Invalid JSON payload", fatal=False)
-                              continue
-                          mtype = obj.get("type")
-                          if mtype == "session_start":
-                              consent_ok = obj.get("consent") is True
-                              async with lock:
-                                  session_state["consent"] = consent_ok
-                                  session_state["contribute_to_training"] = bool(obj.get("contribute_to_training", False)) and consent_ok
-                                  session_state["retention_days"] = max(1, min(30, int(obj.get("retention_days", 7))))
-                                  session_state["codec"] = obj.get("codec", "pcm_s16le")
-                                  session_state["sample_rate"] = int(obj.get("sample_rate", 16000))
-                                  session_state["channels"] = int(obj.get("channels", 1))
-                                  session_state["preferred_style"] = obj.get("preferred_style", "auto")
-                                  session_state["density"] = float(obj.get("density", 0.7))
-                              await store.set_session(session_id, session_state)
-                          elif mtype == "resync_request":
-                              async with lock:
-                                  bpm = float(session_state.get("bpm", 120.0))
-                                  tempo_conf = float(session_state.get("tempo_conf", 0.0))
-                                  last_seq = int(session_state.get("last_seq", 0))
-                              now_ms = int(time.time() * 1000)
-                              beat_ms = 60000.0 / max(40.0, min(240.0, bpm if tempo_conf >= 0.50 else 120.0))
-                              bar_ms = beat_ms * 4.0
-                              next_boundary = int(((now_ms // bar_ms) + 1) * bar_ms)
-                              await ws.send_text(json.dumps({
-                                  "type": "resync_response",
-                                  "session_id": session_id,
-                                  "t_ms": now_ms,
-                                  "tempo": {"bpm": bpm if tempo_conf >= 0.50 else 120.0, "confidence": tempo_conf if tempo_conf >= 0.50 else 0.0, "beat_phase_ms": 0},
-                                  "next_phrase_boundary_at_ms": next_boundary,
-                                  "accepted_seq": last_seq,
-                              }))
-                          elif mtype == "session_end":
-                              stop_event.set()
-                              break
-                          else:
-                              await send_error(ws, session_id, "INVALID_MESSAGE", f"Unknown message type: {mtype}", fatal=False)
-              except WebSocketDisconnect:
-                  pass
-              finally:
-                  stop_event.set()
-                  sched_task.cancel()
-                  try:
-                      await sched_task
-                  except asyncio.CancelledError:
-                      pass
-                  active_sessions.pop(session_id, None)
-                  await store.delete_session(session_id)
-                  logger.info("session_purged", extra={"session_id": session_id})
-          EOF
-
-          cat > eval/manifest_schema.json <<'EOF'
-          {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "title": "AI Live Band Evaluation Manifest",
-            "type": "object",
-            "required": ["version", "purpose", "clips"],
-            "properties": {
-              "version": { "type": "string" },
-              "purpose": { "type": "string", "enum": ["smoke_test", "deployment_gate"] },
-              "clips": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "required": ["id", "path", "expected_bpm", "expected_key", "expected_style", "license"],
-                  "properties": {
-                    "id": { "type": "string" },
-                    "path": { "type": "string" },
-                    "expected_bpm": { "type": "number" },
-                    "expected_key": { "type": "string" },
-                    "expected_style": { "type": "string" },
-                    "license": { "type": "string" }
-                  }
-                }
+              static bool contributeToTraining() {
+                  return load().getBoolValue("contributeToTraining", false);
               }
-            }
-          }
+              static int retentionDays() {
+                  return (int)load().getIntValue("retentionDays", 7);
+              }
+              static void setServerUrl(const juce::String& url) { save("serverUrl", url); }
+              static void setAccessToken(const juce::String& tok) { save("accessToken", tok); }
+              static void setConsentGiven(bool v) { save("consent", v); }
+              static void setContributeToTraining(bool v) { save("contributeToTraining", v); }
+              static void setRetentionDays(int d) { save("retentionDays", d); }
+          private:
+              static juce::PropertiesFile& load() {
+                  static juce::PropertiesFile::Options opts;
+                  opts.applicationName = "AILiveBand";
+                  opts.filenameSuffix = ".settings";
+                  opts.folderName = "AILiveBand";
+                  opts.osxLibrarySubFolder = "Application Support";
+                  static juce::PropertiesFile file(opts);
+                  return file;
+              }
+              static void save(const juce::String& key, const juce::var& value) {
+                  load().setValue(key, value);
+                  load().saveIfNeeded();
+              }
+          };
           EOF
 
-          cat > eval/sample_manifest.json <<'EOF'
-          {
-            "version": "1.0-smoke",
-            "purpose": "smoke_test",
-            "clips": [
-              {"id": "smoke_01", "path": "fixtures/smoke_01.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
-              {"id": "smoke_02", "path": "fixtures/smoke_02.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
-              {"id": "smoke_03", "path": "fixtures/smoke_03.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
-              {"id": "smoke_04", "path": "fixtures/smoke_04.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"},
-              {"id": "smoke_05", "path": "fixtures/smoke_05.wav", "expected_bpm": 120.0, "expected_key": "C", "expected_style": "unknown", "license": "CC0-1.0"}
-            ]
-          }
+          # ============================================================
+          # Source/GMNames.h
+          # ============================================================
+          cat > Source/GMNames.h <<'EOF'
+          #pragma once
+          static const char* const GM_NAMES[128] = {
+            "Acoustic Grand","Bright Piano","Elec Grand","Honky-Tonk","Elec Piano 1","Elec Piano 2","Harpsichord","Clavinet",
+            "Celesta","Glockenspiel","Music Box","Vibraphone","Marimba","Xylophone","Tubular Bells","Dulcimer",
+            "Drawbar Organ","Percussive Organ","Rock Organ","Church Organ","Reed Organ","Accordion","Harmonica","Tango Accordion",
+            "Nylon Guitar","Steel Guitar","Jazz Guitar","Clean Guitar","Muted Guitar","Overdrive Guitar","Distortion Guitar","Guitar Harmonics",
+            "Acoustic Bass","Finger Bass","Pick Bass","Fretless Bass","Slap Bass 1","Slap Bass 2","Synth Bass 1","Synth Bass 2",
+            "Violin","Viola","Cello","Contrabass","Tremolo Strings","Pizzicato Strings","Orchestral Harp","Timpani",
+            "String Ensemble 1","String Ensemble 2","Syn Strings 1","Syn Strings 2","Choir Aahs","Voice Oohs","Syn Voice","Orch Hit",
+            "Trumpet","Trombone","Tuba","Muted Trumpet","French Horn","Brass Section","Syn Brass 1","Syn Brass 2",
+            "Soprano Sax","Alto Sax","Tenor Sax","Baritone Sax","Oboe","English Horn","Bassoon","Clarinet",
+            "Piccolo","Flute","Recorder","Pan Flute","Blown Bottle","Shakuhachi","Whistle","Ocarina",
+            "Square Lead","Saw Lead","Calliope Lead","Chiff Lead","Charang","Voice Lead","Fifths","Bass+Lead",
+            "New Age Pad","Warm Pad","Polysynth Pad","Choir Pad","Bowed Pad","Metallic Pad","Halo Pad","Sweep Pad",
+            "Rain","Soundtrack","Crystal","Atmosphere","Brightness","Goblins","Echoes","Sci-Fi",
+            "Sitar","Banjo","Shamisen","Koto","Kalimba","Bagpipe","Fiddle","Shanai",
+            "Tinkle Bell","Agogo","Steel Drums","Woodblock","Taiko Drum","Melodic Tom","Syn Drum","Reverse Cymbal",
+            "Guitar Fret","Breath","Seashore","Bird Tweet","Telephone","Helicopter","Applause","Gunshot"
+          };
+          static const char* const GM_KEYS[12] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
           EOF
 
-          cat > eval/eval.py <<'EOF'
-          from __future__ import annotations
+          # ============================================================
+          # Source/PitchDetector.h
+          # ============================================================
+          cat > Source/PitchDetector.h <<'EOF'
+          #pragma once
+          #include <JuceHeader.h>
+          #include <array>
+          #include <atomic>
+          #include <cstdint>
 
-          import argparse
-          import json
-          import sys
-          from typing import Any, Dict, List
+          class PitchDetector : private juce::Thread {
+          public:
+              struct Frame {
+                  float frequency = 0.0f, confidence = 0.0f, rms = 0.0f;
+                  int   midi = -1;
+                  bool  voiced = false;
+              };
+              PitchDetector();
+              ~PitchDetector() override;
+              void prepare(double sampleRate);
+              double getInputSampleRate() const { return inputSr; }
+              double getAnalysisSampleRate() const { return analysisSr; }
+              void feed(const float* samples, int numSamples);
+              void setVoicedThreshold(float rmsThreshold);
+              float getVoicedThreshold() const;
+              Frame latestFrame() const;
+              static juce::String freqToNote(float freq);
+              static int   freqToMidi(float freq);
+              static float midiToFreq(int midi);
+          private:
+              void run() override;
+              static constexpr int64_t kRingSize = 16384;
+              static constexpr int64_t kWindow   = 1024;
+              static constexpr int64_t kHop      = 256;
 
+              std::array<float, (size_t)kRingSize> ring{};
+              std::atomic<int64_t> writePos { 0 };
+              std::atomic<int64_t> lastAnalyzed { 0 };
+              std::atomic<float>   voicedThreshold { 0.015f };
 
-          def validate_manifest(manifest: Dict[str, Any], min_clips: int) -> List[str]:
-              errors: List[str] = []
-              clips = manifest.get("clips")
-              if not isinstance(clips, list) or len(clips) < min_clips:
-                  errors.append(f"Expected at least {min_clips} clips, got {len(clips) if isinstance(clips, list) else 0}")
-                  return errors
-              for idx, c in enumerate(clips):
-                  for req in ("id", "path", "expected_bpm", "expected_key", "expected_style", "license"):
-                      if req not in c:
-                          errors.append(f"Clip {idx} missing required field '{req}'")
-              return errors
+              double inputSr = 44100.0;
+              int    decimFactor = 3;
+              double analysisSr = 14700.0;
 
+              std::atomic<float> outFreq { 0.0f };
+              std::atomic<float> outConf { 0.0f };
+              std::atomic<float> outRms  { 0.0f };
+              std::atomic<int>   outMidi { -1 };
+              std::atomic<bool>  outVoiced { false };
 
-          def main() -> int:
-              parser = argparse.ArgumentParser(description="AI Live Band evaluation gate")
-              parser.add_argument("--manifest", required=True, help="Path to JSON manifest")
-              parser.add_argument("--mode", choices=["smoke", "gate"], default="smoke")
-              parser.add_argument("--min-clips", type=int, default=0)
-              args = parser.parse_args()
-
-              with open(args.manifest, "r", encoding="utf-8") as f:
-                  manifest = json.load(f)
-
-              req_clips = args.min_clips if args.min_clips > 0 else (15 if args.mode == "gate" else 1)
-              errs = validate_manifest(manifest, req_clips)
-              if errs:
-                  for e in errs:
-                      print(f"FAIL: {e}")
-                  return 1
-
-              print(f"PASS: manifest={args.manifest} mode={args.mode} clips={len(manifest['clips'])}")
-              return 0
-
-
-          if __name__ == "__main__":
-              sys.exit(main())
+              std::array<float, (size_t)kWindow> buf{};
+              std::array<float, (size_t)(kWindow / 2)> yin{};
+              std::array<float, (size_t)(kWindow / 2)> cmnd{};
+              std::array<float, 8> pitchHist{};
+              int  pitchHistCount = 0;
+              std::array<int, 8> midiHist{};
+              int  midiHistCount = 0;
+              int  lastMidiLocal = -1;
+          };
           EOF
 
-          cat > README.md <<'EOF'
-          # AI Live Band
+          # ============================================================
+          # Source/NoteTracker.h
+          # ============================================================
+          cat > Source/NoteTracker.h <<'EOF'
+          #pragma once
+          #include <JuceHeader.h>
+          #include "PitchDetector.h"
+          #include <atomic>
+          #include <vector>
 
-          ## Local Dev & `FAKE_BRAIN` Mode
-          1. Install server dependencies: `pip install -r server/requirements.txt`
-          2. Run in `FAKE_BRAIN` mode (zero ML models):
-             `FAKE_BRAIN=true REDIS_FALLBACK_MEMORY=true DEV_AUTH_ALLOW_ANON=true uvicorn server.app:app --host 0.0.0.0 --port 8765`
-          3. Check `/health` and `/version` endpoints over HTTP/HTTPS.
+          struct NoteEventRecord {
+              double bar = 0, beat = 0;
+              int midi = 0;
+              float velocity = 0.8f;
+              double durationBeats = 0.5;
+              float confidence = 0.0f;
+              double onsetTimeSec = 0.0;
+          };
 
-          ## Latency Measurement
-          - Server emits structured JSON `latency_stats` with `p50_ms` and `p95_ms` per `session_id`.
-          - Client displays live RTT and audio buffer/output timing without blocking UI on network calls.
-          - Smoke manifest runs on every commit (`eval/sample_manifest.json`); populate `eval/eval_manifest.json` (15-25 rights-cleared clips) for model deployment gating (`python3 eval/eval.py --manifest eval/eval_manifest.json --mode gate`).
-
-          ## External Dependencies (License, Cost, Local Fallback)
-          - **JUCE (8.0.6):** GPLv3 / commercial license; free open-source for open/GPL; local/in-repo CMake build.
-          - **TinySoundFont (`tsf.h`):** MIT license; free; vendored header `Source/tsf.h`.
-          - **SoundFont (`SoundFont.sf2` / GeneralUser-GS):** Check asset license (GeneralUser-GS is permissive GS soundfont; verify repository `assets/SoundFont.sf2` license); free; embedded binary in APK (`Source/SoundFont.sf2`).
-          - **IXWebSocket (`v11.4.4`):** BSD-3-Clause license; free; fetched/pre-built static library.
-          - **FastAPI & Uvicorn:** MIT / BSD-3-Clause license; free; local Python process.
-          - **Redis:** RSALv2 / SSPLv1 / BSD-3-Clause depending on version; free self-hosted; `REDIS_FALLBACK_MEMORY=true` in-memory fallback for single-node MVP.
-          - **PyJWT & Cryptography:** MIT / Apache-2.0 or BSD license; free; local verification.
-          - **NumPy:** BSD-3-Clause license; free; local CPU array math.
-          - **librosa (optional real pipeline):** ISC license; free; falls back to 120 BPM / C major default when absent or low confidence.
-          - **onnxruntime (optional real pipeline):** MIT license; free; falls back to heuristic/default when `.onnx` models are not present under `/models`.
+          class NoteTracker {
+          public:
+              void setBeatsPerBar(int b) { beatsPerBar = b; }
+              void resetAudioClock() { audioTimeSec = 0.0; }
+              void processBlockFrames(const PitchDetector::Frame& f, double beat, int bar,
+                                      int numSamples, double sampleRate);
+              std::vector<NoteEventRecord> drainEvents();
+              bool drainPhraseEnd();
+              bool  isSinging()  const { return singing.load(std::memory_order_relaxed); }
+              float getLoudness() const { return loudness.load(std::memory_order_relaxed); }
+              float getLoudnessTrend() const { return loudnessTrend.load(std::memory_order_relaxed); }
+          private:
+              void pushEvent(const NoteEventRecord& e);
+              void finishCurrentNote(double beat);
+              int beatsPerBar = 4;
+              std::atomic<bool>  singing { false };
+              std::atomic<float> loudness { 0.0f };
+              std::atomic<float> loudnessTrend { 0.0f };
+              float lastLoudness = 0.0f;
+              double audioTimeSec = 0.0;
+              static constexpr int kMaxQueued = 64;
+              NoteEventRecord queue[kMaxQueued];
+              juce::AbstractFifo fifo { kMaxQueued };
+              std::atomic<bool> phraseEndPending { false };
+              bool   inNote = false, inSilence = true, phraseEndFired = false, everSang = false;
+              int    currentMidi = -1;
+              int    pendingMidi = -1;
+              double pendingMidiStartTimeSec = 0.0;
+              double noteStartBeat = 0.0, noteStartBar = 0.0;
+              double noteStartAudioTimeSec = 0.0;
+              float  currentVelocity = 0.8f, currentConfidence = 0.0f;
+              double silenceStartBeat = 0.0;
+              static constexpr double kPhraseGapBeats = 1.0;
+              static constexpr double kMinNoteBeats   = 0.08;
+              static constexpr double kNoteHoldSeconds = 0.060;
+              static constexpr int    kMaxFlickerSemitones = 1;
+          };
           EOF
 
-          python3 eval/eval.py --manifest eval/sample_manifest.json --mode smoke --min-clips 5
+          # ============================================================
+          # Source/KeyEstimator.h
+          # ============================================================
+          cat > Source/KeyEstimator.h <<'EOF'
+          #pragma once
+          class KeyEstimator {
+          public:
+              struct Result { int tonic; bool isMinor; float confidence; };
+              void reset();
+              void addNoteDuration(int midi, double durationBeats);
+              Result estimate() const;
+          private:
+              float weights[12] = {0};
+              float total = 0.0f;
+          };
+          EOF
+
+          # ============================================================
+          # Source/TempoEstimator.h
+          # ============================================================
+          cat > Source/TempoEstimator.h <<'EOF'
+          #pragma once
+          #include <array>
+          class TempoEstimator {
+          public:
+              struct Result { double bpm; float confidence; };
+              void reset();
+              void addOnset(double timeSec);
+              Result estimate() const;
+          private:
+              static constexpr int kMax = 16;
+              std::array<double, kMax> iois{};
+              int count = 0, idx = 0;
+              double lastOnset = -1.0;
+          };
+          EOF
+
+          # ============================================================
+          # Source/ChordInference.h
+          # ============================================================
+          cat > Source/ChordInference.h <<'EOF'
+          #pragma once
+          #include <JuceHeader.h>
+          #include <vector>
+          class ChordInference {
+          public:
+              void addNote(int midi);
+              juce::String getChord() const;
+              int getRootNote() const;
+              std::vector<int> getChordNotes() const;
+              void clear();
+          private:
+              std::vector<int> recent;
+          };
+          EOF
+
+          # ============================================================
+          # Source/SoundFontSynth.h
+          # ============================================================
+          cat > Source/SoundFontSynth.h <<'EOF'
+          #pragma once
+          #include <JuceHeader.h>
+          struct tsf;
+          class SoundFontSynth {
+          public:
+              static constexpr int kMaxVoices = 64;
+              SoundFontSynth();
+              ~SoundFontSynth();
+              void initialize(double sampleRate);
+              void noteOn (int channel, int midiNote, float velocity);
+              void noteOff(int channel, int midiNote);
+              void allNotesOff();
+              void setInstrument    (int channel, int programNumber);
+              void setChannelVolume (int channel, float volume);
+              void setChannelPan    (int channel, float panMinus1ToPlus1);
+              void renderSlice(float* left, float* right, int startSample, int numSamples);
+              void prepareLimiterForBlock(int maxBlock);
+          private:
+              static bool isReverbChannel(int ch) { return ch == 0 || ch == 2 || ch == 4; }
+              void enforcePolyphony(tsf* targetSynth, int maxVoices);
+              void recordVoice(int ch, int midi, bool reverbBus);
+              void removeVoice(int ch, int midi, bool reverbBus);
+              tsf* drySynth = nullptr;
+              tsf* wetSynth = nullptr;
+              juce::HeapBlock<float> scratch;
+              juce::HeapBlock<float> wetLeft;
+              juce::HeapBlock<float> wetRight;
+              int scratchSize = 0;
+              int wetBufSize = 0;
+              juce::Reverb reverb;
+              juce::dsp::Compressor<float> compressor;
+              juce::dsp::Limiter<float> limiter;
+              juce::AudioBuffer<float> busBuf;
+              double sr = 44100.0;
+              int maxBlock = 512;
+              struct ActiveVoice { int ch; int midi; bool reverbBus; };
+              ActiveVoice active[kMaxVoices];
+              int numActive = 0;
+          };
+          EOF
+
+          # ============================================================
+          # Source/Scheduler.h — full content in CONTINUE message
+          # ============================================================
+          # PLACEHOLDER_SCHEDULER_H
+
+          # ============================================================
+          # Source/Arranger.h — full content in CONTINUE message
+          # ============================================================
+          # PLACEHOLDER_ARRANGER_H
+
+          # ============================================================
+          # Source/MainComponent.h — full content in CONTINUE message
+          # ============================================================
+          # PLACEHOLDER_MAINCOMPONENT_H
+
+          # ============================================================
+          # .cpp files — full content in CONTINUE messages
+          # ============================================================
+          # PLACEHOLDER_PITCHDETECTOR_CPP
+          # PLACEHOLDER_NOTETRACKER_CPP
+          # PLACEHOLDER_KEYESTIMATOR_CPP
+          # PLACEHOLDER_TEMPOESTIMATOR_CPP
+          # PLACEHOLDER_CHORDINFERENCE_CPP
+          # PLACEHOLDER_SOUNDFONTSYNTH_CPP
+          # PLACEHOLDER_ARRANGER_CPP
+          # PLACEHOLDER_SCHEDULER_CPP
+          # PLACEHOLDER_MAINCOMPONENT_CPP
+          # PLACEHOLDER_MAIN_CPP
+
+          # ============================================================
+          # CMakeLists.txt
+          # ============================================================
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+
+          add_subdirectory(JUCE)
+
+          include(FetchContent)
+          FetchContent_Declare(
+            ixwebsocket
+            GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+            GIT_TAG        v11.4.4
+          )
+          set(USE_TLS ON CACHE BOOL "" FORCE)
+          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+          set(USE_TEST OFF CACHE BOOL "" FORCE)
+          set(USE_WS OFF CACHE BOOL "" FORCE)
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+          FetchContent_MakeAvailable(ixwebsocket)
+
+          juce_add_binary_data(BinaryData SOURCES assets/SoundFont.sf2)
+
+          juce_add_gui_app(AILiveBand
+            PRODUCT_NAME "AI Live Band"
+            COMPANY_NAME "AILiveBand"
+            VERSION "0.5.0"
+            MICROPHONE_PERMISSION_ENABLED TRUE
+            MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+          )
+
+          juce_generate_juce_header(AILiveBand)
+
+          target_sources(AILiveBand PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/PitchDetector.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/NoteTracker.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/ChordInference.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/KeyEstimator.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/TempoEstimator.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
+          )
+
+          target_compile_definitions(AILiveBand PRIVATE
+            JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
+            JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:AILiveBand,JUCE_PRODUCT_NAME>"
+            JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:AILiveBand,JUCE_VERSION>"
+          )
+          if(WIN32)
+            target_compile_definitions(AILiveBand PRIVATE NOMINMAX)
+          endif()
+          if(NOT MSVC)
+            target_compile_options(AILiveBand PRIVATE -Wno-zero-as-null-pointer-constant -Wno-unused-function)
+          endif()
+          target_link_libraries(AILiveBand
+            PRIVATE BinaryData
+              juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+              juce::juce_gui_extra juce::juce_events ixwebsocket
+            PUBLIC
+              juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+          )
+          EOF
+
+          # ============================================================
+          # AILiveBand.jucer
+          # ============================================================
+          cat > AILiveBand.jucer <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="0.5.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband">
+            <MAINGROUP id="m" name="AI Live Band">
+              <GROUP id="g" name="Source">
+                <FILE id="f1"  name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
+                <FILE id="f2"  name="MainComponent.cpp" compile="1" resource="0" file="Source/MainComponent.cpp"/>
+                <FILE id="f3"  name="MainComponent.h" compile="0" resource="0" file="Source/MainComponent.h"/>
+                <FILE id="f4"  name="PitchDetector.cpp" compile="1" resource="0" file="Source/PitchDetector.cpp"/>
+                <FILE id="f5"  name="PitchDetector.h" compile="0" resource="0" file="Source/PitchDetector.h"/>
+                <FILE id="f15" name="NoteTracker.cpp" compile="1" resource="0" file="Source/NoteTracker.cpp"/>
+                <FILE id="f16" name="NoteTracker.h" compile="0" resource="0" file="Source/NoteTracker.h"/>
+                <FILE id="f17" name="Scheduler.cpp" compile="1" resource="0" file="Source/Scheduler.cpp"/>
+                <FILE id="f18" name="Scheduler.h" compile="0" resource="0" file="Source/Scheduler.h"/>
+                <FILE id="f6"  name="ChordInference.cpp" compile="1" resource="0" file="Source/ChordInference.cpp"/>
+                <FILE id="f7"  name="ChordInference.h" compile="0" resource="0" file="Source/ChordInference.h"/>
+                <FILE id="f19" name="KeyEstimator.cpp" compile="1" resource="0" file="Source/KeyEstimator.cpp"/>
+                <FILE id="f20" name="KeyEstimator.h" compile="0" resource="0" file="Source/KeyEstimator.h"/>
+                <FILE id="f21" name="TempoEstimator.cpp" compile="1" resource="0" file="Source/TempoEstimator.cpp"/>
+                <FILE id="f22" name="TempoEstimator.h" compile="0" resource="0" file="Source/TempoEstimator.h"/>
+                <FILE id="f8"  name="Arranger.cpp" compile="1" resource="0" file="Source/Arranger.cpp"/>
+                <FILE id="f9"  name="Arranger.h" compile="0" resource="0" file="Source/Arranger.h"/>
+                <FILE id="f10" name="SoundFontSynth.cpp" compile="1" resource="0" file="Source/SoundFontSynth.cpp"/>
+                <FILE id="f11" name="SoundFontSynth.h" compile="0" resource="0" file="Source/SoundFontSynth.h"/>
+                <FILE id="f12" name="tsf.h" compile="0" resource="0" file="Source/tsf.h"/>
+                <FILE id="f14" name="GMNames.h" compile="0" resource="0" file="Source/GMNames.h"/>
+                <FILE id="f23" name="Config.h" compile="0" resource="0" file="Source/Config.h"/>
+              </GROUP>
+              <GROUP id="g2" name="BinaryData">
+                <FILE id="f13" name="SoundFont.sf2" compile="0" resource="1" file="assets/SoundFont.sf2"/>
+              </GROUP>
+            </MAINGROUP>
+            <MODULES>
+              <MODULE id="juce_core" showAllCode="1" useGlobalPath="1"/>
+              <MODULE id="juce_events" showAllCode="1" useGlobalPath="1"/>
+              <MODULE id="juce_graphics" showAllCode="1" useGlobalPath="1"/>
+              <MODULE id="juce_data_structures" showAllCode="1" useGlobalPath="1"/>
+              <MODULE id="juce_gui_basics" showAllCode="1" useGlobalPath="1"/>
+              <MODULE id="juce_gui_extra" showAllCode="1" useGlobalPath="1"/>
+              <MODULE id="juce_audio_basics" showAllCode="1" useGlobalPath="1"/>
+              <MODULE id="juce_audio_devices" showAllCode="1" useGlobalPath="1"/>
+              <MODULE id="juce_audio_formats" showAllCode="1" useGlobalPath="1"/>
+              <MODULE id="juce_audio_processors" showAllCode="1" useGlobalPath="1"/>
+              <MODULE id="juce_audio_utils" showAllCode="1" useGlobalPath="1"/>
+              <MODULE id="juce_dsp" showAllCode="1" useGlobalPath="1"/>
+            </MODULES>
+            <JUCEOPTIONS JUCE_WEB_BROWSER="0" JUCE_USE_CURL="0"/>
+            <EXPORTFORMATS>
+              <ANDROIDSTUDIO targetFolder="Builds/Android" minSdkVersion="24" androidMicNeeded="1" androidInternetNeeded="1">
+                <CONFIGURATIONS>
+                  <CONFIGURATION name="Debug" isDebug="1"/>
+                  <CONFIGURATION name="Release" isDebug="0" optimise="1"/>
+                </CONFIGURATIONS>
+              </ANDROIDSTUDIO>
+            </EXPORTFORMATS>
+          </JUCERPROJECT>
+          EOF
+
+          echo "Placeholder stage complete. Short files written."
+          ls -la Source/ | head -30
