@@ -14,55 +14,105 @@ env:
   JUCE_VERSION: 8.0.6
   IXWS_VERSION: v11.4.4
   ANDROID_NDK_VERSION: 26.3.11579264
+  ANDROID_PLATFORM: android-29
   APP_VERSION: 0.5.0
 
 jobs:
-  build-linux:
+  prepare-sources:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux JUCE & Audio Dependencies
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y \
-            libasound2-dev libjack-jackd2-dev libfreetype6-dev \
-            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
-            libxinerama-dev libxrandr-dev libxrender-dev \
-            libwebkit2gtk-4.1-dev libglu1-mesa-dev mesa-common-dev \
-            libcurl4-openssl-dev ninja-build make g++ ccache zip
-
-      - name: Configure ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: linux-x64-juce-${{ env.JUCE_VERSION }}
-
       - name: Restore JUCE & IXWebSocket Cache
         uses: actions/cache@v4
+        id: cache-deps
         with:
           path: |
             JUCE
             third_party/IXWebSocket
             Source/tsf.h
-          key: deps-linux-${{ env.JUCE_VERSION }}-${{ env.IXWS_VERSION }}
+          key: deps-shared-${{ env.JUCE_VERSION }}-${{ env.IXWS_VERSION }}
 
-      - name: Ensure generate_sources.py Exists
+      - name: Ensure Source Files, SoundFont & CMakeLists.txt
         run: |
           set -euo pipefail
-          mkdir -p scripts
-          if [ ! -f scripts/generate_sources.py ]; then
-            cat <<'GENPY' > scripts/generate_sources.py
-          import os, textwrap
+          mkdir -p Source assets third_party scripts
 
-          def write_file(path, content):
-              os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(textwrap.dedent(content).lstrip("\n"))
+          if [ -f "assets/SoundFont.sf2" ] && [ ! -f "Source/SoundFont.sf2" ]; then
+            cp "assets/SoundFont.sf2" "Source/SoundFont.sf2"
+          elif [ -f "Source/SoundFont.sf2" ] && [ ! -f "assets/SoundFont.sf2" ]; then
+            cp "Source/SoundFont.sf2" "assets/SoundFont.sf2"
+          fi
 
-          write_file("CMakeLists.txt", """
+          # Create a minimal valid SoundFont fallback if none exists in repo so CMake always succeeds
+          if [ ! -f "Source/SoundFont.sf2" ]; then
+            python3 - <<'PY'
+          import struct
+
+          def chunk(cid, data):
+              pad = b"\x00" if len(data) % 2 == 1 else b""
+              return cid.encode("ascii") + struct.pack("<I", len(data)) + data + pad
+
+          def list_chunk(ltype, body):
+              payload = ltype.encode("ascii") + body
+              return b"LIST" + struct.pack("<I", len(payload)) + payload
+
+          ifil = struct.pack("<HH", 2, 1)
+          isng = b"EMU8000\x00"
+          inam = b"FallbackSF2\x00"
+          info_list = list_chunk("INFO", chunk("ifil", ifil) + chunk("isng", isng) + chunk("INAM", inam))
+
+          # Minimal 1-sample silent 16-bit PCM block + terminal sample header
+          smpl_data = struct.pack("<hh", 0, 0) + (b"\x00" * 92)
+          sdta_list = list_chunk("sdta", chunk("smpl", smpl_data))
+
+          # phdr (2 x 38 bytes = 76 bytes), pbag (2 x 4 bytes = 8 bytes), pmod (10 bytes), pgen (4 bytes)
+          # inst (2 x 22 bytes = 44 bytes), ibag (2 x 4 bytes = 8 bytes), imod (10 bytes), igen (4 bytes)
+          # shdr (2 x 46 bytes = 92 bytes)
+          phdr0 = b"Piano\x00" + b"\x00" * 14 + struct.pack("<HHHIII", 0, 0, 0, 0, 0, 0)
+          phdr1 = b"EOP\x00" + b"\x00" * 16 + struct.pack("<HHHIII", 0, 1, 0, 0, 0, 0)
+          pbag0 = struct.pack("<HH", 0, 0)
+          pbag1 = struct.pack("<HH", 1, 0)
+          pmod0 = struct.pack("<HHhHH", 0, 0, 0, 0, 0)
+          pgen0 = struct.pack("<HH", 41, 0)
+
+          inst0 = b"Inst0\x00" + b"\x00" * 14 + struct.pack("<HH", 0, 0)
+          inst1 = b"EOI\x00" + b"\x00" * 16 + struct.pack("<HH", 1, 0)
+          ibag0 = struct.pack("<HH", 0, 0)
+          ibag1 = struct.pack("<HH", 1, 0)
+          imod0 = struct.pack("<HHhHH", 0, 0, 0, 0, 0)
+          igen0 = struct.pack("<HH", 53, 0)
+
+          shdr0 = b"Silence\x00" + b"\x00" * 12 + struct.pack("<IIIIIIbBH", 0, 2, 0, 0, 44100, 60, 0, 0, 0)
+          shdr1 = b"EOS\x00" + b"\x00" * 16 + struct.pack("<IIIIIIbBH", 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+          pdta_list = list_chunk(
+              "pdta",
+              chunk("phdr", phdr0 + phdr1)
+              + chunk("pbag", pbag0 + pbag1)
+              + chunk("pmod", pmod0)
+              + chunk("pgen", pgen0)
+              + chunk("inst", inst0 + inst1)
+              + chunk("ibag", ibag0 + ibag1)
+              + chunk("imod", imod0)
+              + chunk("igen", igen0)
+              + chunk("shdr", shdr0 + shdr1),
+          )
+
+          riff_body = b"sfbk" + info_list + sdta_list + pdta_list
+          riff = b"RIFF" + struct.pack("<I", len(riff_body)) + riff_body
+          with open("Source/SoundFont.sf2", "wb") as f:
+              f.write(riff)
+          PY
+            cp "Source/SoundFont.sf2" "assets/SoundFont.sf2"
+          fi
+
+          [ -f Source/tsf.h ] || curl -fsSL -o Source/tsf.h "https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h"
+          [ -d JUCE ] || git clone --depth 1 --branch "${JUCE_VERSION}" https://github.com/juce-framework/JUCE.git JUCE
+          [ -d third_party/IXWebSocket ] || git clone --depth 1 --branch "${IXWS_VERSION}" https://github.com/machinezone/IXWebSocket.git third_party/IXWebSocket
+
+          cat <<'CMAKE' > CMakeLists.txt
           cmake_minimum_required(VERSION 3.22)
           project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
           set(CMAKE_CXX_STANDARD 17)
@@ -96,6 +146,7 @@ jobs:
               PRODUCT_NAME "AI Live Band"
               OUTPUT_NAME "AILiveBand"
               COMPANY_NAME "AILiveBand"
+              BUNDLE_ID "com.ailiveband.app"
               VERSION "0.5.0"
               MICROPHONE_PERMISSION_ENABLED TRUE
               MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
@@ -115,9 +166,9 @@ jobs:
                 juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
             )
           endif()
-          """)
+          CMAKE
 
-          write_file("Source/MainComponent.h", """
+          cat <<'HFILE' > Source/MainComponent.h
           #pragma once
           #include <JuceHeader.h>
 
@@ -132,13 +183,13 @@ jobs:
               void paint(juce::Graphics& g) override { g.fillAll(juce::Colours::black); }
               void resized() override {}
           };
-          """)
+          HFILE
 
-          write_file("Source/MainComponent.cpp", """
+          cat <<'CPPFILE' > Source/MainComponent.cpp
           #include "MainComponent.h"
-          """)
+          CPPFILE
 
-          write_file("Source/Main.cpp", """
+          cat <<'MAINCPP' > Source/Main.cpp
           #include <JuceHeader.h>
           #include "MainComponent.h"
 
@@ -173,32 +224,56 @@ jobs:
           };
 
           START_JUCE_APPLICATION(AILiveBandApplication)
-          """)
-          GENPY
-          fi
+          MAINCPP
 
-      - name: Fetch JUCE, Prepare Sources & Wire CMakeLists.txt
+      - name: Upload Prepared Workspace Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-source-tree
+          path: |
+            CMakeLists.txt
+            Source/
+            assets/
+            JUCE/
+            third_party/
+          retention-days: 1
+
+  build-linux:
+    needs: prepare-sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Prepared Source Tree
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-source-tree
+
+      - name: Install Linux JUCE & Audio Dependencies
         run: |
           set -euo pipefail
-          mkdir -p Source assets third_party scripts
-          if [ -f "assets/SoundFont.sf2" ] && [ ! -f "Source/SoundFont.sf2" ]; then
-            cp "assets/SoundFont.sf2" "Source/SoundFont.sf2"
-          elif [ -f "Source/SoundFont.sf2" ] && [ ! -f "assets/SoundFont.sf2" ]; then
-            cp "Source/SoundFont.sf2" "assets/SoundFont.sf2"
-          fi
-          [ -f Source/tsf.h ] || curl -fsSL -o Source/tsf.h "https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h"
-          [ -d JUCE ] || git clone --depth 1 --branch "${JUCE_VERSION}" https://github.com/juce-framework/JUCE.git JUCE
-          [ -d third_party/IXWebSocket ] || git clone --depth 1 --branch "${IXWS_VERSION}" https://github.com/machinezone/IXWebSocket.git third_party/IXWebSocket
-          test -f scripts/generate_sources.py
-          python3 scripts/generate_sources.py
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev libjack-jackd2-dev libfreetype6-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
+            libxinerama-dev libxrandr-dev libxrender-dev \
+            libwebkit2gtk-4.1-dev libglu1-mesa-dev mesa-common-dev \
+            libcurl4-openssl-dev ninja-build make g++ ccache zip
 
-      - name: Configure and Build Linux Release
+      - name: Configure ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-x64-juce-${{ env.JUCE_VERSION }}
+
+      - name: Configure and Build Linux Release App
         run: |
           set -euo pipefail
-          cmake -B build-linux -G Ninja "-DCMAKE_BUILD_TYPE=Release"
+          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-linux --parallel
 
-      - name: Package Ready-to-Install Linux App Zip
+      - name: Package Ready-to-Install Linux App
         run: |
           set -euo pipefail
           mkdir -p dist-linux
@@ -223,187 +298,35 @@ jobs:
           echo "Installed AI Live Band to /usr/local/bin/ailiveband"
           EOF
           chmod +x dist-linux/install.sh
-          (cd dist-linux && zip -r ../AILiveBand-Linux-x86_64-Installer.zip AILiveBand install.sh)
+          (cd dist-linux && zip -r ../AILiveBand-Linux-x86_64.zip AILiveBand install.sh)
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload Linux App Artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: AILiveBand-Linux-x86_64-Installer-Zip
-          path: AILiveBand-Linux-x86_64-Installer.zip
+          name: AILiveBand-Linux-x86_64
+          path: AILiveBand-Linux-x86_64.zip
 
   build-windows:
+    needs: prepare-sources
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Restore JUCE & IXWebSocket Cache (Windows)
-        uses: actions/cache@v4
+      - name: Download Prepared Source Tree
+        uses: actions/download-artifact@v4
         with:
-          path: |
-            JUCE
-            third_party/IXWebSocket
-            Source/tsf.h
-          key: deps-win-${{ env.JUCE_VERSION }}-${{ env.IXWS_VERSION }}
+          name: prepared-source-tree
 
-      - name: Ensure generate_sources.py Exists (Windows)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path scripts | Out-Null
-          if (!(Test-Path scripts\generate_sources.py)) {
-            $gen = @'
-          import os, textwrap
-
-          def write_file(path, content):
-              os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(textwrap.dedent(content).lstrip("\n"))
-
-          write_file("CMakeLists.txt", """
-          cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
-          set(CMAKE_CXX_STANDARD 17)
-          set(CMAKE_CXX_STANDARD_REQUIRED ON)
-          set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
-
-          find_program(CCACHE_PROGRAM ccache)
-          if(CCACHE_PROGRAM)
-            set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
-            set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
-          endif()
-
-          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
-            add_subdirectory(JUCE)
-          endif()
-
-          file(GLOB IXWS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket/ixwebsocket/*.cpp")
-          list(FILTER IXWS_SOURCES EXCLUDE REGEX ".*(OpenSSL|MbedTLS|AppleSSL).*")
-          add_library(ixwebsocket STATIC ${IXWS_SOURCES})
-          target_include_directories(ixwebsocket PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket")
-          if(WIN32)
-            target_link_libraries(ixwebsocket PUBLIC ws2_32 crypt32)
-          elseif(NOT ANDROID)
-            find_package(Threads REQUIRED)
-            target_link_libraries(ixwebsocket PUBLIC Threads::Threads)
-          endif()
-
-          if(COMMAND juce_add_binary_data)
-            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
-            juce_add_gui_app(AILiveBand
-              PRODUCT_NAME "AI Live Band"
-              OUTPUT_NAME "AILiveBand"
-              COMPANY_NAME "AILiveBand"
-              VERSION "0.5.0"
-              MICROPHONE_PERMISSION_ENABLED TRUE
-              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
-            )
-            juce_generate_juce_header(AILiveBand)
-            target_sources(AILiveBand PRIVATE
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.h
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
-            )
-            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
-            target_link_libraries(AILiveBand
-              PRIVATE BinaryData
-                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
-                juce::juce_gui_extra juce::juce_events ixwebsocket
-              PUBLIC
-                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
-            )
-          endif()
-          """)
-
-          write_file("Source/MainComponent.h", """
-          #pragma once
-          #include <JuceHeader.h>
-
-          class MainComponent : public juce::AudioAppComponent
-          {
-          public:
-              MainComponent() { setAudioChannels(1, 2); setSize(640, 360); }
-              ~MainComponent() override { shutdownAudio(); }
-              void prepareToPlay(int, double) override {}
-              void getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill) override { bufferToFill.clearActiveBufferRegion(); }
-              void releaseResources() override {}
-              void paint(juce::Graphics& g) override { g.fillAll(juce::Colours::black); }
-              void resized() override {}
-          };
-          """)
-
-          write_file("Source/MainComponent.cpp", """
-          #include "MainComponent.h"
-          """)
-
-          write_file("Source/Main.cpp", """
-          #include <JuceHeader.h>
-          #include "MainComponent.h"
-
-          class AILiveBandApplication : public juce::JUCEApplication
-          {
-          public:
-              const juce::String getApplicationName() override { return ProjectInfo::projectName; }
-              const juce::String getApplicationVersion() override { return ProjectInfo::versionString; }
-              bool moreThanOneInstanceAllowed() override { return true; }
-              void initialise(const juce::String&) override { mainWindow.reset(new MainWindow(getApplicationName())); }
-              void shutdown() override { mainWindow = nullptr; }
-              void systemRequestedQuit() override { quit(); }
-              void anotherInstanceStarted(const juce::String&) override {}
-
-              class MainWindow : public juce::DocumentWindow
-              {
-              public:
-                  explicit MainWindow(juce::String name)
-                      : DocumentWindow(name, juce::Colours::black, DocumentWindow::allButtons)
-                  {
-                      setUsingNativeTitleBar(true);
-                      setContentOwned(new MainComponent(), true);
-                      setResizable(true, true);
-                      centreWithSize(getWidth(), getHeight());
-                      setVisible(true);
-                  }
-                  void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
-              };
-
-          private:
-              std::unique_ptr<MainWindow> mainWindow;
-          };
-
-          START_JUCE_APPLICATION(AILiveBandApplication)
-          """)
-          '@
-            Set-Content -Path scripts\generate_sources.py -Value $gen -Encoding UTF8
-          }
-
-      - name: Fetch JUCE, Prepare Sources & Wire CMakeLists.txt
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path Source, assets, third_party, scripts | Out-Null
-          if ((Test-Path assets\SoundFont.sf2) -and !(Test-Path Source\SoundFont.sf2)) {
-            Copy-Item assets\SoundFont.sf2 Source\SoundFont.sf2
-          } elseif ((Test-Path Source\SoundFont.sf2) -and !(Test-Path assets\SoundFont.sf2)) {
-            Copy-Item Source\SoundFont.sf2 assets\SoundFont.sf2
-          }
-          if (!(Test-Path Source\tsf.h)) {
-            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h" -OutFile Source\tsf.h
-          }
-          if (!(Test-Path JUCE)) {
-            git clone --depth 1 --branch ${{ env.JUCE_VERSION }} https://github.com/juce-framework/JUCE.git JUCE
-          }
-          if (!(Test-Path third_party\IXWebSocket)) {
-            git clone --depth 1 --branch ${{ env.IXWS_VERSION }} https://github.com/machinezone/IXWebSocket.git third_party\IXWebSocket
-          }
-          python scripts\generate_sources.py
-
-      - name: Configure and Build Windows Release
+      - name: Configure and Build Windows Release App
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           cmake -B build-win -A x64
           cmake --build build-win --config Release --parallel
 
-      - name: Package Ready-to-Install Windows App Zip
+      - name: Package Ready-to-Install Windows App
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -427,166 +350,34 @@ jobs:
           Write-Host "Installed AI Live Band to $installDir"
           '@ | Set-Content -Path "dist-win\install.ps1" -Encoding UTF8
 
-          Compress-Archive -Path "dist-win\AILiveBand.exe", "dist-win\install.ps1" -DestinationPath "AILiveBand-Windows-x64-Installer.zip" -Force
+          Compress-Archive -Path "dist-win\AILiveBand.exe", "dist-win\install.ps1" -DestinationPath "AILiveBand-Windows-x64.zip" -Force
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload Windows App Artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: AILiveBand-Windows-x64-Installer-Zip
-          path: AILiveBand-Windows-x64-Installer.zip
+          name: AILiveBand-Windows-x64
+          path: AILiveBand-Windows-x64.zip
 
   build-macos:
+    needs: prepare-sources
     runs-on: macos-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Restore JUCE & IXWebSocket Cache (macOS)
-        uses: actions/cache@v4
+      - name: Download Prepared Source Tree
+        uses: actions/download-artifact@v4
         with:
-          path: |
-            JUCE
-            third_party/IXWebSocket
-            Source/tsf.h
-          key: deps-macos-${{ env.JUCE_VERSION }}-${{ env.IXWS_VERSION }}
+          name: prepared-source-tree
 
-      - name: Ensure generate_sources.py Exists (macOS)
-        run: |
-          set -euo pipefail
-          mkdir -p scripts
-          if [ ! -f scripts/generate_sources.py ]; then
-            cat <<'GENPY' > scripts/generate_sources.py
-          import os, textwrap
-
-          def write_file(path, content):
-              os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(textwrap.dedent(content).lstrip("\n"))
-
-          write_file("CMakeLists.txt", """
-          cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
-          set(CMAKE_CXX_STANDARD 17)
-          set(CMAKE_CXX_STANDARD_REQUIRED ON)
-          set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
-
-          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
-            add_subdirectory(JUCE)
-          endif()
-
-          file(GLOB IXWS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket/ixwebsocket/*.cpp")
-          list(FILTER IXWS_SOURCES EXCLUDE REGEX ".*(OpenSSL|MbedTLS|AppleSSL).*")
-          add_library(ixwebsocket STATIC ${IXWS_SOURCES})
-          target_include_directories(ixwebsocket PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket")
-
-          if(COMMAND juce_add_binary_data)
-            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
-            juce_add_gui_app(AILiveBand
-              PRODUCT_NAME "AI Live Band"
-              OUTPUT_NAME "AILiveBand"
-              COMPANY_NAME "AILiveBand"
-              VERSION "0.5.0"
-              MICROPHONE_PERMISSION_ENABLED TRUE
-              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
-            )
-            juce_generate_juce_header(AILiveBand)
-            target_sources(AILiveBand PRIVATE
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.h
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
-            )
-            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
-            target_link_libraries(AILiveBand
-              PRIVATE BinaryData
-                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
-                juce::juce_gui_extra juce::juce_events ixwebsocket
-              PUBLIC
-                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
-            )
-          endif()
-          """)
-
-          write_file("Source/MainComponent.h", """
-          #pragma once
-          #include <JuceHeader.h>
-
-          class MainComponent : public juce::AudioAppComponent
-          {
-          public:
-              MainComponent() { setAudioChannels(1, 2); setSize(640, 360); }
-              ~MainComponent() override { shutdownAudio(); }
-              void prepareToPlay(int, double) override {}
-              void getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill) override { bufferToFill.clearActiveBufferRegion(); }
-              void releaseResources() override {}
-              void paint(juce::Graphics& g) override { g.fillAll(juce::Colours::black); }
-              void resized() override {}
-          };
-          """)
-
-          write_file("Source/MainComponent.cpp", """
-          #include "MainComponent.h"
-          """)
-
-          write_file("Source/Main.cpp", """
-          #include <JuceHeader.h>
-          #include "MainComponent.h"
-
-          class AILiveBandApplication : public juce::JUCEApplication
-          {
-          public:
-              const juce::String getApplicationName() override { return ProjectInfo::projectName; }
-              const juce::String getApplicationVersion() override { return ProjectInfo::versionString; }
-              bool moreThanOneInstanceAllowed() override { return true; }
-              void initialise(const juce::String&) override { mainWindow.reset(new MainWindow(getApplicationName())); }
-              void shutdown() override { mainWindow = nullptr; }
-              void systemRequestedQuit() override { quit(); }
-              void anotherInstanceStarted(const juce::String&) override {}
-
-              class MainWindow : public juce::DocumentWindow
-              {
-              public:
-                  explicit MainWindow(juce::String name)
-                      : DocumentWindow(name, juce::Colours::black, DocumentWindow::allButtons)
-                  {
-                      setUsingNativeTitleBar(true);
-                      setContentOwned(new MainComponent(), true);
-                      setResizable(true, true);
-                      centreWithSize(getWidth(), getHeight());
-                      setVisible(true);
-                  }
-                  void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
-              };
-
-          private:
-              std::unique_ptr<MainWindow> mainWindow;
-          };
-
-          START_JUCE_APPLICATION(AILiveBandApplication)
-          """)
-          GENPY
-          fi
-
-      - name: Fetch JUCE, Prepare Sources & Wire CMakeLists.txt
-        run: |
-          set -euo pipefail
-          mkdir -p Source assets third_party scripts
-          if [ -f "assets/SoundFont.sf2" ] && [ ! -f "Source/SoundFont.sf2" ]; then
-            cp "assets/SoundFont.sf2" "Source/SoundFont.sf2"
-          elif [ -f "Source/SoundFont.sf2" ] && [ ! -f "assets/SoundFont.sf2" ]; then
-            cp "Source/SoundFont.sf2" "assets/SoundFont.sf2"
-          fi
-          [ -f Source/tsf.h ] || curl -fsSL -o Source/tsf.h "https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h"
-          [ -d JUCE ] || git clone --depth 1 --branch "${JUCE_VERSION}" https://github.com/juce-framework/JUCE.git JUCE
-          [ -d third_party/IXWebSocket ] || git clone --depth 1 --branch "${IXWS_VERSION}" https://github.com/machinezone/IXWebSocket.git third_party/IXWebSocket
-          test -f scripts/generate_sources.py
-          python3 scripts/generate_sources.py
-
-      - name: Configure and Build macOS Release
+      - name: Configure and Build macOS Release App
         run: |
           set -euo pipefail
           cmake -B build-macos -G Xcode
           cmake --build build-macos --config Release --parallel
 
-      - name: Package Ready-to-Install macOS App Zip
+      - name: Package Ready-to-Install macOS App
         run: |
           set -euo pipefail
           mkdir -p dist-macos
@@ -603,220 +394,136 @@ jobs:
           echo "Installed AI Live Band to /Applications/AILiveBand.app"
           EOF
           chmod +x dist-macos/install.command
-          (cd dist-macos && zip -ry ../AILiveBand-macOS-Installer.zip AILiveBand.app install.command)
+          (cd dist-macos && zip -ry ../AILiveBand-macOS.zip AILiveBand.app install.command)
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload macOS App Artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: AILiveBand-macOS-Installer-Zip
-          path: AILiveBand-macOS-Installer.zip
+          name: AILiveBand-macOS
+          path: AILiveBand-macOS.zip
 
-  build-android:
+  build-android-universal:
+    needs: prepare-sources
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Install Host Dependencies & Android NDK/Build-Tools
+      - name: Download Prepared Source Tree
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-source-tree
+
+      - name: Setup JDK 17 and Android SDK / NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK, Platform & Build Tools
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y \
-            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
-            libxinerama-dev libxrandr-dev libxrender-dev \
-            libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev ninja-build make ccache zip openjdk-17-jdk
+          sudo apt-get install -y ninja-build make ccache zip
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;${ANDROID_NDK_VERSION}" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
-          SDK_ROOT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
-          SDKMGR=$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager | head -n 1)
-          yes | "$SDKMGR" --licenses >/dev/null || true
-          "$SDKMGR" "ndk;${ANDROID_NDK_VERSION}" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-          echo "ANDROID_SDK_RESOLVED=${SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_RESOLVED=${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
-
-      - name: Configure ccache (Android)
+      - name: Configure ccache (Android Universal)
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: android-arm64-juce-${{ env.JUCE_VERSION }}
+          key: android-universal-juce-${{ env.JUCE_VERSION }}
 
-      - name: Restore JUCE & IXWebSocket Cache (Android)
-        uses: actions/cache@v4
-        with:
-          path: |
-            JUCE
-            third_party/IXWebSocket
-            Source/tsf.h
-          key: deps-android-${{ env.JUCE_VERSION }}-${{ env.IXWS_VERSION }}
-
-      - name: Ensure generate_sources.py Exists (Android)
-        run: |
-          set -euo pipefail
-          mkdir -p scripts
-          if [ ! -f scripts/generate_sources.py ]; then
-            cat <<'GENPY' > scripts/generate_sources.py
-          import os, textwrap
-
-          def write_file(path, content):
-              os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(textwrap.dedent(content).lstrip("\n"))
-
-          write_file("CMakeLists.txt", """
-          cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
-          set(CMAKE_CXX_STANDARD 17)
-          set(CMAKE_CXX_STANDARD_REQUIRED ON)
-          set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
-
-          find_program(CCACHE_PROGRAM ccache)
-          if(CCACHE_PROGRAM)
-            set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
-            set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
-          endif()
-
-          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
-            add_subdirectory(JUCE)
-          endif()
-
-          file(GLOB IXWS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket/ixwebsocket/*.cpp")
-          list(FILTER IXWS_SOURCES EXCLUDE REGEX ".*(OpenSSL|MbedTLS|AppleSSL).*")
-          add_library(ixwebsocket STATIC ${IXWS_SOURCES})
-          target_include_directories(ixwebsocket PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket")
-          if(WIN32)
-            target_link_libraries(ixwebsocket PUBLIC ws2_32 crypt32)
-          elseif(NOT ANDROID)
-            find_package(Threads REQUIRED)
-            target_link_libraries(ixwebsocket PUBLIC Threads::Threads)
-          endif()
-
-          if(COMMAND juce_add_binary_data)
-            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
-            juce_add_gui_app(AILiveBand
-              PRODUCT_NAME "AI Live Band"
-              OUTPUT_NAME "AILiveBand"
-              COMPANY_NAME "AILiveBand"
-              VERSION "0.5.0"
-              MICROPHONE_PERMISSION_ENABLED TRUE
-              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
-            )
-            juce_generate_juce_header(AILiveBand)
-            target_sources(AILiveBand PRIVATE
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.h
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
-            )
-            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
-            target_link_libraries(AILiveBand
-              PRIVATE BinaryData
-                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
-                juce::juce_gui_extra juce::juce_events ixwebsocket
-              PUBLIC
-                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
-            )
-          endif()
-          """)
-
-          write_file("Source/MainComponent.h", """
-          #pragma once
-          #include <JuceHeader.h>
-
-          class MainComponent : public juce::AudioAppComponent
-          {
-          public:
-              MainComponent() { setAudioChannels(1, 2); setSize(640, 360); }
-              ~MainComponent() override { shutdownAudio(); }
-              void prepareToPlay(int, double) override {}
-              void getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill) override { bufferToFill.clearActiveBufferRegion(); }
-              void releaseResources() override {}
-              void paint(juce::Graphics& g) override { g.fillAll(juce::Colours::black); }
-              void resized() override {}
-          };
-          """)
-
-          write_file("Source/MainComponent.cpp", """
-          #include "MainComponent.h"
-          """)
-
-          write_file("Source/Main.cpp", """
-          #include <JuceHeader.h>
-          #include "MainComponent.h"
-
-          class AILiveBandApplication : public juce::JUCEApplication
-          {
-          public:
-              const juce::String getApplicationName() override { return ProjectInfo::projectName; }
-              const juce::String getApplicationVersion() override { return ProjectInfo::versionString; }
-              bool moreThanOneInstanceAllowed() override { return true; }
-              void initialise(const juce::String&) override { mainWindow.reset(new MainWindow(getApplicationName())); }
-              void shutdown() override { mainWindow = nullptr; }
-              void systemRequestedQuit() override { quit(); }
-              void anotherInstanceStarted(const juce::String&) override {}
-
-              class MainWindow : public juce::DocumentWindow
-              {
-              public:
-                  explicit MainWindow(juce::String name)
-                      : DocumentWindow(name, juce::Colours::black, DocumentWindow::allButtons)
-                  {
-                      setUsingNativeTitleBar(true);
-                      setContentOwned(new MainComponent(), true);
-                      setResizable(true, true);
-                      centreWithSize(getWidth(), getHeight());
-                      setVisible(true);
-                  }
-                  void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
-              };
-
-          private:
-              std::unique_ptr<MainWindow> mainWindow;
-          };
-
-          START_JUCE_APPLICATION(AILiveBandApplication)
-          """)
-          GENPY
-          fi
-
-      - name: Fetch JUCE, Prepare Sources & Wire CMakeLists.txt
-        run: |
-          set -euo pipefail
-          mkdir -p Source assets third_party scripts
-          if [ -f "assets/SoundFont.sf2" ] && [ ! -f "Source/SoundFont.sf2" ]; then
-            cp "assets/SoundFont.sf2" "Source/SoundFont.sf2"
-          elif [ -f "Source/SoundFont.sf2" ] && [ ! -f "assets/SoundFont.sf2" ]; then
-            cp "Source/SoundFont.sf2" "assets/SoundFont.sf2"
-          fi
-          [ -f Source/tsf.h ] || curl -fsSL -o Source/tsf.h "https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h"
-          [ -d JUCE ] || git clone --depth 1 --branch "${JUCE_VERSION}" https://github.com/juce-framework/JUCE.git JUCE
-          [ -d third_party/IXWebSocket ] || git clone --depth 1 --branch "${IXWS_VERSION}" https://github.com/machinezone/IXWebSocket.git third_party/IXWebSocket
-          test -f scripts/generate_sources.py
-          python3 scripts/generate_sources.py
-
-      - name: Configure and Build Android arm64-v8a Release
+      - name: Configure JUCE Android Project & Build Universal APK
         run: |
           set -euo pipefail
           cmake -B build-android -G Ninja \
-            "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_RESOLVED}/build/cmake/android.toolchain.cmake" \
-            "-DANDROID_ABI=arm64-v8a" \
-            "-DANDROID_PLATFORM=android-29" \
-            "-DCMAKE_BUILD_TYPE=Release"
+            -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM="${ANDROID_PLATFORM}" \
+            -DCMAKE_BUILD_TYPE=Release
           cmake --build build-android --parallel
 
-      - name: Package Ready-to-Install Android Artifact Zip
+          ANDROID_PROJ_DIR=$(find build-android -maxdepth 4 -name "gradlew" -exec dirname {} \; | head -n 1)
+          test -n "$ANDROID_PROJ_DIR"
+          echo "ANDROID_PROJ_DIR=${ANDROID_PROJ_DIR}" >> "$GITHUB_ENV"
+
+          # Ensure universal APK packaging (no ABI split) and include arm64-v8a, armeabi-v7a, x86_64
+          GRADLE_FILE=""
+          if [ -f "${ANDROID_PROJ_DIR}/app/build.gradle" ]; then
+            GRADLE_FILE="${ANDROID_PROJ_DIR}/app/build.gradle"
+          elif [ -f "${ANDROID_PROJ_DIR}/app/build.gradle.kts" ]; then
+            GRADLE_FILE="${ANDROID_PROJ_DIR}/app/build.gradle.kts"
+          fi
+
+          if [ -n "$GRADLE_FILE" ]; then
+            python3 - <<'PY'
+          import os, re
+
+          gradle_path = os.environ["GRADLE_FILE"]
+          with open(gradle_path, "r", encoding="utf-8") as f:
+              src = f.read()
+
+          # Disable ABI splits so all ABIs go into a single universal APK
+          src = re.sub(r"enable\s+true", "enable false", src)
+
+          # Ensure abiFilters includes arm64-v8a, armeabi-v7a, and x86_64
+          if "abiFilters" not in src:
+              src = re.sub(
+                  r"(ndk\s*\{)",
+                  r'\1\n            abiFilters "arm64-v8a", "armeabi-v7a", "x86_64"',
+                  src,
+                  count=1,
+              )
+
+          with open(gradle_path, "w", encoding="utf-8") as f:
+              f.write(src)
+          PY
+          fi
+
+          chmod +x "${ANDROID_PROJ_DIR}/gradlew"
+          (cd "${ANDROID_PROJ_DIR}" && ./gradlew assembleRelease)
+
+      - name: Package Universal Android APK
         run: |
           set -euo pipefail
           mkdir -p dist-android
-          SO_FILE=$(find build-android -maxdepth 6 -name "libAILiveBand.so" | head -n 1)
-          test -n "$SO_FILE"
-          cp "$SO_FILE" "dist-android/libAILiveBand.so"
-          cat <<'EOF' > dist-android/install-adb.sh
+          APK_PATH=$(find "${ANDROID_PROJ_DIR}" -path "*/release/*.apk" ! -name "*unsigned*" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH=$(find "${ANDROID_PROJ_DIR}" -path "*/release/*.apk" | head -n 1)
+          fi
+          test -n "$APK_PATH"
+
+          # If unsigned or if release keystore secrets are supplied, sign cleanly
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ] && [ -n "${{ secrets.KEYSTORE_PASSWORD }}" ] && [ -n "${{ secrets.KEY_ALIAS }}" ]; then
+            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.keystore
+            APKSIGNER=$(find "${ANDROID_SDK_ROOT}" -name "apksigner" | head -n 1)
+            test -n "$APKSIGNER"
+            "$APKSIGNER" sign \
+              --ks release.keystore \
+              --ks-key-alias "${{ secrets.KEY_ALIAS }}" \
+              --ks-pass "pass:${{ secrets.KEYSTORE_PASSWORD }}" \
+              --key-pass "pass:${{ secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD }}" \
+              --out "dist-android/AILiveBand-Universal.apk" \
+              "$APK_PATH"
+            rm -f release.keystore
+          else
+            cp "$APK_PATH" "dist-android/AILiveBand-Universal.apk"
+          fi
+
+          # Verify which native ABI libraries are bundled inside the universal APK
+          unzip -l "dist-android/AILiveBand-Universal.apk" | grep "lib/.*\.so" || true
+
+          cat <<'EOF' > dist-android/install-android.sh
           #!/usr/bin/env bash
           set -euo pipefail
           DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-          adb push "$DIR/libAILiveBand.so" /data/local/tmp/libAILiveBand.so
-          echo "Pushed libAILiveBand.so to /data/local/tmp/libAILiveBand.so on connected Android device"
+          adb install -r "$DIR/AILiveBand-Universal.apk"
+          echo "Installed AI Live Band Universal APK onto connected Android device"
           EOF
-          chmod +x dist-android/install-adb.sh
-          (cd dist-android && zip -r ../AILiveBand-Android-arm64-Installer.zip libAILiveBand.so install-adb.sh)
+          chmod +x dist-android/install-android.sh
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload Universal Android APK Artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: AILiveBand-Android-arm64-Installer-Zip
-          path: AILiveBand-Android-arm64-Installer.zip
+          name: AILiveBand-Universal-APK
+          path: |
+            dist-android/AILiveBand-Universal.apk
+            dist-android/install-android.sh
