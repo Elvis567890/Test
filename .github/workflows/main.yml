@@ -31,7 +31,7 @@ jobs:
           ls -la assets Source tools 2>/dev/null || true
 
           if [ ! -f assets/SoundFont.sf2 ]; then
-            echo "::error::Missing assets/SoundFont.sf2 in repository."
+            echo "::error::Missing assets/SoundFont.sf2 in repository. Move Source/SoundFont.sf2 to assets/SoundFont.sf2 and commit it."
             exit 1
           fi
 
@@ -46,22 +46,6 @@ jobs:
           fi
 
           python3 "$SF2_VERIFIER" assets/SoundFont.sf2
-
-          TSF_HEADER=""
-          if [ -f Source/tsf.h ]; then
-            TSF_HEADER="Source/tsf.h"
-          elif [ -f tsf.h ]; then
-            echo "::warning::Found tsf.h at repository root instead of Source/tsf.h"
-            TSF_HEADER="tsf.h"
-          else
-            echo "::error::Missing Source/tsf.h in repository."
-            exit 1
-          fi
-
-          if ! grep -q "TSF_IMPLEMENTATION" "$TSF_HEADER"; then
-            echo "::error::TSF_IMPLEMENTATION not found in $TSF_HEADER."
-            exit 1
-          fi
 
           test -f Source/tsf.h
           grep -q "TSF_IMPLEMENTATION" Source/tsf.h
