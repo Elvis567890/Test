@@ -644,7 +644,7 @@ jobs:
             JUCE
             third_party/IXWebSocket
             Source/tsf.h
-          key: deps-android-v3-${{ env.JUCE_VERSION }}-${{ env.IXWS_VERSION }}
+          key: deps-android-clean-${{ env.JUCE_VERSION }}-${{ env.IXWS_VERSION }}
 
       - name: Ensure generate_sources.py Exists (Android)
         run: |
@@ -789,69 +789,13 @@ jobs:
           test -f scripts/generate_sources.py
           python3 scripts/generate_sources.py
 
-      - name: Guard Android API 29 Font Calls Cleanly for Older Targets
-        run: |
-          set -euo pipefail
-          git -C JUCE checkout -- modules/juce_graphics/native/juce_Fonts_android.cpp 2>/dev/null || true
-          python3 - <<'PY'
-          from pathlib import Path
-
-          target = Path("JUCE/modules/juce_graphics/native/juce_Fonts_android.cpp")
-          if not target.exists():
-              raise SystemExit(f"Missing {target}")
-
-          src = target.read_text(encoding="utf-8")
-          marker = "// AILIVEBAND_API29_GUARD_V3"
-          if marker in src:
-              raise SystemExit(0)
-
-          # Replace any return statement calling matchWithAFontMatcher (even across lines)
-          # with a balanced #if defined(__ANDROID_API__) && __ANDROID_API__ >= 29 block.
-          import re
-          pattern = re.compile(
-              r"([ \t]*)return\s+matchWithAFontMatcher\s*\([^;]*\)\s*;",
-              re.DOTALL,
-          )
-          def repl_match(m):
-              ind = m.group(1)
-              call = m.group(0).strip()
-              return (
-                  f"{ind}{marker}\n"
-                  f"{ind}#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29\n"
-                  f"{ind}{call}\n"
-                  f"{ind}#else\n"
-                  f"{ind}return {{}};\n"
-                  f"{ind}#endif"
-              )
-
-          src = pattern.sub(repl_match, src)
-
-          # For standalone AFontMatcher_match / AFont_close calls, only wrap single complete
-          # statements ending in ';' so multi-line arguments are never split.
-          lines = src.splitlines(keepends=True)
-          out = []
-          for line in lines:
-              s = line.lstrip()
-              ind = line[: len(line) - len(s)]
-              if s.endswith(";\n") or s.endswith(";"):
-                  if re.search(r"\b(AFontMatcher_match|AFont_close)\b", s):
-                      out.append(f"{ind}{marker}\n")
-                      out.append(f"{ind}#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29\n")
-                      out.append(line)
-                      out.append(f"{ind}#endif\n")
-                      continue
-              out.append(line)
-
-          target.write_text("".join(out), encoding="utf-8")
-          PY
-
       - name: Configure and Build Android arm64-v8a Release
         run: |
           set -euo pipefail
           cmake -B build-android -G Ninja \
             "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_RESOLVED}/build/cmake/android.toolchain.cmake" \
             "-DANDROID_ABI=arm64-v8a" \
-            "-DANDROID_PLATFORM=android-26" \
+            "-DANDROID_PLATFORM=android-29" \
             "-DCMAKE_BUILD_TYPE=Release"
           cmake --build build-android --parallel
 
