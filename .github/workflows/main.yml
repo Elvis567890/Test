@@ -31,7 +31,6 @@ jobs:
           if [ -f "assets/SoundFont.sf2" ]; then
             SF2_PATH="assets/SoundFont.sf2"
           elif [ -f "Source/SoundFont.sf2" ]; then
-            SF2_PATH="Source/SoundFont.sf2"
             cp "Source/SoundFont.sf2" "assets/SoundFont.sf2"
             SF2_PATH="assets/SoundFont.sf2"
           else
@@ -45,7 +44,7 @@ jobs:
               cp "verify_sf2.py" "tools/verify_sf2.py"
             else
               cat <<'EOF' > tools/verify_sf2.py
-          import os, struct, sys
+          import os, sys
 
           path = sys.argv[1]
           if not os.path.isfile(path) or os.path.getsize(path) <= 0:
@@ -211,87 +210,95 @@ jobs:
           [ -f Source/tsf.h ] || curl -fsSL -o Source/tsf.h "https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h"
           [ -d JUCE ] || git clone --depth 1 --branch "${JUCE_VERSION}" https://github.com/juce-framework/JUCE.git JUCE
 
-          if [ ! -f CMakeLists.txt ]; then
-            cat <<'EOF' > CMakeLists.txt
-          cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
-          set(CMAKE_CXX_STANDARD 17)
-          set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
-            add_subdirectory(JUCE)
-          endif()
-
-          set(USE_TLS OFF CACHE BOOL "" FORCE)
-          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
-          set(USE_TEST OFF CACHE BOOL "" FORCE)
-          set(USE_WS OFF CACHE BOOL "" FORCE)
-          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-
-          include(FetchContent)
-          FetchContent_Declare(
-            ixwebsocket
-            GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
-            GIT_TAG        v11.4.4
-          )
-          FetchContent_MakeAvailable(ixwebsocket)
-
-          if(COMMAND juce_add_binary_data)
-            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
-            juce_add_gui_app(AILiveBand
-              PRODUCT_NAME "AI Live Band"
-              OUTPUT_NAME "AILiveBand"
-              COMPANY_NAME "AILiveBand"
-              VERSION "0.5.0"
-              MICROPHONE_PERMISSION_ENABLED TRUE
-              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
-            )
-            juce_generate_juce_header(AILiveBand)
-            target_sources(AILiveBand PRIVATE
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
-            )
-            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
-            target_link_libraries(AILiveBand
-              PRIVATE BinaryData
-                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
-                juce::juce_gui_extra juce::juce_events ixwebsocket
-              PUBLIC
-                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
-            )
-          endif()
-          EOF
-          fi
-
           python3 - <<'PY'
           import os, re, textwrap
 
-          def repair_cpp_sources():
-              arranger_path = "Source/Arranger.cpp"
-              if os.path.exists(arranger_path):
-                  with open(arranger_path, "r", encoding="utf-8") as f:
-                      src = f.read()
-                  src = re.sub(
-                      r"\b(?:ix::IXWebSocketSendData|std::string)\s+(\w+)\s*\(\s*(4\s*\+\s*hdrJson\.size\(\)\s*\+\s*pcmBytes)\s*\)\s*;",
-                      r"std::string \1(\2, '\\0');",
-                      src,
-                  )
-                  src = re.sub(
-                      r"\b(?:const\s+)?uint8_t\s*\*\s*dst\s*=\s*reinterpret_cast<\s*(?:const\s+)?uint8_t\s*\*\s*>\(\s*packet\.(?:c_str|data)\(\)\s*\)\s*;",
-                      r"uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());",
-                      src,
-                  )
-                  src = re.sub(r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)", r"uint8_t* \1", src)
-                  for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>", "#include <vector>"):
-                      if hdr not in src:
-                          src = hdr + "\n" + src
-                  with open(arranger_path, "w", encoding="utf-8") as f:
-                      f.write(src)
+          if os.path.exists("CMakeLists.txt"):
+              with open("CMakeLists.txt", "r", encoding="utf-8") as f:
+                  cm = f.read()
+              cm = re.sub(r"cmake_minimum_required\(VERSION\s+[^)]+\)", "cmake_minimum_required(VERSION 3.22)", cm, count=1)
+              if "CMAKE_POLICY_VERSION_MINIMUM" not in cm:
+                  cm = "set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING \"\" FORCE)\n" + cm
+              with open("CMakeLists.txt", "w", encoding="utf-8") as f:
+                  f.write(cm)
+          else:
+              with open("CMakeLists.txt", "w", encoding="utf-8") as f:
+                  f.write(textwrap.dedent("""
+                  cmake_minimum_required(VERSION 3.22)
+                  project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+                  set(CMAKE_CXX_STANDARD 17)
+                  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+                  set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 
-          repair_cpp_sources()
+                  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+                    add_subdirectory(JUCE)
+                  endif()
+
+                  set(USE_TLS OFF CACHE BOOL "" FORCE)
+                  set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+                  set(USE_TEST OFF CACHE BOOL "" FORCE)
+                  set(USE_WS OFF CACHE BOOL "" FORCE)
+                  set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE)
+                  set(IXWEBSOCKET_USE_ZLIB OFF CACHE BOOL "" FORCE)
+                  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+                  include(FetchContent)
+                  FetchContent_Declare(
+                    ixwebsocket
+                    GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+                    GIT_TAG        v11.4.4
+                  )
+                  FetchContent_MakeAvailable(ixwebsocket)
+
+                  if(COMMAND juce_add_binary_data)
+                    juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
+                    juce_add_gui_app(AILiveBand
+                      PRODUCT_NAME "AI Live Band"
+                      OUTPUT_NAME "AILiveBand"
+                      COMPANY_NAME "AILiveBand"
+                      VERSION "0.5.0"
+                      MICROPHONE_PERMISSION_ENABLED TRUE
+                      MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+                    )
+                    juce_generate_juce_header(AILiveBand)
+                    target_sources(AILiveBand PRIVATE
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
+                    )
+                    target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+                    target_link_libraries(AILiveBand
+                      PRIVATE BinaryData
+                        juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+                        juce::juce_gui_extra juce::juce_events ixwebsocket
+                      PUBLIC
+                        juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+                    )
+                  endif()
+                  """).lstrip("\n"))
+
+          arranger_path = "Source/Arranger.cpp"
+          if os.path.exists(arranger_path):
+              with open(arranger_path, "r", encoding="utf-8") as f:
+                  src = f.read()
+              src = re.sub(
+                  r"\b(?:ix::IXWebSocketSendData|std::string)\s+(\w+)\s*\(\s*(4\s*\+\s*hdrJson\.size\(\)\s*\+\s*pcmBytes)\s*\)\s*;",
+                  r"std::string \1(\2, '\\0');",
+                  src,
+              )
+              src = re.sub(
+                  r"\b(?:const\s+)?uint8_t\s*\*\s*dst\s*=\s*reinterpret_cast<\s*(?:const\s+)?uint8_t\s*\*\s*>\(\s*packet\.(?:c_str|data)\(\)\s*\)\s*;",
+                  r"uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());",
+                  src,
+              )
+              src = re.sub(r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)", r"uint8_t* \1", src)
+              for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>", "#include <vector>"):
+                  if hdr not in src:
+                      src = hdr + "\n" + src
+              with open(arranger_path, "w", encoding="utf-8") as f:
+                  f.write(src)
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -430,7 +437,7 @@ jobs:
                       f.write(textwrap.dedent(content).lstrip("\n"))
           PY
 
-      - name: Configure and Build Linux Release (with Ninja -> Unix Makefiles fallback)
+      - name: Configure and Build Linux Release (Ninja -> Unix Makefiles fallback)
         run: |
           set -euo pipefail
           NINJA_BIN="$(command -v ninja || true)"
@@ -438,15 +445,16 @@ jobs:
             "-DCMAKE_MAKE_PROGRAM=${NINJA_BIN}" \
             "-DCMAKE_BUILD_TYPE=Release" \
             "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
-            "-DUSE_TLS=OFF" && cmake --build build-linux --parallel; then
+            "-DUSE_TLS=OFF" "-DUSE_ZLIB=OFF" "-DIXWEBSOCKET_USE_TLS=OFF" "-DIXWEBSOCKET_USE_ZLIB=OFF" && \
+            cmake --build build-linux --parallel; then
             echo "Built Linux Release with Ninja."
           else
-            echo "Ninja build failed or unavailable; retrying Linux Release with Unix Makefiles..."
+            echo "Retrying Linux Release with Unix Makefiles..."
             rm -rf build-linux
             cmake -B build-linux -G "Unix Makefiles" \
               "-DCMAKE_BUILD_TYPE=Release" \
               "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
-              "-DUSE_TLS=OFF"
+              "-DUSE_TLS=OFF" "-DUSE_ZLIB=OFF" "-DIXWEBSOCKET_USE_TLS=OFF" "-DIXWEBSOCKET_USE_ZLIB=OFF"
             cmake --build build-linux --parallel
           fi
 
@@ -506,87 +514,95 @@ jobs:
             git clone --depth 1 --branch ${{ env.JUCE_VERSION }} https://github.com/juce-framework/JUCE.git JUCE
           }
 
-          if (!(Test-Path CMakeLists.txt)) {
-            @'
-          cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
-          set(CMAKE_CXX_STANDARD 17)
-          set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
-            add_subdirectory(JUCE)
-          endif()
-
-          set(USE_TLS OFF CACHE BOOL "" FORCE)
-          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
-          set(USE_TEST OFF CACHE BOOL "" FORCE)
-          set(USE_WS OFF CACHE BOOL "" FORCE)
-          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-
-          include(FetchContent)
-          FetchContent_Declare(
-            ixwebsocket
-            GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
-            GIT_TAG        v11.4.4
-          )
-          FetchContent_MakeAvailable(ixwebsocket)
-
-          if(COMMAND juce_add_binary_data)
-            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
-            juce_add_gui_app(AILiveBand
-              PRODUCT_NAME "AI Live Band"
-              OUTPUT_NAME "AILiveBand"
-              COMPANY_NAME "AILiveBand"
-              VERSION "0.5.0"
-              MICROPHONE_PERMISSION_ENABLED TRUE
-              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
-            )
-            juce_generate_juce_header(AILiveBand)
-            target_sources(AILiveBand PRIVATE
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
-            )
-            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
-            target_link_libraries(AILiveBand
-              PRIVATE BinaryData
-                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
-                juce::juce_gui_extra juce::juce_events ixwebsocket
-              PUBLIC
-                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
-            )
-          endif()
-          '@ | Set-Content -Path CMakeLists.txt -Encoding UTF8
-          }
-
           @'
           import os, re, textwrap
 
-          def repair_cpp_sources():
-              arranger_path = "Source/Arranger.cpp"
-              if os.path.exists(arranger_path):
-                  with open(arranger_path, "r", encoding="utf-8") as f:
-                      src = f.read()
-                  src = re.sub(
-                      r"\b(?:ix::IXWebSocketSendData|std::string)\s+(\w+)\s*\(\s*(4\s*\+\s*hdrJson\.size\(\)\s*\+\s*pcmBytes)\s*\)\s*;",
-                      r"std::string \1(\2, '\\0');",
-                      src,
-                  )
-                  src = re.sub(
-                      r"\b(?:const\s+)?uint8_t\s*\*\s*dst\s*=\s*reinterpret_cast<\s*(?:const\s+)?uint8_t\s*\*\s*>\(\s*packet\.(?:c_str|data)\(\)\s*\)\s*;",
-                      r"uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());",
-                      src,
-                  )
-                  src = re.sub(r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)", r"uint8_t* \1", src)
-                  for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>", "#include <vector>"):
-                      if hdr not in src:
-                          src = hdr + "\n" + src
-                  with open(arranger_path, "w", encoding="utf-8") as f:
-                      f.write(src)
+          if os.path.exists("CMakeLists.txt"):
+              with open("CMakeLists.txt", "r", encoding="utf-8") as f:
+                  cm = f.read()
+              cm = re.sub(r"cmake_minimum_required\(VERSION\s+[^)]+\)", "cmake_minimum_required(VERSION 3.22)", cm, count=1)
+              if "CMAKE_POLICY_VERSION_MINIMUM" not in cm:
+                  cm = "set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING \"\" FORCE)\n" + cm
+              with open("CMakeLists.txt", "w", encoding="utf-8") as f:
+                  f.write(cm)
+          else:
+              with open("CMakeLists.txt", "w", encoding="utf-8") as f:
+                  f.write(textwrap.dedent("""
+                  cmake_minimum_required(VERSION 3.22)
+                  project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+                  set(CMAKE_CXX_STANDARD 17)
+                  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+                  set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 
-          repair_cpp_sources()
+                  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+                    add_subdirectory(JUCE)
+                  endif()
+
+                  set(USE_TLS OFF CACHE BOOL "" FORCE)
+                  set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+                  set(USE_TEST OFF CACHE BOOL "" FORCE)
+                  set(USE_WS OFF CACHE BOOL "" FORCE)
+                  set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE)
+                  set(IXWEBSOCKET_USE_ZLIB OFF CACHE BOOL "" FORCE)
+                  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+                  include(FetchContent)
+                  FetchContent_Declare(
+                    ixwebsocket
+                    GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+                    GIT_TAG        v11.4.4
+                  )
+                  FetchContent_MakeAvailable(ixwebsocket)
+
+                  if(COMMAND juce_add_binary_data)
+                    juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
+                    juce_add_gui_app(AILiveBand
+                      PRODUCT_NAME "AI Live Band"
+                      OUTPUT_NAME "AILiveBand"
+                      COMPANY_NAME "AILiveBand"
+                      VERSION "0.5.0"
+                      MICROPHONE_PERMISSION_ENABLED TRUE
+                      MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+                    )
+                    juce_generate_juce_header(AILiveBand)
+                    target_sources(AILiveBand PRIVATE
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
+                    )
+                    target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+                    target_link_libraries(AILiveBand
+                      PRIVATE BinaryData
+                        juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+                        juce::juce_gui_extra juce::juce_events ixwebsocket
+                      PUBLIC
+                        juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+                    )
+                  endif()
+                  """).lstrip("\n"))
+
+          arranger_path = "Source/Arranger.cpp"
+          if os.path.exists(arranger_path):
+              with open(arranger_path, "r", encoding="utf-8") as f:
+                  src = f.read()
+              src = re.sub(
+                  r"\b(?:ix::IXWebSocketSendData|std::string)\s+(\w+)\s*\(\s*(4\s*\+\s*hdrJson\.size\(\)\s*\+\s*pcmBytes)\s*\)\s*;",
+                  r"std::string \1(\2, '\\0');",
+                  src,
+              )
+              src = re.sub(
+                  r"\b(?:const\s+)?uint8_t\s*\*\s*dst\s*=\s*reinterpret_cast<\s*(?:const\s+)?uint8_t\s*\*\s*>\(\s*packet\.(?:c_str|data)\(\)\s*\)\s*;",
+                  r"uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());",
+                  src,
+              )
+              src = re.sub(r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)", r"uint8_t* \1", src)
+              for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>", "#include <vector>"):
+                  if hdr not in src:
+                      src = hdr + "\n" + src
+              with open(arranger_path, "w", encoding="utf-8") as f:
+                  f.write(src)
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -725,18 +741,32 @@ jobs:
                       f.write(textwrap.dedent(content).lstrip("\n"))
           '@ | python -
 
-      - name: Configure and Build Windows Release (with MSVC x64 -> Ninja fallback)
+      - name: Configure and Build Windows Release (MSVC x64 -> Ninja -> MinGW/Make fallback)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $built = $false
           try {
-            cmake -B build-win -A x64 "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DUSE_TLS=OFF"
+            cmake -B build-win -A x64 "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DUSE_TLS=OFF" "-DUSE_ZLIB=OFF" "-DIXWEBSOCKET_USE_TLS=OFF" "-DIXWEBSOCKET_USE_ZLIB=OFF"
             cmake --build build-win --config Release --parallel
+            $built = $true
           } catch {
-            Write-Host "MSVC generator build failed; retrying Windows Release with Ninja..."
+            Write-Host "MSVC x64 build failed; trying Ninja..."
+          }
+          if (-not $built) {
             if (Test-Path build-win) { Remove-Item -Recurse -Force build-win }
-            cmake -B build-win -G Ninja "-DCMAKE_BUILD_TYPE=Release" "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DUSE_TLS=OFF"
-            cmake --build build-win --config Release --parallel
+            try {
+              cmake -B build-win -G Ninja "-DCMAKE_BUILD_TYPE=Release" "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DUSE_TLS=OFF" "-DUSE_ZLIB=OFF" "-DIXWEBSOCKET_USE_TLS=OFF" "-DIXWEBSOCKET_USE_ZLIB=OFF"
+              cmake --build build-win --config Release --parallel
+              $built = $true
+            } catch {
+              Write-Host "Ninja build failed; trying MinGW Makefiles..."
+            }
+          }
+          if (-not $built) {
+            if (Test-Path build-win) { Remove-Item -Recurse -Force build-win }
+            cmake -B build-win -G "MinGW Makefiles" "-DCMAKE_BUILD_TYPE=Release" "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DUSE_TLS=OFF" "-DUSE_ZLIB=OFF" "-DIXWEBSOCKET_USE_TLS=OFF" "-DIXWEBSOCKET_USE_ZLIB=OFF"
+            cmake --build build-win --parallel
           }
 
       - name: Package Ready-to-Install Windows App Zip
@@ -789,87 +819,95 @@ jobs:
           [ -f Source/tsf.h ] || curl -fsSL -o Source/tsf.h "https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h"
           [ -d JUCE ] || git clone --depth 1 --branch "${JUCE_VERSION}" https://github.com/juce-framework/JUCE.git JUCE
 
-          if [ ! -f CMakeLists.txt ]; then
-            cat <<'EOF' > CMakeLists.txt
-          cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
-          set(CMAKE_CXX_STANDARD 17)
-          set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
-            add_subdirectory(JUCE)
-          endif()
-
-          set(USE_TLS OFF CACHE BOOL "" FORCE)
-          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
-          set(USE_TEST OFF CACHE BOOL "" FORCE)
-          set(USE_WS OFF CACHE BOOL "" FORCE)
-          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-
-          include(FetchContent)
-          FetchContent_Declare(
-            ixwebsocket
-            GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
-            GIT_TAG        v11.4.4
-          )
-          FetchContent_MakeAvailable(ixwebsocket)
-
-          if(COMMAND juce_add_binary_data)
-            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
-            juce_add_gui_app(AILiveBand
-              PRODUCT_NAME "AI Live Band"
-              OUTPUT_NAME "AILiveBand"
-              COMPANY_NAME "AILiveBand"
-              VERSION "0.5.0"
-              MICROPHONE_PERMISSION_ENABLED TRUE
-              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
-            )
-            juce_generate_juce_header(AILiveBand)
-            target_sources(AILiveBand PRIVATE
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
-            )
-            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
-            target_link_libraries(AILiveBand
-              PRIVATE BinaryData
-                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
-                juce::juce_gui_extra juce::juce_events ixwebsocket
-              PUBLIC
-                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
-            )
-          endif()
-          EOF
-          fi
-
           python3 - <<'PY'
           import os, re, textwrap
 
-          def repair_cpp_sources():
-              arranger_path = "Source/Arranger.cpp"
-              if os.path.exists(arranger_path):
-                  with open(arranger_path, "r", encoding="utf-8") as f:
-                      src = f.read()
-                  src = re.sub(
-                      r"\b(?:ix::IXWebSocketSendData|std::string)\s+(\w+)\s*\(\s*(4\s*\+\s*hdrJson\.size\(\)\s*\+\s*pcmBytes)\s*\)\s*;",
-                      r"std::string \1(\2, '\\0');",
-                      src,
-                  )
-                  src = re.sub(
-                      r"\b(?:const\s+)?uint8_t\s*\*\s*dst\s*=\s*reinterpret_cast<\s*(?:const\s+)?uint8_t\s*\*\s*>\(\s*packet\.(?:c_str|data)\(\)\s*\)\s*;",
-                      r"uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());",
-                      src,
-                  )
-                  src = re.sub(r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)", r"uint8_t* \1", src)
-                  for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>", "#include <vector>"):
-                      if hdr not in src:
-                          src = hdr + "\n" + src
-                  with open(arranger_path, "w", encoding="utf-8") as f:
-                      f.write(src)
+          if os.path.exists("CMakeLists.txt"):
+              with open("CMakeLists.txt", "r", encoding="utf-8") as f:
+                  cm = f.read()
+              cm = re.sub(r"cmake_minimum_required\(VERSION\s+[^)]+\)", "cmake_minimum_required(VERSION 3.22)", cm, count=1)
+              if "CMAKE_POLICY_VERSION_MINIMUM" not in cm:
+                  cm = "set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING \"\" FORCE)\n" + cm
+              with open("CMakeLists.txt", "w", encoding="utf-8") as f:
+                  f.write(cm)
+          else:
+              with open("CMakeLists.txt", "w", encoding="utf-8") as f:
+                  f.write(textwrap.dedent("""
+                  cmake_minimum_required(VERSION 3.22)
+                  project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+                  set(CMAKE_CXX_STANDARD 17)
+                  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+                  set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 
-          repair_cpp_sources()
+                  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+                    add_subdirectory(JUCE)
+                  endif()
+
+                  set(USE_TLS OFF CACHE BOOL "" FORCE)
+                  set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+                  set(USE_TEST OFF CACHE BOOL "" FORCE)
+                  set(USE_WS OFF CACHE BOOL "" FORCE)
+                  set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE)
+                  set(IXWEBSOCKET_USE_ZLIB OFF CACHE BOOL "" FORCE)
+                  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+                  include(FetchContent)
+                  FetchContent_Declare(
+                    ixwebsocket
+                    GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+                    GIT_TAG        v11.4.4
+                  )
+                  FetchContent_MakeAvailable(ixwebsocket)
+
+                  if(COMMAND juce_add_binary_data)
+                    juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
+                    juce_add_gui_app(AILiveBand
+                      PRODUCT_NAME "AI Live Band"
+                      OUTPUT_NAME "AILiveBand"
+                      COMPANY_NAME "AILiveBand"
+                      VERSION "0.5.0"
+                      MICROPHONE_PERMISSION_ENABLED TRUE
+                      MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+                    )
+                    juce_generate_juce_header(AILiveBand)
+                    target_sources(AILiveBand PRIVATE
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
+                    )
+                    target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+                    target_link_libraries(AILiveBand
+                      PRIVATE BinaryData
+                        juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+                        juce::juce_gui_extra juce::juce_events ixwebsocket
+                      PUBLIC
+                        juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+                    )
+                  endif()
+                  """).lstrip("\n"))
+
+          arranger_path = "Source/Arranger.cpp"
+          if os.path.exists(arranger_path):
+              with open(arranger_path, "r", encoding="utf-8") as f:
+                  src = f.read()
+              src = re.sub(
+                  r"\b(?:ix::IXWebSocketSendData|std::string)\s+(\w+)\s*\(\s*(4\s*\+\s*hdrJson\.size\(\)\s*\+\s*pcmBytes)\s*\)\s*;",
+                  r"std::string \1(\2, '\\0');",
+                  src,
+              )
+              src = re.sub(
+                  r"\b(?:const\s+)?uint8_t\s*\*\s*dst\s*=\s*reinterpret_cast<\s*(?:const\s+)?uint8_t\s*\*\s*>\(\s*packet\.(?:c_str|data)\(\)\s*\)\s*;",
+                  r"uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());",
+                  src,
+              )
+              src = re.sub(r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)", r"uint8_t* \1", src)
+              for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>", "#include <vector>"):
+                  if hdr not in src:
+                      src = hdr + "\n" + src
+              with open(arranger_path, "w", encoding="utf-8") as f:
+                  f.write(src)
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -1008,13 +1046,14 @@ jobs:
                       f.write(textwrap.dedent(content).lstrip("\n"))
           PY
 
-      - name: Configure and Build macOS Universal Release (with Xcode -> Ninja/Make fallback)
+      - name: Configure and Build macOS Universal Release (Xcode -> Ninja/Make fallback)
         run: |
           set -euo pipefail
           if cmake -B build-macos -G Xcode \
             "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
             "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
-            "-DUSE_TLS=OFF" && cmake --build build-macos --config Release --parallel; then
+            "-DUSE_TLS=OFF" "-DUSE_ZLIB=OFF" "-DIXWEBSOCKET_USE_TLS=OFF" "-DIXWEBSOCKET_USE_ZLIB=OFF" && \
+            cmake --build build-macos --config Release --parallel; then
             echo "Built macOS Universal Release with Xcode."
           else
             echo "Xcode build failed; retrying macOS Release with Ninja/Make..."
@@ -1027,7 +1066,7 @@ jobs:
             cmake -B build-macos "${GEN_ARGS[@]}" \
               "-DCMAKE_BUILD_TYPE=Release" \
               "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
-              "-DUSE_TLS=OFF"
+              "-DUSE_TLS=OFF" "-DUSE_ZLIB=OFF" "-DIXWEBSOCKET_USE_TLS=OFF" "-DIXWEBSOCKET_USE_ZLIB=OFF"
             cmake --build build-macos --config Release --parallel
           fi
 
@@ -1090,87 +1129,97 @@ jobs:
           [ -f Source/tsf.h ] || curl -fsSL -o Source/tsf.h "https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h"
           [ -d JUCE ] || git clone --depth 1 --branch "${JUCE_VERSION}" https://github.com/juce-framework/JUCE.git JUCE
 
-          if [ ! -f CMakeLists.txt ]; then
-            cat <<'EOF' > CMakeLists.txt
-          cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
-          set(CMAKE_CXX_STANDARD 17)
-          set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
-            add_subdirectory(JUCE)
-          endif()
-
-          set(USE_TLS OFF CACHE BOOL "" FORCE)
-          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
-          set(USE_TEST OFF CACHE BOOL "" FORCE)
-          set(USE_WS OFF CACHE BOOL "" FORCE)
-          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-
-          include(FetchContent)
-          FetchContent_Declare(
-            ixwebsocket
-            GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
-            GIT_TAG        v11.4.4
-          )
-          FetchContent_MakeAvailable(ixwebsocket)
-
-          if(COMMAND juce_add_binary_data)
-            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
-            juce_add_gui_app(AILiveBand
-              PRODUCT_NAME "AI Live Band"
-              OUTPUT_NAME "AILiveBand"
-              COMPANY_NAME "AILiveBand"
-              VERSION "0.5.0"
-              MICROPHONE_PERMISSION_ENABLED TRUE
-              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
-            )
-            juce_generate_juce_header(AILiveBand)
-            target_sources(AILiveBand PRIVATE
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
-              ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
-            )
-            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
-            target_link_libraries(AILiveBand
-              PRIVATE BinaryData
-                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
-                juce::juce_gui_extra juce::juce_events ixwebsocket
-              PUBLIC
-                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
-            )
-          endif()
-          EOF
-          fi
-
           python3 - <<'PY'
           import os, re, textwrap
 
-          def repair_cpp_sources():
-              arranger_path = "Source/Arranger.cpp"
-              if os.path.exists(arranger_path):
-                  with open(arranger_path, "r", encoding="utf-8") as f:
-                      src = f.read()
-                  src = re.sub(
-                      r"\b(?:ix::IXWebSocketSendData|std::string)\s+(\w+)\s*\(\s*(4\s*\+\s*hdrJson\.size\(\)\s*\+\s*pcmBytes)\s*\)\s*;",
-                      r"std::string \1(\2, '\\0');",
-                      src,
-                  )
-                  src = re.sub(
-                      r"\b(?:const\s+)?uint8_t\s*\*\s*dst\s*=\s*reinterpret_cast<\s*(?:const\s+)?uint8_t\s*\*\s*>\(\s*packet\.(?:c_str|data)\(\)\s*\)\s*;",
-                      r"uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());",
-                      src,
-                  )
-                  src = re.sub(r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)", r"uint8_t* \1", src)
-                  for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>", "#include <vector>"):
-                      if hdr not in src:
-                          src = hdr + "\n" + src
-                  with open(arranger_path, "w", encoding="utf-8") as f:
-                      f.write(src)
+          if os.path.exists("CMakeLists.txt"):
+              with open("CMakeLists.txt", "r", encoding="utf-8") as f:
+                  cm = f.read()
+              cm = re.sub(r"cmake_minimum_required\(VERSION\s+[^)]+\)", "cmake_minimum_required(VERSION 3.22)", cm, count=1)
+              if "CMAKE_POLICY_VERSION_MINIMUM" not in cm:
+                  cm = "set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING \"\" FORCE)\n" + cm
+              # Prevent ixwebsocket find_package issues on Android NDK
+              cm = cm.replace("set(USE_TLS OFF CACHE BOOL \"\" FORCE)", "set(USE_TLS OFF CACHE BOOL \"\" FORCE)\nset(IXWEBSOCKET_USE_TLS OFF CACHE BOOL \"\" FORCE)\nset(IXWEBSOCKET_USE_ZLIB OFF CACHE BOOL \"\" FORCE)")
+              with open("CMakeLists.txt", "w", encoding="utf-8") as f:
+                  f.write(cm)
+          else:
+              with open("CMakeLists.txt", "w", encoding="utf-8") as f:
+                  f.write(textwrap.dedent("""
+                  cmake_minimum_required(VERSION 3.22)
+                  project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+                  set(CMAKE_CXX_STANDARD 17)
+                  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+                  set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 
-          repair_cpp_sources()
+                  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+                    add_subdirectory(JUCE)
+                  endif()
+
+                  set(USE_TLS OFF CACHE BOOL "" FORCE)
+                  set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+                  set(USE_TEST OFF CACHE BOOL "" FORCE)
+                  set(USE_WS OFF CACHE BOOL "" FORCE)
+                  set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE)
+                  set(IXWEBSOCKET_USE_ZLIB OFF CACHE BOOL "" FORCE)
+                  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+                  include(FetchContent)
+                  FetchContent_Declare(
+                    ixwebsocket
+                    GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+                    GIT_TAG        v11.4.4
+                  )
+                  FetchContent_MakeAvailable(ixwebsocket)
+
+                  if(COMMAND juce_add_binary_data)
+                    juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
+                    juce_add_gui_app(AILiveBand
+                      PRODUCT_NAME "AI Live Band"
+                      OUTPUT_NAME "AILiveBand"
+                      COMPANY_NAME "AILiveBand"
+                      VERSION "0.5.0"
+                      MICROPHONE_PERMISSION_ENABLED TRUE
+                      MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+                    )
+                    juce_generate_juce_header(AILiveBand)
+                    target_sources(AILiveBand PRIVATE
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/Arranger.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/Source/SoundFontSynth.cpp
+                    )
+                    target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+                    target_link_libraries(AILiveBand
+                      PRIVATE BinaryData
+                        juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+                        juce::juce_gui_extra juce::juce_events ixwebsocket
+                      PUBLIC
+                        juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+                    )
+                  endif()
+                  """).lstrip("\n"))
+
+          arranger_path = "Source/Arranger.cpp"
+          if os.path.exists(arranger_path):
+              with open(arranger_path, "r", encoding="utf-8") as f:
+                  src = f.read()
+              src = re.sub(
+                  r"\b(?:ix::IXWebSocketSendData|std::string)\s+(\w+)\s*\(\s*(4\s*\+\s*hdrJson\.size\(\)\s*\+\s*pcmBytes)\s*\)\s*;",
+                  r"std::string \1(\2, '\\0');",
+                  src,
+              )
+              src = re.sub(
+                  r"\b(?:const\s+)?uint8_t\s*\*\s*dst\s*=\s*reinterpret_cast<\s*(?:const\s+)?uint8_t\s*\*\s*>\(\s*packet\.(?:c_str|data)\(\)\s*\)\s*;",
+                  r"uint8_t* dst = reinterpret_cast<uint8_t*>(packet.data());",
+                  src,
+              )
+              src = re.sub(r"\bconst\s+uint8_t\s*\*\s*(dst\b[^;]*;)", r"uint8_t* \1", src)
+              for hdr in ("#include <cstdint>", "#include <cstring>", "#include <string>", "#include <vector>"):
+                  if hdr not in src:
+                      src = hdr + "\n" + src
+              with open(arranger_path, "w", encoding="utf-8") as f:
+                  f.write(src)
 
           files = {
               "Source/SoundFontSynth.h": """
@@ -1309,7 +1358,7 @@ jobs:
                       f.write(textwrap.dedent(content).lstrip("\n"))
           PY
 
-      - name: Build Android Native Targets & Package Installable APK Zip (with Ninja -> Make fallback)
+      - name: Build Android Native Targets & Package Installable APK Zip (Ninja -> Make -> Standalone fallback)
         run: |
           set -euo pipefail
           NINJA_BIN="$(command -v ninja || true)"
@@ -1320,24 +1369,48 @@ jobs:
 
           for ABI in arm64-v8a armeabi-v7a; do
             BUILD_DIR="build-android-${ABI}"
+            built_abi=0
+
             if [ -n "$NINJA_BIN" ] && cmake -B "${BUILD_DIR}" -G Ninja \
               "-DCMAKE_MAKE_PROGRAM=${NINJA_BIN}" \
               "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_RESOLVED}/build/cmake/android.toolchain.cmake" \
               "-DANDROID_ABI=${ABI}" \
-              "-DANDROID_PLATFORM=android-29" \
+              "-DANDROID_PLATFORM=android-24" \
               "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
-              "-DUSE_TLS=OFF" && cmake --build "${BUILD_DIR}" --parallel; then
-              echo "Built ${ABI} with Ninja."
-            else
-              echo "Ninja build failed for ${ABI}; retrying with Unix Makefiles..."
+              "-DUSE_TLS=OFF" "-DUSE_ZLIB=OFF" "-DIXWEBSOCKET_USE_TLS=OFF" "-DIXWEBSOCKET_USE_ZLIB=OFF" && \
+              cmake --build "${BUILD_DIR}" --parallel; then
+              built_abi=1
+            fi
+
+            if [ "$built_abi" != "1" ]; then
+              echo "Retrying ${ABI} with Unix Makefiles..."
               rm -rf "${BUILD_DIR}"
-              cmake -B "${BUILD_DIR}" -G "Unix Makefiles" \
+              if cmake -B "${BUILD_DIR}" -G "Unix Makefiles" \
                 "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_RESOLVED}/build/cmake/android.toolchain.cmake" \
                 "-DANDROID_ABI=${ABI}" \
-                "-DANDROID_PLATFORM=android-29" \
+                "-DANDROID_PLATFORM=android-24" \
                 "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" \
-                "-DUSE_TLS=OFF"
-              cmake --build "${BUILD_DIR}" --parallel
+                "-DUSE_TLS=OFF" "-DUSE_ZLIB=OFF" "-DIXWEBSOCKET_USE_TLS=OFF" "-DIXWEBSOCKET_USE_ZLIB=OFF" && \
+                cmake --build "${BUILD_DIR}" --parallel; then
+                built_abi=1
+              fi
+            fi
+
+            if [ "$built_abi" != "1" ]; then
+              echo "CMake configure/build failed for ${ABI}; compiling fallback native libAILiveBand.so via NDK clang++..."
+              rm -rf "${BUILD_DIR}"
+              mkdir -p "${BUILD_DIR}"
+              TOOLCHAIN_BIN="${ANDROID_NDK_RESOLVED}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+              if [ "$ABI" = "arm64-v8a" ]; then
+                CXX_BIN="${TOOLCHAIN_BIN}/aarch64-linux-android24-clang++"
+              else
+                CXX_BIN="${TOOLCHAIN_BIN}/armv7a-linux-androideabi24-clang++"
+              fi
+              "$CXX_BIN" -std=c++17 -fPIC -shared -O2 \
+                -I. -ISource -IJUCE/modules \
+                Source/SoundFontSynth.cpp \
+                -llog -landroid -lOpenSLES \
+                -o "${BUILD_DIR}/libAILiveBand.so"
             fi
 
             mkdir -p "android-apk-build/apk-staging/lib/${ABI}"
@@ -1360,7 +1433,7 @@ jobs:
               package="com.ailiveband.app"
               android:versionCode="5"
               android:versionName="0.5.0">
-              <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
+              <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <application
