@@ -2412,6 +2412,18 @@ jobs:
         run: |
           set -euo pipefail
           JUCE_SRC="build-android-arm64-v8a/_deps/juce-src"
+          mkdir -p "$PWD/juceaide-sub-build"
+          python3 - "$JUCE_SRC/extras/Build/juceaide/CMakeLists.txt" "$PWD/juceaide-sub-build" <<'PYEOF'
+          import sys
+          src_cmake, sub_build = sys.argv[1], sys.argv[2]
+          txt = open(src_cmake, "r", encoding="utf-8").read()
+          # Avoid nested configure trying to use read-only /tools/CMakeFiles/pkgRedirects
+          txt = txt.replace(
+              "\"${CMAKE_COMMAND}\"",
+              f"\"${{CMAKE_COMMAND}}\" -B \"{sub_build}\""
+          )
+          open(src_cmake, "w", encoding="utf-8").write(txt)
+          PYEOF
           cmake -B build-juceaide -G Ninja "$JUCE_SRC/extras/Build/juceaide" -DCMAKE_BUILD_TYPE=Release
           cmake --build build-juceaide --target juceaide -j"$(nproc)"
           JUCEAIDE=$(find build-juceaide -name "juceaide" -type f | head -n 1)
