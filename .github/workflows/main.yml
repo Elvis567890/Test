@@ -2818,19 +2818,33 @@ jobs:
         run: |
           set -euo pipefail
           JUCE_SRC="build-android-arm64-v8a/_deps/juce-src"
-          mkdir -p "$PWD/juceaide-sub-build"
+          SUB_BUILD="$PWD/juceaide-sub-build"
+          mkdir -p "$SUB_BUILD"
 
-          python3 - "$JUCE_SRC/extras/Build/juceaide/CMakeLists.txt" "$PWD/juceaide-sub-build" <<'PYEOF'
+          python3 - "$JUCE_SRC/extras/Build/juceaide/CMakeLists.txt" "$SUB_BUILD" <<'PYEOF'
+          import re
           import sys
 
-          src_cmake, sub_build = sys.argv[1], sys.argv[2]
-          txt = open(src_cmake, "r", encoding="utf-8").read()
-          cmake_var = "$" + "{CMAKE_COMMAND}"
-          txt = txt.replace(
-              f'"{cmake_var}"',
-              f'"{cmake_var}" -B "{sub_build}"'
-          )
-          open(src_cmake, "w", encoding="utf-8").write(txt)
+          cmake_path, sub_build = sys.argv[1], sys.argv[2]
+          with open(cmake_path, "r", encoding="utf-8") as f:
+              content = f.read()
+
+          # Inject -B <sub_build> into any nested CMAKE_COMMAND invocation that lacks -B
+          pattern = re.compile(r'("\$\{CMAKE_COMMAND\}")(?![^)\n]*\s+-B\b)')
+          updated, count = pattern.subn(rf'\1 "-B" "{sub_build}"', content)
+
+          # Also handle unquoted ${CMAKE_COMMAND} if present
+          if count == 0:
+              pattern_uq = re.compile(r'(\$\{CMAKE_COMMAND\})(?![^)\n]*\s+-B\b)')
+              updated, count = pattern_uq.subn(rf'\1 -B "{sub_build}"', content)
+
+          with open(cmake_path, "w", encoding="utf-8") as f:
+              f.write(updated)
+
+          print(f"Patched CMAKE_COMMAND occurrences: {count}")
+          for idx, line in enumerate(updated.splitlines(), 1):
+              if "CMAKE_COMMAND" in line or "pkgRedirects" in line:
+                  print(f"  {idx}: {line}")
           PYEOF
 
           cmake -B build-juceaide -G Ninja "$JUCE_SRC/extras/Build/juceaide" -DCMAKE_BUILD_TYPE=Release
