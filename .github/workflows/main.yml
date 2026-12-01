@@ -252,7 +252,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
-            libasound2-dev libjack-jackd2-dev libfreetype6-dev libfontconfig1-dev \
+            libasound2-dev libjack-jackd2-dev libfreetype6-dev \
             libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
             libxinerama-dev libxrandr-dev libxrender-dev \
             libwebkit2gtk-4.1-dev libglu1-mesa-dev mesa-common-dev \
@@ -266,7 +266,7 @@ jobs:
       - name: Configure and Build Linux Release App
         run: |
           set -euo pipefail
-          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-linux --parallel
 
       - name: Package Ready-to-Install Linux App
@@ -319,7 +319,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -B build-win -A x64 -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake -B build-win -A x64
           cmake --build build-win --config Release --parallel
 
       - name: Package Ready-to-Install Windows App
@@ -370,7 +370,7 @@ jobs:
       - name: Configure and Build macOS Release App
         run: |
           set -euo pipefail
-          cmake -B build-macos -G Xcode -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake -B build-macos -G Xcode
           cmake --build build-macos --config Release --parallel
 
       - name: Package Ready-to-Install macOS App
@@ -469,12 +469,16 @@ jobs:
       - name: Build Host juceaide Tool First
         run: |
           set -euo pipefail
-          cmake -B build-host-juceaide -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-          cmake --build build-host-juceaide --target juceaide --parallel
+          cmake -B build-host-juceaide -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-host-juceaide --parallel
 
-          JUCEAIDE_BIN=$(find build-host-juceaide -maxdepth 6 -type f -name "juceaide" -executable | head -n 1)
-          test -n "$JUCEAIDE_BIN"
-          echo "JUCEAIDE_BIN=${JUCEAIDE_BIN}" >> "$GITHUB_ENV"
+          JUCEAIDE_BIN=$(find build-host-juceaide JUCE -maxdepth 8 -type f -name "juceaide" -executable 2>/dev/null | head -n 1 || true)
+          if [ -n "$JUCEAIDE_BIN" ]; then
+            echo "JUCEAIDE_BIN=${JUCEAIDE_BIN}" >> "$GITHUB_ENV"
+            echo "Found juceaide at: ${JUCEAIDE_BIN}"
+          else
+            echo "No standalone juceaide binary found; CMake will build helper during target configure"
+          fi
 
       - name: Build Android Native Libraries Across ABIs
         run: |
@@ -483,13 +487,20 @@ jobs:
 
           for ABI in arm64-v8a armeabi-v7a x86_64; do
             BUILD_DIR="build-android-${ABI}"
-            cmake -B "${BUILD_DIR}" -G Ninja \
-              -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
-              -DANDROID_ABI="${ABI}" \
-              -DANDROID_PLATFORM="${ANDROID_PLATFORM}" \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-              -DJUCE_JUCEAIDE_PATH="${JUCEAIDE_BIN}"
+            if [ -n "${JUCEAIDE_BIN:-}" ]; then
+              cmake -B "${BUILD_DIR}" -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI="${ABI}" \
+                -DANDROID_PLATFORM="${ANDROID_PLATFORM}" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DJUCE_JUCEAIDE_PATH="${JUCEAIDE_BIN}"
+            else
+              cmake -B "${BUILD_DIR}" -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI="${ABI}" \
+                -DANDROID_PLATFORM="${ANDROID_PLATFORM}" \
+                -DCMAKE_BUILD_TYPE=Release
+            fi
             cmake --build "${BUILD_DIR}" --parallel
 
             SO_FILE=$(find "${BUILD_DIR}" -maxdepth 6 -name "libAILiveBand.so" | head -n 1)
