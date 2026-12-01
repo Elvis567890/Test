@@ -6,7 +6,6 @@ on:
       confirm:
         description: 'Type RECOVER to confirm'
         required: true
-
 jobs:
   bootstrap:
     runs-on: ubuntu-latest
