@@ -25,6 +25,7 @@ jobs:
       - name: Write all headers, sources, and build files
         run: |
           set -euo pipefail
+          rm -rf Source assets
           mkdir -p Source assets
 
           cat > Source/Config.h <<'EOF'
@@ -1041,11 +1042,11 @@ jobs:
               wetSynth = tsf_load_memory(BinaryData::SoundFont_sf2, BinaryData::SoundFont_sf2Size);
 
               if (drySynth) {
-                  tsf_set_output(drySynth, TSF_STEREO_UNINTERLEAVED, (int)sr, 0.0f);
+                  tsf_set_output(drySynth, TSF_STEREO_INTERLEAVED, (int)sr, 0.0f);
                   tsf_set_max_voices(drySynth, kMaxVoices);
               }
               if (wetSynth) {
-                  tsf_set_output(wetSynth, TSF_STEREO_UNINTERLEAVED, (int)sr, 0.0f);
+                  tsf_set_output(wetSynth, TSF_STEREO_INTERLEAVED, (int)sr, 0.0f);
                   tsf_set_max_voices(wetSynth, kMaxVoices);
               }
 
@@ -1064,7 +1065,7 @@ jobs:
 
           void SoundFontSynth::prepareLimiterForBlock(int blockSize) {
               maxBlock = std::max(16, blockSize);
-              const int need = maxBlock * 2 + 16;
+              const int need = maxBlock * 2 + 32;
               if (scratchSize < need) {
                   scratch.allocate((size_t)need, true);
                   wetLeft.allocate((size_t)need, true);
@@ -1171,15 +1172,20 @@ jobs:
               std::fill_n(outR, (size_t)numSamples, 0.0f);
 
               if (drySynth) {
-                  float* pair[2] = { outL, outR };
-                  tsf_render_float(drySynth, pair[0], numSamples, 0);
-                  std::copy_n(outL, (size_t)numSamples, outR);
+                  std::fill_n(scratch.get(), (size_t)(numSamples * 2), 0.0f);
+                  tsf_render_float(drySynth, scratch.get(), numSamples, 0);
+                  for (int i = 0; i < numSamples; ++i) {
+                      outL[i] += scratch[i * 2];
+                      outR[i] += scratch[i * 2 + 1];
+                  }
               }
               if (wetSynth) {
-                  std::fill_n(wetLeft.get(), (size_t)numSamples, 0.0f);
-                  std::fill_n(wetRight.get(), (size_t)numSamples, 0.0f);
-                  tsf_render_float(wetSynth, wetLeft.get(), numSamples, 0);
-                  std::copy_n(wetLeft.get(), (size_t)numSamples, wetRight.get());
+                  std::fill_n(scratch.get(), (size_t)(numSamples * 2), 0.0f);
+                  tsf_render_float(wetSynth, scratch.get(), numSamples, 0);
+                  for (int i = 0; i < numSamples; ++i) {
+                      wetLeft[i] = scratch[i * 2];
+                      wetRight[i] = scratch[i * 2 + 1];
+                  }
                   reverb.processStereo(wetLeft.get(), wetRight.get(), numSamples);
                   for (int i = 0; i < numSamples; ++i) {
                       outL[i] += wetLeft[i];
@@ -2084,11 +2090,7 @@ jobs:
                   GIT_SHALLOW TRUE)
               FetchContent_MakeAvailable(juce)
           endif()
-          include(FetchContent)
-          FetchContent_Declare(ixwebsocket
-              GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
-              GIT_TAG v11.4.4)
-          if(WIN32)
+          if(WIN32 OR ANDROID)
               set(USE_TLS OFF CACHE BOOL "" FORCE)
               set(USE_SSL OFF CACHE BOOL "" FORCE)
           else()
@@ -2099,6 +2101,10 @@ jobs:
           set(USE_TEST OFF CACHE BOOL "" FORCE)
           set(USE_WS OFF CACHE BOOL "" FORCE)
           set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+          include(FetchContent)
+          FetchContent_Declare(ixwebsocket
+              GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+              GIT_TAG v11.4.4)
           FetchContent_MakeAvailable(ixwebsocket)
           juce_add_binary_data(BinaryData SOURCES assets/SoundFont.sf2)
           juce_add_gui_app(AILiveBand
@@ -2305,7 +2311,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -B build-win -A x64
+          cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DUSE_MBEDTLS=OFF
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
 
       - name: Upload Windows artifact
@@ -2386,6 +2392,9 @@ jobs:
               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
               -DANDROID_ABI="$abi" \
               -DANDROID_PLATFORM=android-24 \
+              -DUSE_TLS=OFF \
+              -DUSE_SSL=OFF \
+              -DUSE_MBEDTLS=OFF \
               -DCMAKE_BUILD_TYPE=Release
             cmake --build "build-android-$abi" --config Release -j"$(nproc)"
           done
