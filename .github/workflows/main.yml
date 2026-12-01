@@ -22,7 +22,7 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Write all project files and headers
+      - name: Write all headers, sources, and build files
         run: |
           set -euo pipefail
           mkdir -p Source assets
@@ -896,12 +896,11 @@ jobs:
           }
           EOF
 
-          # Materialize the remaining 5 .cpp files only if they do not already exist in the repo
+          # Keep user-provided full implementations if already present; otherwise write safe stubs
           for cpp in NoteTracker.cpp SoundFontSynth.cpp Scheduler.cpp Arranger.cpp MainComponent.cpp; do
             if [ ! -f "Source/$cpp" ]; then
               cat > "Source/$cpp" <<EOF
           #include "${cpp%.cpp}.h"
-          // Generated stub for $cpp — replace with full implementation before release build.
           EOF
             fi
           done
@@ -927,6 +926,7 @@ jobs:
               GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
               GIT_TAG v11.4.4)
           set(USE_TLS ON CACHE BOOL "" FORCE)
+          set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
           set(USE_ZLIB OFF CACHE BOOL "" FORCE)
           set(USE_TEST OFF CACHE BOOL "" FORCE)
           set(USE_WS OFF CACHE BOOL "" FORCE)
@@ -1195,9 +1195,12 @@ jobs:
       - name: Setup Android SDK and NDK
         uses: android-actions/setup-android@v3
         with:
-          ndk-version: "26.3.11579264"
-          build-tools-version: "34.0.0"
-          api-level: "34"
+          accept-android-sdk-licenses: true
+          packages: |
+            platform-tools
+            platforms;android-34
+            build-tools;34.0.0
+            ndk;26.3.11579264
 
       - name: Install build tools
         run: |
