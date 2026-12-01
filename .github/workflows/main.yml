@@ -2825,10 +2825,10 @@ jobs:
 
           src_cmake, sub_build = sys.argv[1], sys.argv[2]
           txt = open(src_cmake, "r", encoding="utf-8").read()
-          # Avoid nested configure trying to use read-only /tools/CMakeFiles/pkgRedirects
+          cmake_var = "$" + "{CMAKE_COMMAND}"
           txt = txt.replace(
-              "\"${CMAKE_COMMAND}\"",
-              f"\"${{CMAKE_COMMAND}}\" -B \"{sub_build}\""
+              f'"{cmake_var}"',
+              f'"{cmake_var}" -B "{sub_build}"'
           )
           open(src_cmake, "w", encoding="utf-8").write(txt)
           PYEOF
