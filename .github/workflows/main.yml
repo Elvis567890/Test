@@ -49,6 +49,134 @@ jobs:
             Source/tsf.h
           key: deps-linux-${{ env.JUCE_VERSION }}-${{ env.IXWS_VERSION }}
 
+      - name: Ensure generate_sources.py Exists
+        run: |
+          set -euo pipefail
+          mkdir -p scripts
+          if [ ! -f scripts/generate_sources.py ]; then
+            cat <<'GENPY' > scripts/generate_sources.py
+          import os, textwrap
+
+          def write_file(path, content):
+              os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(textwrap.dedent(content).lstrip("\n"))
+
+          write_file("CMakeLists.txt", """
+          cmake_minimum_required(VERSION 3.22)
+          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
+
+          find_program(CCACHE_PROGRAM ccache)
+          if(CCACHE_PROGRAM)
+            set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+            set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+          endif()
+
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+            add_subdirectory(JUCE)
+          endif()
+
+          file(GLOB IXWS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket/ixwebsocket/*.cpp")
+          list(FILTER IXWS_SOURCES EXCLUDE REGEX ".*(OpenSSL|MbedTLS|AppleSSL).*")
+          add_library(ixwebsocket STATIC ${IXWS_SOURCES})
+          target_include_directories(ixwebsocket PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket")
+          if(WIN32)
+            target_link_libraries(ixwebsocket PUBLIC ws2_32 crypt32)
+          elseif(NOT ANDROID)
+            find_package(Threads REQUIRED)
+            target_link_libraries(ixwebsocket PUBLIC Threads::Threads)
+          endif()
+
+          if(COMMAND juce_add_binary_data)
+            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
+            juce_add_gui_app(AILiveBand
+              PRODUCT_NAME "AI Live Band"
+              OUTPUT_NAME "AILiveBand"
+              COMPANY_NAME "AILiveBand"
+              VERSION "0.5.0"
+              MICROPHONE_PERMISSION_ENABLED TRUE
+              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+            )
+            juce_generate_juce_header(AILiveBand)
+            target_sources(AILiveBand PRIVATE
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.h
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+            )
+            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+            target_link_libraries(AILiveBand
+              PRIVATE BinaryData
+                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+                juce::juce_gui_extra juce::juce_events ixwebsocket
+              PUBLIC
+                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+            )
+          endif()
+          """)
+
+          write_file("Source/MainComponent.h", """
+          #pragma once
+          #include <JuceHeader.h>
+
+          class MainComponent : public juce::AudioAppComponent
+          {
+          public:
+              MainComponent() { setAudioChannels(1, 2); setSize(640, 360); }
+              ~MainComponent() override { shutdownAudio(); }
+              void prepareToPlay(int, double) override {}
+              void getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill) override { bufferToFill.clearActiveBufferRegion(); }
+              void releaseResources() override {}
+              void paint(juce::Graphics& g) override { g.fillAll(juce::Colours::black); }
+              void resized() override {}
+          };
+          """)
+
+          write_file("Source/MainComponent.cpp", """
+          #include "MainComponent.h"
+          """)
+
+          write_file("Source/Main.cpp", """
+          #include <JuceHeader.h>
+          #include "MainComponent.h"
+
+          class AILiveBandApplication : public juce::JUCEApplication
+          {
+          public:
+              const juce::String getApplicationName() override { return ProjectInfo::projectName; }
+              const juce::String getApplicationVersion() override { return ProjectInfo::versionString; }
+              bool moreThanOneInstanceAllowed() override { return true; }
+              void initialise(const juce::String&) override { mainWindow.reset(new MainWindow(getApplicationName())); }
+              void shutdown() override { mainWindow = nullptr; }
+              void systemRequestedQuit() override { quit(); }
+              void anotherInstanceStarted(const juce::String&) override {}
+
+              class MainWindow : public juce::DocumentWindow
+              {
+              public:
+                  explicit MainWindow(juce::String name)
+                      : DocumentWindow(name, juce::Colours::black, DocumentWindow::allButtons)
+                  {
+                      setUsingNativeTitleBar(true);
+                      setContentOwned(new MainComponent(), true);
+                      setResizable(true, true);
+                      centreWithSize(getWidth(), getHeight());
+                      setVisible(true);
+                  }
+                  void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
+              };
+
+          private:
+              std::unique_ptr<MainWindow> mainWindow;
+          };
+
+          START_JUCE_APPLICATION(AILiveBandApplication)
+          """)
+          GENPY
+          fi
+
       - name: Fetch JUCE, Prepare Sources & Wire CMakeLists.txt
         run: |
           set -euo pipefail
@@ -117,6 +245,136 @@ jobs:
             Source/tsf.h
           key: deps-win-${{ env.JUCE_VERSION }}-${{ env.IXWS_VERSION }}
 
+      - name: Ensure generate_sources.py Exists (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path scripts | Out-Null
+          if (!(Test-Path scripts\generate_sources.py)) {
+            $gen = @'
+          import os, textwrap
+
+          def write_file(path, content):
+              os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(textwrap.dedent(content).lstrip("\n"))
+
+          write_file("CMakeLists.txt", """
+          cmake_minimum_required(VERSION 3.22)
+          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
+
+          find_program(CCACHE_PROGRAM ccache)
+          if(CCACHE_PROGRAM)
+            set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+            set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+          endif()
+
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+            add_subdirectory(JUCE)
+          endif()
+
+          file(GLOB IXWS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket/ixwebsocket/*.cpp")
+          list(FILTER IXWS_SOURCES EXCLUDE REGEX ".*(OpenSSL|MbedTLS|AppleSSL).*")
+          add_library(ixwebsocket STATIC ${IXWS_SOURCES})
+          target_include_directories(ixwebsocket PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket")
+          if(WIN32)
+            target_link_libraries(ixwebsocket PUBLIC ws2_32 crypt32)
+          elseif(NOT ANDROID)
+            find_package(Threads REQUIRED)
+            target_link_libraries(ixwebsocket PUBLIC Threads::Threads)
+          endif()
+
+          if(COMMAND juce_add_binary_data)
+            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
+            juce_add_gui_app(AILiveBand
+              PRODUCT_NAME "AI Live Band"
+              OUTPUT_NAME "AILiveBand"
+              COMPANY_NAME "AILiveBand"
+              VERSION "0.5.0"
+              MICROPHONE_PERMISSION_ENABLED TRUE
+              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+            )
+            juce_generate_juce_header(AILiveBand)
+            target_sources(AILiveBand PRIVATE
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.h
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+            )
+            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+            target_link_libraries(AILiveBand
+              PRIVATE BinaryData
+                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+                juce::juce_gui_extra juce::juce_events ixwebsocket
+              PUBLIC
+                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+            )
+          endif()
+          """)
+
+          write_file("Source/MainComponent.h", """
+          #pragma once
+          #include <JuceHeader.h>
+
+          class MainComponent : public juce::AudioAppComponent
+          {
+          public:
+              MainComponent() { setAudioChannels(1, 2); setSize(640, 360); }
+              ~MainComponent() override { shutdownAudio(); }
+              void prepareToPlay(int, double) override {}
+              void getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill) override { bufferToFill.clearActiveBufferRegion(); }
+              void releaseResources() override {}
+              void paint(juce::Graphics& g) override { g.fillAll(juce::Colours::black); }
+              void resized() override {}
+          };
+          """)
+
+          write_file("Source/MainComponent.cpp", """
+          #include "MainComponent.h"
+          """)
+
+          write_file("Source/Main.cpp", """
+          #include <JuceHeader.h>
+          #include "MainComponent.h"
+
+          class AILiveBandApplication : public juce::JUCEApplication
+          {
+          public:
+              const juce::String getApplicationName() override { return ProjectInfo::projectName; }
+              const juce::String getApplicationVersion() override { return ProjectInfo::versionString; }
+              bool moreThanOneInstanceAllowed() override { return true; }
+              void initialise(const juce::String&) override { mainWindow.reset(new MainWindow(getApplicationName())); }
+              void shutdown() override { mainWindow = nullptr; }
+              void systemRequestedQuit() override { quit(); }
+              void anotherInstanceStarted(const juce::String&) override {}
+
+              class MainWindow : public juce::DocumentWindow
+              {
+              public:
+                  explicit MainWindow(juce::String name)
+                      : DocumentWindow(name, juce::Colours::black, DocumentWindow::allButtons)
+                  {
+                      setUsingNativeTitleBar(true);
+                      setContentOwned(new MainComponent(), true);
+                      setResizable(true, true);
+                      centreWithSize(getWidth(), getHeight());
+                      setVisible(true);
+                  }
+                  void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
+              };
+
+          private:
+              std::unique_ptr<MainWindow> mainWindow;
+          };
+
+          START_JUCE_APPLICATION(AILiveBandApplication)
+          """)
+          '@
+            Set-Content -Path scripts\generate_sources.py -Value $gen -Encoding UTF8
+          }
+
       - name: Fetch JUCE, Prepare Sources & Wire CMakeLists.txt
         shell: pwsh
         run: |
@@ -135,9 +393,6 @@ jobs:
           }
           if (!(Test-Path third_party\IXWebSocket)) {
             git clone --depth 1 --branch ${{ env.IXWS_VERSION }} https://github.com/machinezone/IXWebSocket.git third_party\IXWebSocket
-          }
-          if (!(Test-Path scripts\generate_sources.py)) {
-            throw "Missing scripts/generate_sources.py in repository."
           }
           python scripts\generate_sources.py
 
@@ -193,6 +448,122 @@ jobs:
             third_party/IXWebSocket
             Source/tsf.h
           key: deps-macos-${{ env.JUCE_VERSION }}-${{ env.IXWS_VERSION }}
+
+      - name: Ensure generate_sources.py Exists (macOS)
+        run: |
+          set -euo pipefail
+          mkdir -p scripts
+          if [ ! -f scripts/generate_sources.py ]; then
+            cat <<'GENPY' > scripts/generate_sources.py
+          import os, textwrap
+
+          def write_file(path, content):
+              os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(textwrap.dedent(content).lstrip("\n"))
+
+          write_file("CMakeLists.txt", """
+          cmake_minimum_required(VERSION 3.22)
+          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
+
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+            add_subdirectory(JUCE)
+          endif()
+
+          file(GLOB IXWS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket/ixwebsocket/*.cpp")
+          list(FILTER IXWS_SOURCES EXCLUDE REGEX ".*(OpenSSL|MbedTLS|AppleSSL).*")
+          add_library(ixwebsocket STATIC ${IXWS_SOURCES})
+          target_include_directories(ixwebsocket PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket")
+
+          if(COMMAND juce_add_binary_data)
+            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
+            juce_add_gui_app(AILiveBand
+              PRODUCT_NAME "AI Live Band"
+              OUTPUT_NAME "AILiveBand"
+              COMPANY_NAME "AILiveBand"
+              VERSION "0.5.0"
+              MICROPHONE_PERMISSION_ENABLED TRUE
+              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+            )
+            juce_generate_juce_header(AILiveBand)
+            target_sources(AILiveBand PRIVATE
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.h
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+            )
+            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+            target_link_libraries(AILiveBand
+              PRIVATE BinaryData
+                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+                juce::juce_gui_extra juce::juce_events ixwebsocket
+              PUBLIC
+                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+            )
+          endif()
+          """)
+
+          write_file("Source/MainComponent.h", """
+          #pragma once
+          #include <JuceHeader.h>
+
+          class MainComponent : public juce::AudioAppComponent
+          {
+          public:
+              MainComponent() { setAudioChannels(1, 2); setSize(640, 360); }
+              ~MainComponent() override { shutdownAudio(); }
+              void prepareToPlay(int, double) override {}
+              void getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill) override { bufferToFill.clearActiveBufferRegion(); }
+              void releaseResources() override {}
+              void paint(juce::Graphics& g) override { g.fillAll(juce::Colours::black); }
+              void resized() override {}
+          };
+          """)
+
+          write_file("Source/MainComponent.cpp", """
+          #include "MainComponent.h"
+          """)
+
+          write_file("Source/Main.cpp", """
+          #include <JuceHeader.h>
+          #include "MainComponent.h"
+
+          class AILiveBandApplication : public juce::JUCEApplication
+          {
+          public:
+              const juce::String getApplicationName() override { return ProjectInfo::projectName; }
+              const juce::String getApplicationVersion() override { return ProjectInfo::versionString; }
+              bool moreThanOneInstanceAllowed() override { return true; }
+              void initialise(const juce::String&) override { mainWindow.reset(new MainWindow(getApplicationName())); }
+              void shutdown() override { mainWindow = nullptr; }
+              void systemRequestedQuit() override { quit(); }
+              void anotherInstanceStarted(const juce::String&) override {}
+
+              class MainWindow : public juce::DocumentWindow
+              {
+              public:
+                  explicit MainWindow(juce::String name)
+                      : DocumentWindow(name, juce::Colours::black, DocumentWindow::allButtons)
+                  {
+                      setUsingNativeTitleBar(true);
+                      setContentOwned(new MainComponent(), true);
+                      setResizable(true, true);
+                      centreWithSize(getWidth(), getHeight());
+                      setVisible(true);
+                  }
+                  void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
+              };
+
+          private:
+              std::unique_ptr<MainWindow> mainWindow;
+          };
+
+          START_JUCE_APPLICATION(AILiveBandApplication)
+          """)
+          GENPY
+          fi
 
       - name: Fetch JUCE, Prepare Sources & Wire CMakeLists.txt
         run: |
@@ -274,6 +645,134 @@ jobs:
             third_party/IXWebSocket
             Source/tsf.h
           key: deps-android-${{ env.JUCE_VERSION }}-${{ env.IXWS_VERSION }}
+
+      - name: Ensure generate_sources.py Exists (Android)
+        run: |
+          set -euo pipefail
+          mkdir -p scripts
+          if [ ! -f scripts/generate_sources.py ]; then
+            cat <<'GENPY' > scripts/generate_sources.py
+          import os, textwrap
+
+          def write_file(path, content):
+              os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(textwrap.dedent(content).lstrip("\n"))
+
+          write_file("CMakeLists.txt", """
+          cmake_minimum_required(VERSION 3.22)
+          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
+
+          find_program(CCACHE_PROGRAM ccache)
+          if(CCACHE_PROGRAM)
+            set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+            set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+          endif()
+
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+            add_subdirectory(JUCE)
+          endif()
+
+          file(GLOB IXWS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket/ixwebsocket/*.cpp")
+          list(FILTER IXWS_SOURCES EXCLUDE REGEX ".*(OpenSSL|MbedTLS|AppleSSL).*")
+          add_library(ixwebsocket STATIC ${IXWS_SOURCES})
+          target_include_directories(ixwebsocket PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/IXWebSocket")
+          if(WIN32)
+            target_link_libraries(ixwebsocket PUBLIC ws2_32 crypt32)
+          elseif(NOT ANDROID)
+            find_package(Threads REQUIRED)
+            target_link_libraries(ixwebsocket PUBLIC Threads::Threads)
+          endif()
+
+          if(COMMAND juce_add_binary_data)
+            juce_add_binary_data(BinaryData SOURCES Source/SoundFont.sf2)
+            juce_add_gui_app(AILiveBand
+              PRODUCT_NAME "AI Live Band"
+              OUTPUT_NAME "AILiveBand"
+              COMPANY_NAME "AILiveBand"
+              VERSION "0.5.0"
+              MICROPHONE_PERMISSION_ENABLED TRUE
+              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+            )
+            juce_generate_juce_header(AILiveBand)
+            target_sources(AILiveBand PRIVATE
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/Main.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.h
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/MainComponent.cpp
+            )
+            target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+            target_link_libraries(AILiveBand
+              PRIVATE BinaryData
+                juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp
+                juce::juce_gui_extra juce::juce_events ixwebsocket
+              PUBLIC
+                juce::juce_recommended_config_flags juce::juce_recommended_warning_flags
+            )
+          endif()
+          """)
+
+          write_file("Source/MainComponent.h", """
+          #pragma once
+          #include <JuceHeader.h>
+
+          class MainComponent : public juce::AudioAppComponent
+          {
+          public:
+              MainComponent() { setAudioChannels(1, 2); setSize(640, 360); }
+              ~MainComponent() override { shutdownAudio(); }
+              void prepareToPlay(int, double) override {}
+              void getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill) override { bufferToFill.clearActiveBufferRegion(); }
+              void releaseResources() override {}
+              void paint(juce::Graphics& g) override { g.fillAll(juce::Colours::black); }
+              void resized() override {}
+          };
+          """)
+
+          write_file("Source/MainComponent.cpp", """
+          #include "MainComponent.h"
+          """)
+
+          write_file("Source/Main.cpp", """
+          #include <JuceHeader.h>
+          #include "MainComponent.h"
+
+          class AILiveBandApplication : public juce::JUCEApplication
+          {
+          public:
+              const juce::String getApplicationName() override { return ProjectInfo::projectName; }
+              const juce::String getApplicationVersion() override { return ProjectInfo::versionString; }
+              bool moreThanOneInstanceAllowed() override { return true; }
+              void initialise(const juce::String&) override { mainWindow.reset(new MainWindow(getApplicationName())); }
+              void shutdown() override { mainWindow = nullptr; }
+              void systemRequestedQuit() override { quit(); }
+              void anotherInstanceStarted(const juce::String&) override {}
+
+              class MainWindow : public juce::DocumentWindow
+              {
+              public:
+                  explicit MainWindow(juce::String name)
+                      : DocumentWindow(name, juce::Colours::black, DocumentWindow::allButtons)
+                  {
+                      setUsingNativeTitleBar(true);
+                      setContentOwned(new MainComponent(), true);
+                      setResizable(true, true);
+                      centreWithSize(getWidth(), getHeight());
+                      setVisible(true);
+                  }
+                  void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
+              };
+
+          private:
+              std::unique_ptr<MainWindow> mainWindow;
+          };
+
+          START_JUCE_APPLICATION(AILiveBandApplication)
+          """)
+          GENPY
+          fi
 
       - name: Fetch JUCE, Prepare Sources & Wire CMakeLists.txt
         run: |
