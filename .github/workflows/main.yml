@@ -2817,37 +2817,38 @@ jobs:
       - name: Build installable APK via Gradle
         run: |
           set -euo pipefail
-          JUCE_SRC="build-android-arm64-v8a/_deps/juce-src"
-          SUB_BUILD="$PWD/juceaide-sub-build"
-          mkdir -p "$SUB_BUILD"
+          JUCE_SRC="$PWD/build-android-arm64-v8a/_deps/juce-src"
+          JUCEAIDE_SRC="$JUCE_SRC/extras/Build/juceaide"
+          SUB_BIN_DIR="$PWD/juceaide-sub-build"
+          mkdir -p "$SUB_BIN_DIR" build-juceaide
 
-          python3 - "$JUCE_SRC/extras/Build/juceaide/CMakeLists.txt" "$SUB_BUILD" <<'PYEOF'
-          import re
+          cat "$JUCEAIDE_SRC/CMakeLists.txt"
+
+          python3 - "$JUCEAIDE_SRC/CMakeLists.txt" "$JUCEAIDE_SRC" "$SUB_BIN_DIR" <<'PYEOF'
           import sys
 
-          cmake_path, sub_build = sys.argv[1], sys.argv[2]
+          cmake_path, src_dir, bin_dir = sys.argv[1], sys.argv[2], sys.argv[3]
           with open(cmake_path, "r", encoding="utf-8") as f:
-              content = f.read()
+              text = f.read()
 
-          # Inject -B <sub_build> into any nested CMAKE_COMMAND invocation that lacks -B
-          pattern = re.compile(r'("\$\{CMAKE_COMMAND\}")(?![^)\n]*\s+-B\b)')
-          updated, count = pattern.subn(rf'\1 "-B" "{sub_build}"', content)
+          # Replace any execute_process invoking CMAKE_COMMAND so it uses a writable -S and -B
+          lines = text.splitlines()
+          out_lines = []
+          for line in lines:
+              if "CMAKE_COMMAND" in line and ("execute_process" in line or "COMMAND" in line):
+                  # Keep any trailing ')' if on the same line
+                  trailing_paren = ")" if line.rstrip().endswith(")") and line.count("(") < line.count(")") else ""
+                  indent = line[:len(line) - len(line.lstrip())]
+                  out_lines.append(f'{indent}COMMAND "${{CMAKE_COMMAND}}" -G Ninja -S "{src_dir}" -B "{bin_dir}"{trailing_paren}')
+              else:
+                  out_lines.append(line)
 
-          # Also handle unquoted ${CMAKE_COMMAND} if present
-          if count == 0:
-              pattern_uq = re.compile(r'(\$\{CMAKE_COMMAND\})(?![^)\n]*\s+-B\b)')
-              updated, count = pattern_uq.subn(rf'\1 -B "{sub_build}"', content)
-
+          new_text = "\n".join(out_lines) + "\n"
           with open(cmake_path, "w", encoding="utf-8") as f:
-              f.write(updated)
-
-          print(f"Patched CMAKE_COMMAND occurrences: {count}")
-          for idx, line in enumerate(updated.splitlines(), 1):
-              if "CMAKE_COMMAND" in line or "pkgRedirects" in line:
-                  print(f"  {idx}: {line}")
+              f.write(new_text)
           PYEOF
 
-          cmake -B build-juceaide -G Ninja "$JUCE_SRC/extras/Build/juceaide" -DCMAKE_BUILD_TYPE=Release
+          cmake -S "$JUCEAIDE_SRC" -B build-juceaide -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-juceaide --target juceaide -j"$(nproc)"
 
           JUCEAIDE=$(find build-juceaide -name "juceaide" -type f | head -n 1)
