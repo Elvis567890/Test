@@ -26,10 +26,46 @@ jobs:
       - name: Validate SoundFont and TinySoundFont header
         run: |
           set -euo pipefail
-          test -f assets/SoundFont.sf2
-          python3 tools/verify_sf2.py assets/SoundFont.sf2
+          echo "Checking repository paths for SoundFont, verifier, and tsf.h..."
+          ls -la || true
+          ls -la assets Source tools 2>/dev/null || true
+
+          if [ ! -f assets/SoundFont.sf2 ]; then
+            echo "::error::Missing assets/SoundFont.sf2 in repository."
+            exit 1
+          fi
+
+          SF2_VERIFIER=""
+          if [ -f tools/verify_sf2.py ]; then
+            SF2_VERIFIER="tools/verify_sf2.py"
+          elif [ -f verify_sf2.py ]; then
+            SF2_VERIFIER="verify_sf2.py"
+          else
+            echo "::error::Missing tools/verify_sf2.py (and no verify_sf2.py found)."
+            exit 1
+          fi
+
+          python3 "$SF2_VERIFIER" assets/SoundFont.sf2
+
+          TSF_HEADER=""
+          if [ -f Source/tsf.h ]; then
+            TSF_HEADER="Source/tsf.h"
+          elif [ -f tsf.h ]; then
+            echo "::warning::Found tsf.h at repository root instead of Source/tsf.h"
+            TSF_HEADER="tsf.h"
+          else
+            echo "::error::Missing Source/tsf.h in repository."
+            exit 1
+          fi
+
+          if ! grep -q "TSF_IMPLEMENTATION" "$TSF_HEADER"; then
+            echo "::error::TSF_IMPLEMENTATION not found in $TSF_HEADER."
+            exit 1
+          fi
+
           test -f Source/tsf.h
           grep -q "TSF_IMPLEMENTATION" Source/tsf.h
+          echo "SoundFont and TinySoundFont header validation succeeded."
 
   server-and-contract-smoke:
     needs: validate-soundfont
