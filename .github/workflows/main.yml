@@ -1324,7 +1324,7 @@ jobs:
               "-DCMAKE_MAKE_PROGRAM=${NINJA_BIN}" \
               "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_RESOLVED}/build/cmake/android.toolchain.cmake" \
               "-DANDROID_ABI=${ABI}" \
-              "-DANDROID_PLATFORM=android-24" && \
+              "-DANDROID_PLATFORM=android-29" && \
               cmake --build "${BUILD_DIR}" --parallel; then
               echo "Built ${ABI} with Ninja."
             else
@@ -1333,7 +1333,7 @@ jobs:
               cmake -B "${BUILD_DIR}" -G "Unix Makefiles" \
                 "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_RESOLVED}/build/cmake/android.toolchain.cmake" \
                 "-DANDROID_ABI=${ABI}" \
-                "-DANDROID_PLATFORM=android-24"
+                "-DANDROID_PLATFORM=android-29"
               cmake --build "${BUILD_DIR}" --parallel
             fi
 
@@ -1357,7 +1357,7 @@ jobs:
               package="com.ailiveband.app"
               android:versionCode="5"
               android:versionName="0.5.0">
-              <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+              <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <application
