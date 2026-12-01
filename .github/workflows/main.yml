@@ -1742,7 +1742,7 @@ jobs:
               std::atomic<float> rttMs { 0.0f };
               mutable juce::CriticalSection statusLock;
               juce::String statusDetail { "idle" };
-              juce::CriticalSection plansLock;
+              mutable juce::CriticalSection plansLock;
               std::vector<std::shared_ptr<PlanPayload>> pendingPlans;
           };
           EOF
