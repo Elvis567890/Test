@@ -789,13 +789,35 @@ jobs:
           test -f scripts/generate_sources.py
           python3 scripts/generate_sources.py
 
+      - name: Guard Android API 29 Font Matcher Call for Older Targets
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          target = Path("JUCE/modules/juce_graphics/native/juce_Fonts_android.cpp")
+          if not target.exists():
+              raise SystemExit(f"Missing {target}")
+
+          src = target.read_text(encoding="utf-8")
+          guard_open = "#if __ANDROID_API__ >= 29\n"
+          guard_close = "\n#endif\n"
+
+          if "matchWithAFontMatcher (text, language);" in src and guard_open not in src:
+              src = src.replace(
+                  "matchWithAFontMatcher (text, language);",
+                  f"{guard_open}                return matchWithAFontMatcher (text, language);\n#else\n                return {{}};\n{guard_close}",
+              )
+              target.write_text(src, encoding="utf-8")
+          PY
+
       - name: Configure and Build Android arm64-v8a Release
         run: |
           set -euo pipefail
           cmake -B build-android -G Ninja \
             "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_RESOLVED}/build/cmake/android.toolchain.cmake" \
             "-DANDROID_ABI=arm64-v8a" \
-            "-DANDROID_PLATFORM=android-29" \
+            "-DANDROID_PLATFORM=android-26" \
             "-DCMAKE_BUILD_TYPE=Release"
           cmake --build build-android --parallel
 
