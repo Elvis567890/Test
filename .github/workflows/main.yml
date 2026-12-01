@@ -1,4 +1,5 @@
-name:build fuck
+name: Bootstrap Source Files (RUN ONCE)
+
 on:
   workflow_dispatch:
     inputs:
