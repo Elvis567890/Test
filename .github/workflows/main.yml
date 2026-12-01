@@ -2819,33 +2819,33 @@ jobs:
           set -euo pipefail
           JUCE_SRC="$PWD/build-android-arm64-v8a/_deps/juce-src"
           JUCEAIDE_SRC="$JUCE_SRC/extras/Build/juceaide"
-          SUB_BIN_DIR="$PWD/juceaide-sub-build"
+          SUB_BIN_DIR="$RUNNER_TEMP/juceaide-sub-build"
           mkdir -p "$SUB_BIN_DIR" build-juceaide
 
-          cat "$JUCEAIDE_SRC/CMakeLists.txt"
-
-          python3 - "$JUCEAIDE_SRC/CMakeLists.txt" "$JUCEAIDE_SRC" "$SUB_BIN_DIR" <<'PYEOF'
+          python3 - "$JUCEAIDE_SRC/CMakeLists.txt" "$SUB_BIN_DIR" <<'PYEOF'
           import sys
 
-          cmake_path, src_dir, bin_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+          cmake_path, bin_dir = sys.argv[1], sys.argv[2]
+          cmake_ref = "$" + "{CMAKE_COMMAND}"
+
           with open(cmake_path, "r", encoding="utf-8") as f:
-              text = f.read()
+              lines = f.read().splitlines()
 
-          # Replace any execute_process invoking CMAKE_COMMAND so it uses a writable -S and -B
-          lines = text.splitlines()
-          out_lines = []
+          out = []
           for line in lines:
-              if "CMAKE_COMMAND" in line and ("execute_process" in line or "COMMAND" in line):
-                  # Keep any trailing ')' if on the same line
-                  trailing_paren = ")" if line.rstrip().endswith(")") and line.count("(") < line.count(")") else ""
-                  indent = line[:len(line) - len(line.lstrip())]
-                  out_lines.append(f'{indent}COMMAND "${{CMAKE_COMMAND}}" -G Ninja -S "{src_dir}" -B "{bin_dir}"{trailing_paren}')
+              if cmake_ref in line and " -B " not in line:
+                  # Append -B <bin_dir> before any closing ')' on the same line
+                  stripped = line.rstrip()
+                  if stripped.endswith(")"):
+                      body = stripped[:-1].rstrip()
+                      out.append(f'{body} "-B" "{bin_dir}")')
+                  else:
+                      out.append(f'{stripped} "-B" "{bin_dir}"')
               else:
-                  out_lines.append(line)
+                  out.append(line)
 
-          new_text = "\n".join(out_lines) + "\n"
           with open(cmake_path, "w", encoding="utf-8") as f:
-              f.write(new_text)
+              f.write("\n".join(out) + "\n")
           PYEOF
 
           cmake -S "$JUCEAIDE_SRC" -B build-juceaide -G Ninja -DCMAKE_BUILD_TYPE=Release
