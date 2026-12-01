@@ -417,11 +417,16 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install Android NDK, Platform & Build Tools
+      - name: Install Android NDK, Platform & Host Build Tools
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ninja-build make ccache zip
+          sudo apt-get install -y \
+            libasound2-dev libjack-jackd2-dev libfreetype6-dev libfontconfig1-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
+            libxinerama-dev libxrandr-dev libxrender-dev \
+            libgl1-mesa-dev libglu1-mesa-dev mesa-common-dev \
+            ninja-build make g++ ccache zip
 
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           export ANDROID_SDK_ROOT="$SDK_ROOT"
@@ -461,6 +466,16 @@ jobs:
         with:
           key: android-universal-juce-${{ env.JUCE_VERSION }}
 
+      - name: Build Host juceaide Tool Once
+        run: |
+          set -euo pipefail
+          cmake -B build-host-juceaide -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-host-juceaide --target juceaide --parallel
+
+          JUCEAIDE_BIN=$(find build-host-juceaide -maxdepth 6 -type f -name "juceaide" -executable | head -n 1)
+          test -n "$JUCEAIDE_BIN"
+          echo "JUCEAIDE_BIN=${JUCEAIDE_BIN}" >> "$GITHUB_ENV"
+
       - name: Build Android Native Libraries Across ABIs
         run: |
           set -euo pipefail
@@ -472,8 +487,9 @@ jobs:
               -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
               -DANDROID_ABI="${ABI}" \
               -DANDROID_PLATFORM="${ANDROID_PLATFORM}" \
-              -DCMAKE_BUILD_TYPE=Release
-            cmake --build "${BUILD_DIR}" --parallel
+              -DCMAKE_BUILD_TYPE=Release \
+              -DJUCE_JUCEAIDE_PATH="${JUCEAIDE_BIN}"
+            cmake --build "${BUILD_DIR}" --parallel --verbose
 
             SO_FILE=$(find "${BUILD_DIR}" -maxdepth 6 -name "libAILiveBand.so" | head -n 1)
             test -n "$SO_FILE"
@@ -509,7 +525,6 @@ jobs:
           with open(path, "r", encoding="utf-8") as f:
               src = f.read()
 
-          # Ensure universal APK splits are disabled while keeping ABI filters broad
           src = re.sub(r"(splits\s*\{[\s\S]*?abi\s*\{[\s\S]*?)enable\s+true", r"\1enable false", src, count=1)
           if "abiFilters" not in src:
               src = re.sub(
