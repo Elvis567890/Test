@@ -2866,24 +2866,25 @@ jobs:
           import os
           import sys
 
-          cmake_path, ixws_src = sys.argv[1], os.path.abspath(sys.argv[2])
+          cmake_path, ixws_src = sys.argv[1], os.path.abspath(sys.argv[2]).replace("\\", "/")
           with open(cmake_path, "r", encoding="utf-8") as f:
               content = f.read()
 
-          snippet = f"""
-          set(IXWS_SRC "{ixws_src}")
-          set(IXWS_BUILD_DIR "{{CMAKE_CURRENT_BINARY_DIR}}/ixws_build")
-          set(USE_TLS OFF CACHE BOOL "" FORCE)
-          set(USE_SSL OFF CACHE BOOL "" FORCE)
-          set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
-          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
-          set(USE_TEST OFF CACHE BOOL "" FORCE)
-          set(USE_WS OFF CACHE BOOL "" FORCE)
-          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-          add_subdirectory("${{IXWS_SRC}}" "${{IXWS_BUILD_DIR}}")
-          target_include_directories(juce_jni PRIVATE "${{IXWS_SRC}}")
-          target_link_libraries(juce_jni PRIVATE ixwebsocket)
-          """
+          D = "$"
+          snippet = "\n".join([
+              f'set(IXWS_SRC "{ixws_src}")',
+              f'set(IXWS_BUILD_DIR "{D}{{CMAKE_CURRENT_BINARY_DIR}}/ixws_build")',
+              'set(USE_TLS OFF CACHE BOOL "" FORCE)',
+              'set(USE_SSL OFF CACHE BOOL "" FORCE)',
+              'set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)',
+              'set(USE_ZLIB OFF CACHE BOOL "" FORCE)',
+              'set(USE_TEST OFF CACHE BOOL "" FORCE)',
+              'set(USE_WS OFF CACHE BOOL "" FORCE)',
+              'set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)',
+              f'add_subdirectory("{D}{{IXWS_SRC}}" "{D}{{IXWS_BUILD_DIR}}")',
+              f'target_include_directories(juce_jni PRIVATE "{D}{{IXWS_SRC}}")',
+              'target_link_libraries(juce_jni PRIVATE ixwebsocket)',
+          ]) + "\n"
 
           marker = "target_link_libraries(juce_jni"
           idx = content.find(marker)
