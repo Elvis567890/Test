@@ -2822,30 +2822,20 @@ jobs:
           SUB_BIN_DIR="$RUNNER_TEMP/juceaide-sub-build"
           mkdir -p "$SUB_BIN_DIR" build-juceaide
 
+          nl -ba "$JUCEAIDE_SRC/CMakeLists.txt"
+
           python3 - "$JUCEAIDE_SRC/CMakeLists.txt" "$SUB_BIN_DIR" <<'PYEOF'
           import sys
 
           cmake_path, bin_dir = sys.argv[1], sys.argv[2]
-          cmake_ref = "$" + "{CMAKE_COMMAND}"
-
           with open(cmake_path, "r", encoding="utf-8") as f:
-              lines = f.read().splitlines()
+              text = f.read()
 
-          out = []
-          for line in lines:
-              if cmake_ref in line and " -B " not in line:
-                  # Append -B <bin_dir> before any closing ')' on the same line
-                  stripped = line.rstrip()
-                  if stripped.endswith(")"):
-                      body = stripped[:-1].rstrip()
-                      out.append(f'{body} "-B" "{bin_dir}")')
-                  else:
-                      out.append(f'{stripped} "-B" "{bin_dir}"')
-              else:
-                  out.append(line)
+          # Ensure /tools is never used as a sub-build or pkgRedirects directory
+          text = text.replace('"/tools"', f'"{bin_dir}"').replace(" /tools", f' "{bin_dir}"')
 
           with open(cmake_path, "w", encoding="utf-8") as f:
-              f.write("\n".join(out) + "\n")
+              f.write(text)
           PYEOF
 
           cmake -S "$JUCEAIDE_SRC" -B build-juceaide -G Ninja -DCMAKE_BUILD_TYPE=Release
