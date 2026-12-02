@@ -34,8 +34,8 @@ jobs:
 
           class AppConfig {
           public:
-              static juce::String serverUrl()      { return load().getValue("serverUrl", "wss://your-server.example.com/ws/session"); }
-              static juce::String accessToken()    { return load().getValue("accessToken", ""); }
+              static juce::String serverUrl()      { return load().getValue("serverUrl", "ws://13.140.90.83:8765"); }
+              static juce::String accessToken()    { return load().getValue("accessToken", "ai-live-band-2024"); }
               static bool consentGiven()           { return load().getBoolValue("consent", false); }
               static bool contributeToTraining()   { return load().getBoolValue("contributeToTraining", false); }
               static int  retentionDays()          { return (int)load().getIntValue("retentionDays", 7); }
@@ -598,6 +598,7 @@ jobs:
 
               void timerCallback() override;
               void startAudio();
+              void launchAudioSession(bool enableMicInput);
               void stopAudio();
               void showAudioSettings();
               void sendState(bool phraseEnd);
@@ -642,6 +643,7 @@ jobs:
               std::atomic<float> micThresholdSetting { kDefaultMicThreshold };
               std::atomic<bool> speakerModeOn { false };
               std::atomic<bool> audioSessionActive { false };
+              std::atomic<bool> requestingMicPermission { false };
               std::atomic<double> currentSampleRate { 44100.0 };
               std::atomic<double> detectorSampleRate { 44100.0 };
               std::atomic<int> currentBufferSize { 512 };
@@ -1895,6 +1897,16 @@ jobs:
           #include "Arranger.h"
           #include "Config.h"
 
+          namespace {
+          juce::String buildDialUrl(const juce::String& baseUrl, const juce::String& token) {
+              juce::String url = baseUrl.trim();
+              if (url.isEmpty() || token.trim().isEmpty()) return url;
+              if (url.contains("token=")) return url;
+              const juce::String sep = url.contains("?") ? "&" : "?";
+              return url + sep + "token=" + juce::URL::addEscapeChars(token.trim(), false);
+          }
+          } // namespace
+
           Arranger::Arranger() {
               ix::initNetSystem();
           }
@@ -1906,8 +1918,8 @@ jobs:
 
           void Arranger::start() {
               stop();
-              const juce::String url = AppConfig::serverUrl().trim();
-              if (url.isEmpty()) {
+              const juce::String baseUrl = AppConfig::serverUrl().trim();
+              if (baseUrl.isEmpty()) {
                   setStatusDetail("no server URL");
                   connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
                   return;
@@ -1916,11 +1928,13 @@ jobs:
               connectionState.store(ConnectionState::Connecting, std::memory_order_release);
               setStatusDetail("connecting");
 
+              const juce::String token = AppConfig::accessToken().trim();
+              const juce::String dialUrl = buildDialUrl(baseUrl, token);
+
               webSocket = std::make_unique<ix::WebSocket>();
-              webSocket->setUrl(url.toStdString());
+              webSocket->setUrl(dialUrl.toStdString());
 
               ix::WebSocketHttpHeaders headers;
-              const juce::String token = AppConfig::accessToken().trim();
               if (token.isNotEmpty()) {
                   headers["Authorization"] = ("Bearer " + token).toStdString();
               }
@@ -2077,6 +2091,7 @@ jobs:
               styleComboBox.addItem("Pop / Rock", 2);
               styleComboBox.addItem("Jazz / Soul", 3);
               styleComboBox.addItem("Acoustic Ballad", 4);
+              styleComboBox.addItem("Gospel", 5);
               styleComboBox.setSelectedId(1, juce::dontSendNotification);
 
               tempoSlider.setRange(40.0, 240.0, 1.0);
@@ -2324,15 +2339,52 @@ jobs:
           }
 
           void MainComponent::startAudio() {
+              if (audioSessionActive.load(std::memory_order_acquire) || requestingMicPermission.load(std::memory_order_acquire))
+                  return;
+
+              if (juce::RuntimePermissions::isRequired(juce::RuntimePermissions::recordAudio)) {
+                  if (!juce::RuntimePermissions::isGranted(juce::RuntimePermissions::recordAudio)) {
+                      requestingMicPermission.store(true, std::memory_order_release);
+                      startButton.setEnabled(false);
+                      stateLabel.setText("Status: requesting mic permission...", juce::dontSendNotification);
+
+                      juce::Component::SafePointer<MainComponent> self(this);
+                      juce::RuntimePermissions::request(
+                          juce::RuntimePermissions::recordAudio,
+                          [self](bool granted) {
+                              if (self == nullptr) return;
+                              self->requestingMicPermission.store(false, std::memory_order_release);
+                              self->startButton.setEnabled(true);
+                              self->launchAudioSession(granted);
+                          });
+                      return;
+                  }
+              }
+
+              launchAudioSession(true);
+          }
+
+          void MainComponent::launchAudioSession(bool enableMicInput) {
               if (audioSessionActive.load(std::memory_order_acquire)) return;
-              auto err = deviceManager.initialiseWithDefaultDevices(1, 2);
+
+              const int desiredInputs = enableMicInput ? 1 : 0;
+              auto err = deviceManager.initialise(desiredInputs, 2, nullptr, true);
+              if (err.isNotEmpty() && desiredInputs > 0) {
+                  err = deviceManager.initialise(0, 2, nullptr, true);
+                  enableMicInput = false;
+              }
+
               if (err.isNotEmpty()) {
                   stateLabel.setText("Audio err: " + err, juce::dontSendNotification);
                   return;
               }
+
               deviceManager.addAudioCallback(this);
               audioSessionActive.store(true, std::memory_order_release);
               startButton.setButtonText("Stop");
+              if (!enableMicInput) {
+                  stateLabel.setText("Status: mic denied (output only)", juce::dontSendNotification);
+              }
               scheduler.start();
           }
 
@@ -2364,6 +2416,7 @@ jobs:
               root->setProperty("beat", scheduler.getBeatPosition());
               root->setProperty("tempo", scheduler.getTempo());
               root->setProperty("chord", chordInference.getChord());
+              root->setProperty("style", styleComboBox.getText());
               root->setProperty("phraseEnd", phraseEnd);
 
               juce::Array<juce::var> notesArr;
@@ -2937,10 +2990,8 @@ jobs:
           test -n "$APK_PATH"
           cp "$APK_PATH" "apk-dist/AILiveBand-debug.apk"
 
-      - name: Upload Android APK and ABI artifacts
+      - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: AILiveBand-android-apk
-          path: |
-            apk-dist/AILiveBand-debug.apk
-            build-android-*/
+          path: apk-dist/AILiveBand-debug.apk
