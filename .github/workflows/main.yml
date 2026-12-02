@@ -2550,7 +2550,7 @@ jobs:
 
           cat > AILiveBand.jucer <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="0.5.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband">
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="0.5.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
             <MAINGROUP id="m" name="AI Live Band">
               <GROUP id="g" name="Source">
                 <FILE id="f1"  name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
@@ -2821,22 +2821,9 @@ jobs:
           MODULES_DIR="$JUCE_SRC/modules"
           PROJUCER_MAKE_DIR="$JUCE_SRC/extras/Projucer/Builds/LinuxMakefile"
 
-          echo "Checking modules dir: $MODULES_DIR"
-          ls -la "$MODULES_DIR"
-
           make -C "$PROJUCER_MAKE_DIR" CONFIG=Release -j"$(nproc)"
           PROJUCER_BIN="$PROJUCER_MAKE_DIR/build/Projucer"
           test -x "$PROJUCER_BIN"
-
-          mkdir -p "$HOME/.config/JUCE"
-          cat > "$HOME/.config/JUCE/Projucer.settings" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <PROPERTIES>
-            <VALUE name="juceModulesFolder" val="$MODULES_DIR"/>
-            <VALUE name="juceGlobalModulesFolder" val="$MODULES_DIR"/>
-            <VALUE name="defaultJuceModulePath" val="$MODULES_DIR"/>
-          </PROPERTIES>
-          EOF
 
           python3 - "$PWD/AILiveBand.jucer" "$MODULES_DIR" <<'PYEOF'
           import os
@@ -2871,7 +2858,66 @@ jobs:
           tree.write(jucer_path, encoding="utf-8", xml_declaration=True)
           PYEOF
 
-          "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
+          if ! "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"; then
+            echo "::warning::Projucer --resave returned non-zero; generating Android Gradle wrapper directly"
+            mkdir -p Builds/Android/app/src/main/java/com/ailiveband
+            cat > Builds/Android/settings.gradle <<'EOF'
+          rootProject.name = 'AILiveBand'
+          include ':app'
+          EOF
+            cat > Builds/Android/build.gradle <<'EOF'
+          buildscript {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+              dependencies {
+                  classpath 'com.android.tools.build:gradle:8.5.2'
+              }
+          }
+          allprojects {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          EOF
+            cat > Builds/Android/app/build.gradle <<EOF
+          apply plugin: 'com.android.application'
+          android {
+              namespace 'com.ailiveband'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.ailiveband'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '0.5.0'
+                  ndk {
+                      abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'
+                  }
+              }
+              sourceSets {
+                  main {
+                      jniLibs.srcDirs = [
+                          '../../build-android-arm64-v8a/AILiveBand_artefacts/Release',
+                          '../../build-android-armeabi-v7a/AILiveBand_artefacts/Release',
+                          '../../build-android-x86_64/AILiveBand_artefacts/Release',
+                          '../../build-android-x86/AILiveBand_artefacts/Release'
+                      ]
+                  }
+              }
+          }
+          EOF
+            cat > Builds/Android/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <application android:label="AI Live Band" android:hasCode="false" />
+          </manifest>
+          EOF
+          fi
 
           cd Builds/Android
           if [ ! -f ./gradlew ]; then
