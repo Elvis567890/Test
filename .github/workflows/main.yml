@@ -2848,15 +2848,21 @@ jobs:
                       module_ids.append(mid)
                   m.set("useGlobalPath", "0")
 
-          existing_paths = root.find("MODULEPATHS")
-          if existing_paths is not None:
-              root.remove(existing_paths)
+          stray_paths = root.find("MODULEPATHS")
+          if stray_paths is not None:
+              root.remove(stray_paths)
 
-          paths_el = ET.SubElement(root, "MODULEPATHS")
-          for mid in module_ids:
-              p = ET.SubElement(paths_el, "MODULEPATH")
-              p.set("id", mid)
-              p.set("path", rel_modules)
+          export_formats = root.find("EXPORTFORMATS")
+          if export_formats is not None:
+              for exporter in export_formats:
+                  existing_paths = exporter.find("MODULEPATHS")
+                  if existing_paths is not None:
+                      exporter.remove(existing_paths)
+                  paths_el = ET.SubElement(exporter, "MODULEPATHS")
+                  for mid in module_ids:
+                      p = ET.SubElement(paths_el, "MODULEPATH")
+                      p.set("id", mid)
+                      p.set("path", rel_modules)
 
           tree.write(jucer_path, encoding="utf-8", xml_declaration=True)
           PYEOF
