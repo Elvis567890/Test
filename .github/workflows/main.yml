@@ -2818,18 +2818,13 @@ jobs:
         run: |
           set -euo pipefail
           JUCE_SRC="$PWD/build-android-arm64-v8a/_deps/juce-src"
-          JUCEAIDE_SRC="$JUCE_SRC/extras/Build/juceaide"
-          SUB_BIN_DIR="$RUNNER_TEMP/juceaide-sub-build"
-          mkdir -p "$SUB_BIN_DIR" build-juceaide
+          PROJUCER_MAKE_DIR="$JUCE_SRC/extras/Projucer/Builds/LinuxMakefile"
 
-          cmake -S "$JUCE_SRC" -B build-juceaide -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DJUCE_BUILD_HELPER_TOOLS=ON
-          cmake --build build-juceaide --target juceaide -j"$(nproc)"
+          make -C "$PROJUCER_MAKE_DIR" CONFIG=Release -j"$(nproc)"
+          PROJUCER_BIN="$PROJUCER_MAKE_DIR/build/Projucer"
+          test -x "$PROJUCER_BIN"
 
-          JUCEAIDE=$(find build-juceaide -name "juceaide" -type f | head -n 1)
-          test -n "$JUCEAIDE"
-          "$JUCEAIDE" android AILiveBand.jucer
+          "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
 
           cd Builds/Android
           if [ ! -f ./gradlew ]; then
