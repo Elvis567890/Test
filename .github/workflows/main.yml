@@ -2822,26 +2822,13 @@ jobs:
           SUB_BIN_DIR="$RUNNER_TEMP/juceaide-sub-build"
           mkdir -p "$SUB_BIN_DIR" build-juceaide
 
-          nl -ba "$JUCEAIDE_SRC/CMakeLists.txt"
-
-          python3 - "$JUCEAIDE_SRC/CMakeLists.txt" "$SUB_BIN_DIR" <<'PYEOF'
-          import sys
-
-          cmake_path, bin_dir = sys.argv[1], sys.argv[2]
-          with open(cmake_path, "r", encoding="utf-8") as f:
-              text = f.read()
-
-          # Ensure /tools is never used as a sub-build or pkgRedirects directory
-          text = text.replace('"/tools"', f'"{bin_dir}"').replace(" /tools", f' "{bin_dir}"')
-
-          with open(cmake_path, "w", encoding="utf-8") as f:
-              f.write(text)
-          PYEOF
-
-          cmake -S "$JUCEAIDE_SRC" -B build-juceaide -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S "$JUCE_SRC" -B build-juceaide -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DJUCE_BUILD_HELPER_TOOLS=ON
           cmake --build build-juceaide --target juceaide -j"$(nproc)"
 
           JUCEAIDE=$(find build-juceaide -name "juceaide" -type f | head -n 1)
+          test -n "$JUCEAIDE"
           "$JUCEAIDE" android AILiveBand.jucer
 
           cd Builds/Android
