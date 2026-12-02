@@ -2410,24 +2410,42 @@ jobs:
               if (audioSessionActive.load(std::memory_order_acquire) || requestingMicPermission.load(std::memory_order_acquire))
                   return;
 
-              if (juce::RuntimePermissions::isRequired(juce::RuntimePermissions::recordAudio)) {
-                  if (!juce::RuntimePermissions::isGranted(juce::RuntimePermissions::recordAudio)) {
-                      requestingMicPermission.store(true, std::memory_order_release);
-                      startButton.setEnabled(false);
-                      stateLabel.setText("Status: requesting mic permission...", juce::dontSendNotification);
+             #if JUCE_ANDROID || JUCE_IOS
+              if (!juce::RuntimePermissions::isGranted(juce::RuntimePermissions::recordAudio)) {
+                  requestingMicPermission.store(true, std::memory_order_release);
+                  startButton.setEnabled(false);
+                  stateLabel.setText("Status: requesting mic permission...", juce::dontSendNotification);
 
-                      juce::Component::SafePointer<MainComponent> self(this);
-                      juce::RuntimePermissions::request(
-                          juce::RuntimePermissions::recordAudio,
-                          [self](bool granted) {
-                              if (self == nullptr) return;
-                              self->requestingMicPermission.store(false, std::memory_order_release);
-                              self->startButton.setEnabled(true);
-                              self->launchAudioSession(granted);
-                          });
-                      return;
-                  }
+                  juce::Component::SafePointer<MainComponent> self(this);
+                  juce::RuntimePermissions::request(
+                      juce::RuntimePermissions::recordAudio,
+                      [self](bool granted) {
+                          if (self == nullptr) return;
+                          self->requestingMicPermission.store(false, std::memory_order_release);
+                          self->startButton.setEnabled(true);
+                          self->launchAudioSession(granted);
+                      });
+                  return;
               }
+             #else
+              if (juce::RuntimePermissions::isRequired(juce::RuntimePermissions::recordAudio)
+                  && !juce::RuntimePermissions::isGranted(juce::RuntimePermissions::recordAudio)) {
+                  requestingMicPermission.store(true, std::memory_order_release);
+                  startButton.setEnabled(false);
+                  stateLabel.setText("Status: requesting mic permission...", juce::dontSendNotification);
+
+                  juce::Component::SafePointer<MainComponent> self(this);
+                  juce::RuntimePermissions::request(
+                      juce::RuntimePermissions::recordAudio,
+                      [self](bool granted) {
+                          if (self == nullptr) return;
+                          self->requestingMicPermission.store(false, std::memory_order_release);
+                          self->startButton.setEnabled(true);
+                          self->launchAudioSession(granted);
+                      });
+                  return;
+              }
+             #endif
 
               launchAudioSession(true);
           }
@@ -2991,6 +3009,39 @@ jobs:
 
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
           test -d Builds/Android
+
+          python3 - "$PWD/Builds/Android/app/src/main/AndroidManifest.xml" <<'PYEOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          manifest_path = sys.argv[1]
+          ANDROID_NS = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", ANDROID_NS)
+
+          tree = ET.parse(manifest_path)
+          root = tree.getroot()
+
+          required_perms = [
+              "android.permission.RECORD_AUDIO",
+              "android.permission.INTERNET",
+          ]
+
+          existing = set()
+          for el in root.findall("uses-permission"):
+              name = el.get(f"{{{ANDROID_NS}}}name")
+              if name:
+                  existing.add(name)
+
+          for perm in required_perms:
+              if perm not in existing:
+                  p_el = ET.Element("uses-permission")
+                  p_el.set(f"{{{ANDROID_NS}}}name", perm)
+                  root.insert(0, p_el)
+
+          tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+          PYEOF
+
+          grep -q "RECORD_AUDIO" Builds/Android/app/src/main/AndroidManifest.xml
 
           python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$IXWS_SRC" <<'PYEOF'
           import os
