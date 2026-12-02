@@ -2820,24 +2820,11 @@ jobs:
           JUCE_SRC="$PWD/build-android-arm64-v8a/_deps/juce-src"
           MODULES_DIR="$JUCE_SRC/modules"
           PROJUCER_MAKE_DIR="$JUCE_SRC/extras/Projucer/Builds/LinuxMakefile"
+          IXWS_SRC="$PWD/build-android-arm64-v8a/_deps/ixwebsocket-src"
 
           make -C "$PROJUCER_MAKE_DIR" CONFIG=Release -j"$(nproc)"
           PROJUCER_BIN="$PROJUCER_MAKE_DIR/build/Projucer"
           test -x "$PROJUCER_BIN"
-
-          mkdir -p "$HOME/.config/JUCE"
-          cat > "$HOME/.config/JUCE/Projucer.settings" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <PROPERTIES>
-            <VALUE name="juceModulesFolder" val="$MODULES_DIR"/>
-            <VALUE name="juceGlobalModulesFolder" val="$MODULES_DIR"/>
-            <VALUE name="defaultJuceModulePath" val="$MODULES_DIR"/>
-            <VALUE name="juce_modules_folder" val="$MODULES_DIR"/>
-          </PROPERTIES>
-          EOF
-
-          "$PROJUCER_BIN" --set-global-search-path linux defaultJuceModulePath "$MODULES_DIR" || true
-          "$PROJUCER_BIN" --set-global-search-path linux juceModulesFolder "$MODULES_DIR" || true
 
           python3 - "$PWD/AILiveBand.jucer" "$MODULES_DIR" <<'PYEOF'
           import os
@@ -2874,6 +2861,41 @@ jobs:
 
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
           test -d Builds/Android
+
+          # Wire ixwebsocket into Projucer's generated Android CMakeLists.txt for juce_jni
+          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$IXWS_SRC" <<'PYEOF'
+          import os
+          import sys
+
+          cmake_path, ixws_src = sys.argv[1], os.path.abspath(sys.argv[2])
+          with open(cmake_path, "r", encoding="utf-8") as f:
+              content = f.read()
+
+          snippet = f"""
+          set(IXWS_SRC "{ixws_src}")
+          set(IXWS_BUILD_DIR "${{CMAKE_CURRENT_BINARY_DIR}}/ixws_build")
+          set(USE_TLS OFF CACHE BOOL "" FORCE)
+          set(USE_SSL OFF CACHE BOOL "" FORCE)
+          set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+          set(USE_TEST OFF CACHE BOOL "" FORCE)
+          set(USE_WS OFF CACHE BOOL "" FORCE)
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+          add_subdirectory("${{IXWS_SRC}}" "${{IXWS_BUILD_DIR}}")
+          target_include_directories(juce_jni PRIVATE "${{IXWS_SRC}}")
+          target_link_libraries(juce_jni PRIVATE ixwebsocket)
+          """
+
+          marker = "target_link_libraries(juce_jni"
+          idx = content.find(marker)
+          if idx != -1:
+              content = content[:idx] + snippet + "\n" + content[idx:]
+          else:
+              content = content + "\n" + snippet
+
+          with open(cmake_path, "w", encoding="utf-8") as f:
+              f.write(content)
+          PYEOF
 
           cd Builds/Android
           if [ ! -f ./gradlew ]; then
