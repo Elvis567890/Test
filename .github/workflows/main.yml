@@ -2906,6 +2906,10 @@ jobs:
           PYEOF
 
           cd Builds/Android
+          cat > local.properties <<EOF
+          sdk.dir=${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}
+          EOF
+
           mkdir -p "$HOME/.android"
           if [ ! -f "$HOME/.android/debug.keystore" ]; then
             keytool -genkeypair \
@@ -2922,7 +2926,8 @@ jobs:
             gradle wrapper --gradle-version 8.7
           fi
           chmod +x ./gradlew
-          ./gradlew assembleDebug --no-daemon
+          export GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx4g\ -XX:MaxMetaspaceSize=1g"
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Collect APK for phone installation
         run: |
