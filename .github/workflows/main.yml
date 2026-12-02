@@ -2891,7 +2891,7 @@ jobs:
               'set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)',
               f'add_subdirectory("{D}{{IXWS_SRC}}" "{D}{{IXWS_BUILD_DIR}}")',
               f'target_include_directories(juce_jni PRIVATE "{D}{{IXWS_SRC}}")',
-              'target_link_libraries(juce_jni PRIVATE ixwebsocket)',
+              'target_link_libraries(juce_jni ixwebsocket)',
           ]) + "\n"
 
           marker = "target_link_libraries(juce_jni"
