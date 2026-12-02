@@ -2826,10 +2826,13 @@ jobs:
           test -x "$PROJUCER_BIN"
 
           python3 - "$PWD/AILiveBand.jucer" "$MODULES_DIR" <<'PYEOF'
+          import os
           import sys
           import xml.etree.ElementTree as ET
 
           jucer_path, modules_dir = sys.argv[1], sys.argv[2]
+          rel_modules = os.path.relpath(modules_dir, os.path.dirname(os.path.abspath(jucer_path)))
+
           tree = ET.parse(jucer_path)
           root = tree.getroot()
 
@@ -2850,11 +2853,12 @@ jobs:
           for mid in module_ids:
               p = ET.SubElement(paths_el, "MODULEPATH")
               p.set("id", mid)
-              p.set("path", modules_dir)
+              p.set("path", rel_modules)
 
           tree.write(jucer_path, encoding="utf-8", xml_declaration=True)
           PYEOF
 
+          grep -n "MODULEPATH" "$PWD/AILiveBand.jucer"
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
 
           cd Builds/Android
