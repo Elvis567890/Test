@@ -2581,18 +2581,18 @@ jobs:
               </GROUP>
             </MAINGROUP>
             <MODULES>
-              <MODULE id="juce_core" showAllCode="1" useGlobalPath="1"/>
-              <MODULE id="juce_events" showAllCode="1" useGlobalPath="1"/>
-              <MODULE id="juce_graphics" showAllCode="1" useGlobalPath="1"/>
-              <MODULE id="juce_data_structures" showAllCode="1" useGlobalPath="1"/>
-              <MODULE id="juce_gui_basics" showAllCode="1" useGlobalPath="1"/>
-              <MODULE id="juce_gui_extra" showAllCode="1" useGlobalPath="1"/>
-              <MODULE id="juce_audio_basics" showAllCode="1" useGlobalPath="1"/>
-              <MODULE id="juce_audio_devices" showAllCode="1" useGlobalPath="1"/>
-              <MODULE id="juce_audio_formats" showAllCode="1" useGlobalPath="1"/>
-              <MODULE id="juce_audio_processors" showAllCode="1" useGlobalPath="1"/>
-              <MODULE id="juce_audio_utils" showAllCode="1" useGlobalPath="1"/>
-              <MODULE id="juce_dsp" showAllCode="1" useGlobalPath="1"/>
+              <MODULE id="juce_core" showAllCode="1" useGlobalPath="0"/>
+              <MODULE id="juce_events" showAllCode="1" useGlobalPath="0"/>
+              <MODULE id="juce_graphics" showAllCode="1" useGlobalPath="0"/>
+              <MODULE id="juce_data_structures" showAllCode="1" useGlobalPath="0"/>
+              <MODULE id="juce_gui_basics" showAllCode="1" useGlobalPath="0"/>
+              <MODULE id="juce_gui_extra" showAllCode="1" useGlobalPath="0"/>
+              <MODULE id="juce_audio_basics" showAllCode="1" useGlobalPath="0"/>
+              <MODULE id="juce_audio_devices" showAllCode="1" useGlobalPath="0"/>
+              <MODULE id="juce_audio_formats" showAllCode="1" useGlobalPath="0"/>
+              <MODULE id="juce_audio_processors" showAllCode="1" useGlobalPath="0"/>
+              <MODULE id="juce_audio_utils" showAllCode="1" useGlobalPath="0"/>
+              <MODULE id="juce_dsp" showAllCode="1" useGlobalPath="0"/>
             </MODULES>
             <JUCEOPTIONS JUCE_WEB_BROWSER="0" JUCE_USE_CURL="0"/>
             <EXPORTFORMATS>
@@ -2825,14 +2825,16 @@ jobs:
           make -C "$PROJUCER_MAKE_DIR" CONFIG=Release -j"$(nproc)"
           PROJUCER_BIN="$PROJUCER_MAKE_DIR/build/Projucer"
           test -x "$PROJUCER_BIN"
+          test -d "$MODULES_DIR/juce_core"
 
           python3 - "$PWD/AILiveBand.jucer" "$MODULES_DIR" <<'PYEOF'
           import os
           import sys
           import xml.etree.ElementTree as ET
 
-          jucer_path, modules_dir = sys.argv[1], sys.argv[2]
-          rel_modules = os.path.relpath(modules_dir, os.path.dirname(os.path.abspath(jucer_path)))
+          jucer_path, modules_dir = sys.argv[1], os.path.abspath(sys.argv[2])
+          jucer_dir = os.path.dirname(os.path.abspath(jucer_path))
+          rel_modules = os.path.relpath(modules_dir, jucer_dir).replace("\\", "/")
 
           tree = ET.parse(jucer_path)
           root = tree.getroot()
