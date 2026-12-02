@@ -2862,7 +2862,6 @@ jobs:
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
           test -d Builds/Android
 
-          # Wire ixwebsocket into Projucer's generated Android CMakeLists.txt for juce_jni
           python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$IXWS_SRC" <<'PYEOF'
           import os
           import sys
