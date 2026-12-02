@@ -2152,41 +2152,85 @@ jobs:
           }
 
           void MainComponent::resized() {
-              auto area = getLocalBounds().reduced(12);
-              auto topRow = area.removeFromTop(36);
-              startButton.setBounds(topRow.removeFromLeft(90).reduced(2));
-              settingsButton.setBounds(topRow.removeFromLeft(80).reduced(2));
-              speakerModeToggle.setBounds(topRow.removeFromLeft(130).reduced(2));
-              followTempoToggle.setBounds(topRow.removeFromLeft(160).reduced(2));
-              styleTitleLabel.setBounds(topRow.removeFromLeft(45).reduced(2));
-              styleComboBox.setBounds(topRow.removeFromLeft(150).reduced(2));
+              auto area = getLocalBounds().reduced(8);
+              const bool narrow = area.getWidth() < 650;
 
-              auto infoRow = area.removeFromTop(28);
-              noteLabel.setBounds(infoRow.removeFromLeft(120));
-              chordLabel.setBounds(infoRow.removeFromLeft(130));
-              keyLabel.setBounds(infoRow.removeFromLeft(120));
-              tempoLabel.setBounds(infoRow.removeFromLeft(150));
-              rttLabel.setBounds(infoRow.removeFromLeft(110));
-              latencyLabel.setBounds(infoRow.removeFromLeft(130));
+              if (!narrow) {
+                  auto topRow = area.removeFromTop(36);
+                  startButton.setBounds(topRow.removeFromLeft(90).reduced(2));
+                  settingsButton.setBounds(topRow.removeFromLeft(80).reduced(2));
+                  speakerModeToggle.setBounds(topRow.removeFromLeft(130).reduced(2));
+                  followTempoToggle.setBounds(topRow.removeFromLeft(160).reduced(2));
+                  styleTitleLabel.setBounds(topRow.removeFromLeft(45).reduced(2));
+                  styleComboBox.setBounds(topRow.removeFromLeft(150).reduced(2));
 
-              auto meterRow = area.removeFromTop(28);
-              micLevelMeter.setBounds(meterRow.removeFromLeft(220).reduced(2));
-              micSensitivityLabel.setBounds(meterRow.removeFromLeft(70).reduced(2));
-              micSensitivitySlider.setBounds(meterRow.removeFromLeft(160).reduced(2));
-              tempoSlider.setBounds(meterRow.removeFromLeft(180).reduced(2));
+                  auto infoRow = area.removeFromTop(28);
+                  noteLabel.setBounds(infoRow.removeFromLeft(120));
+                  chordLabel.setBounds(infoRow.removeFromLeft(130));
+                  keyLabel.setBounds(infoRow.removeFromLeft(120));
+                  tempoLabel.setBounds(infoRow.removeFromLeft(150));
+                  rttLabel.setBounds(infoRow.removeFromLeft(110));
+                  latencyLabel.setBounds(infoRow.removeFromLeft(130));
 
-              stateLabel.setBounds(area.removeFromTop(24));
-              speakerHintLabel.setBounds(area.removeFromTop(22));
-              instrumentsLabel.setBounds(area.removeFromTop(22));
+                  auto meterRow = area.removeFromTop(28);
+                  micLevelMeter.setBounds(meterRow.removeFromLeft(220).reduced(2));
+                  micSensitivityLabel.setBounds(meterRow.removeFromLeft(70).reduced(2));
+                  micSensitivitySlider.setBounds(meterRow.removeFromLeft(160).reduced(2));
+                  tempoSlider.setBounds(meterRow.removeFromLeft(180).reduced(2));
+              } else {
+                  const int w = area.getWidth();
 
-              const int cols = 8;
-              const int colW = std::max(60, area.getWidth() / cols);
-              const int rowH = std::max(90, area.getHeight() / 2);
+                  auto topRow1 = area.removeFromTop(36);
+                  startButton.setBounds(topRow1.removeFromLeft(84).reduced(2));
+                  settingsButton.setBounds(topRow1.removeFromLeft(76).reduced(2));
+                  speakerModeToggle.setBounds(topRow1.reduced(2));
+
+                  auto topRow2 = area.removeFromTop(36);
+                  followTempoToggle.setBounds(topRow2.removeFromLeft(std::min(170, w / 2)).reduced(2));
+                  styleTitleLabel.setBounds(topRow2.removeFromLeft(44).reduced(2));
+                  styleComboBox.setBounds(topRow2.reduced(2));
+
+                  auto infoRow1 = area.removeFromTop(24);
+                  const int thirdW = w / 3;
+                  noteLabel.setBounds(infoRow1.removeFromLeft(thirdW));
+                  chordLabel.setBounds(infoRow1.removeFromLeft(thirdW));
+                  keyLabel.setBounds(infoRow1);
+
+                  auto infoRow2 = area.removeFromTop(24);
+                  tempoLabel.setBounds(infoRow2.removeFromLeft(thirdW));
+                  rttLabel.setBounds(infoRow2.removeFromLeft(thirdW));
+                  latencyLabel.setBounds(infoRow2);
+
+                  auto meterRow = area.removeFromTop(30);
+                  micLevelMeter.setBounds(meterRow.reduced(2));
+
+                  auto gateRow = area.removeFromTop(30);
+                  micSensitivityLabel.setBounds(gateRow.removeFromLeft(68).reduced(2));
+                  micSensitivitySlider.setBounds(gateRow.reduced(2));
+
+                  auto tempoRow = area.removeFromTop(30);
+                  tempoSlider.setBounds(tempoRow.reduced(2));
+              }
+
+              stateLabel.setBounds(area.removeFromTop(22));
+              speakerHintLabel.setBounds(area.removeFromTop(20));
+              instrumentsLabel.setBounds(area.removeFromTop(20));
+
+              const int cols = (area.getWidth() < 560) ? 4 : 8;
+              const int rows = std::max(1, (channelSliders.size() + cols - 1) / cols);
+              const int colW = std::max(44, area.getWidth() / cols);
+              const int rowH = std::max(76, area.getHeight() / rows);
+
               for (int i = 0; i < channelSliders.size(); ++i) {
                   int r = i / cols;
                   int c = i % cols;
-                  auto cell = juce::Rectangle<int>(area.getX() + c * colW, area.getY() + r * rowH, colW, rowH).reduced(4);
-                  if (auto* lbl = channelLabels[i]) lbl->setBounds(cell.removeFromBottom(20));
+                  auto cell = juce::Rectangle<int>(
+                      area.getX() + c * colW,
+                      area.getY() + r * rowH,
+                      colW,
+                      rowH
+                  ).reduced(3);
+                  if (auto* lbl = channelLabels[i]) lbl->setBounds(cell.removeFromBottom(18));
                   if (auto* sld = channelSliders[i]) sld->setBounds(cell);
               }
           }
@@ -2451,6 +2495,7 @@ jobs:
 
                   auto* lbl = new juce::Label();
                   lbl->setText("Ch" + juce::String(ch + 1), juce::dontSendNotification);
+                  lbl->setJustificationType(juce::Justification::centred);
                   channelLabels.add(lbl);
                   addAndMakeVisible(lbl);
               }
