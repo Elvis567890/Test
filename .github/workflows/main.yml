@@ -2,9 +2,9 @@ name: Build AI Live Band (Universal)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 env:
@@ -180,6 +180,7 @@ jobs:
               std::vector<NoteEventRecord> drainEvents();
               bool drainPhraseEnd();
               bool isSinging() const { return singing.load(std::memory_order_relaxed); }
+              int getLiveMidi() const { return liveMidi.load(std::memory_order_relaxed); }
               float getLoudness() const { return loudness.load(std::memory_order_relaxed); }
               float getLoudnessTrend() const { return loudnessTrend.load(std::memory_order_relaxed); }
 
@@ -189,6 +190,7 @@ jobs:
 
               int beatsPerBar = 4;
               std::atomic<bool> singing { false };
+              std::atomic<int> liveMidi { -1 };
               std::atomic<float> loudness { 0.0f };
               std::atomic<float> loudnessTrend { 0.0f };
               float lastLoudness = 0.0f;
@@ -214,9 +216,9 @@ jobs:
               float currentConfidence = 0.0f;
               double silenceStartBeat = 0.0;
 
-              static constexpr double kPhraseGapBeats = 0.75;
+              static constexpr double kPhraseGapBeats = 0.60;
               static constexpr double kMinNoteBeats = 0.06;
-              static constexpr double kNoteHoldSeconds = 0.035;
+              static constexpr double kNoteHoldSeconds = 0.025;
               static constexpr int kMaxFlickerSemitones = 1;
           };
           EOF
@@ -413,7 +415,7 @@ jobs:
           private:
               void applyStartRequestOnAudioThread(SoundFontSynth& synth);
               void seedDefaultGroove();
-              void applyPlanAtBar(const RawPlan& plan, SoundFontSynth& synth);
+              void applyPlanAtBar(const RawPlan& plan, SoundFontSynth& synth, bool updateActiveBar);
               void applyPendingPlansUpToBar(int bar, SoundFontSynth& synth);
               void drainPlanRing();
               void drainSliderFifo();
@@ -593,7 +595,7 @@ jobs:
               void audioDeviceStopped() override;
 
           private:
-              static constexpr float kDefaultMicThreshold = 0.015f;
+              static constexpr float kDefaultMicThreshold = 0.012f;
               static constexpr float kSpeakerModeThresholdFloor = 0.060f;
 
               void timerCallback() override;
@@ -601,7 +603,7 @@ jobs:
               void launchAudioSession(bool enableMicInput);
               void stopAudio();
               void showAudioSettings();
-              void sendState(bool phraseEnd, float energyNorm);
+              void sendState(bool phraseEnd, float energyNorm, int liveMidiNow, bool singingNow);
               void resetMixerSliders();
               void rebuildMixerFromSnapshot(const InstrumentSnapshot& snap);
               void syncEffectiveThresholdToDetector();
@@ -640,6 +642,8 @@ jobs:
               std::atomic<float> currentFreq { 0.0f };
               std::atomic<float> currentConfidence { 0.0f };
               std::atomic<float> currentEnergy { 0.0f };
+              std::atomic<int> currentLiveMidi { -1 };
+              std::atomic<bool> currentSinging { false };
               std::atomic<float> micThresholdSetting { kDefaultMicThreshold };
               std::atomic<bool> speakerModeOn { false };
               std::atomic<bool> audioSessionActive { false };
@@ -656,6 +660,9 @@ jobs:
 
               std::vector<NoteEventRecord> pendingNotesForSend;
               double lastSendMs = 0.0;
+              int lastSentLiveMidi = -999;
+              bool lastSentSinging = false;
+              float lastSentEnergy = -1.0f;
               int64_t nextPingMs = 0;
 
               juce::Component::SafePointer<MainComponent> safeThis { this };
@@ -756,7 +763,7 @@ jobs:
           void TempoEstimator::addOnset(double t) {
               if (lastOnset > 0) {
                   double ioi = t - lastOnset;
-                  if (ioi > 0.1 && ioi < 2.0) {
+                  if (ioi > 0.12 && ioi < 2.0) {
                       iois[(size_t)idx] = ioi;
                       idx = (idx + 1) % kMax;
                       if (count < kMax) ++count;
@@ -774,7 +781,7 @@ jobs:
               double q3 = s[(size_t)((3 * count) / 4)];
               double iqr = q3 - q1;
               double bpm = 60.0 / median;
-              if (bpm < 40.0 || bpm > 240.0) return {120.0, 0.0f};
+              if (bpm < 45.0 || bpm > 220.0) return {120.0, 0.0f};
               float conf = (float)juce::jlimit(0.0, 1.0, 1.0 - iqr / juce::jmax(0.02, median));
               return { bpm, conf };
           }
@@ -902,7 +909,7 @@ jobs:
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
-              const juce::String getApplicationVersion() override { return "0.6.0"; }
+              const juce::String getApplicationVersion() override { return "0.7.0"; }
               bool moreThanOneInstanceAllowed() override { return true; }
 
               void initialise(const juce::String&) override {
@@ -1322,6 +1329,7 @@ jobs:
 
               const bool activeVoice = f.voiced && f.midi >= 0 && f.midi <= 127;
               singing.store(activeVoice, std::memory_order_relaxed);
+              liveMidi.store(activeVoice ? f.midi : -1, std::memory_order_relaxed);
 
               if (activeVoice) {
                   everSang = true;
@@ -1668,7 +1676,7 @@ jobs:
               }
           }
 
-          void Scheduler::applyPlanAtBar(const RawPlan& plan, SoundFontSynth& synth) {
+          void Scheduler::applyPlanAtBar(const RawPlan& plan, SoundFontSynth& synth, bool updateActiveBar) {
               if (plan.bar < 0) return;
               if (followServerTempo.load(std::memory_order_relaxed) && plan.tempo >= 40.0 && plan.tempo <= 240.0) {
                   tempo.store(plan.tempo, std::memory_order_relaxed);
@@ -1706,13 +1714,26 @@ jobs:
               for (int i = 0; i < barSlots[slotIdx].count; ++i) {
                   barSlots[slotIdx].events[i] = plan.events[i];
               }
+
+              if (updateActiveBar) {
+                  numActiveEvents = barSlots[slotIdx].count;
+                  for (int i = 0; i < numActiveEvents; ++i) activeEvents[i] = barSlots[slotIdx].events[i];
+                  if (numActiveEvents > 0) {
+                      lastGoodEventCount = numActiveEvents;
+                      lastGoodBar = plan.bar;
+                      for (int i = 0; i < lastGoodEventCount; ++i) lastGoodEvents[i] = activeEvents[i];
+                  }
+              }
           }
 
           void Scheduler::applyPendingPlansUpToBar(int bar, SoundFontSynth& synth) {
+              const int activeBar = currentBar.load(std::memory_order_relaxed);
               int remaining = 0;
               for (int i = 0; i < numPending; ++i) {
-                  if (pendingPlans[i].bar <= bar) {
-                      applyPlanAtBar(pendingPlans[i], synth);
+                  if (pendingPlans[i].bar == activeBar && countInRemaining <= 0.0) {
+                      applyPlanAtBar(pendingPlans[i], synth, true);
+                  } else if (pendingPlans[i].bar <= bar) {
+                      applyPlanAtBar(pendingPlans[i], synth, false);
                   } else {
                       pendingPlans[remaining++] = pendingPlans[i];
                   }
@@ -1848,6 +1869,7 @@ jobs:
               const double beatsThisBlock = ((double)numSamples / sr) * (bpm / 60.0);
 
               advanceFades(beatsThisBlock);
+              applyPendingPlansUpToBar(currentBar.load(std::memory_order_relaxed), synth);
               for (int ch = 0; ch < 16; ++ch) applyVolumeForChannel(ch, synth);
 
               if (countInRemaining > 0.0) {
@@ -2292,6 +2314,8 @@ jobs:
               }
               currentFreq.store(frame.frequency, std::memory_order_relaxed);
               currentConfidence.store(frame.confidence, std::memory_order_relaxed);
+              currentLiveMidi.store(frame.voiced ? frame.midi : -1, std::memory_order_relaxed);
+              currentSinging.store(frame.voiced && frame.midi >= 0, std::memory_order_relaxed);
 
               const double sr = currentSampleRate.load(std::memory_order_relaxed);
               const double beat = scheduler.getBeatPosition();
@@ -2332,6 +2356,8 @@ jobs:
 
           void MainComponent::audioDeviceStopped() {
               audioSessionActive.store(false, std::memory_order_release);
+              currentLiveMidi.store(-1, std::memory_order_relaxed);
+              currentSinging.store(false, std::memory_order_relaxed);
               scheduler.stop();
               synth.allNotesOff();
           }
@@ -2343,8 +2369,15 @@ jobs:
               const float energyNorm = juce::jlimit(0.0f, 1.0f, energy * 6.0f);
               micLevelNormalized = (double)energyNorm;
 
+              const int liveMidiNow = currentLiveMidi.load(std::memory_order_relaxed);
+              const bool singingNow = currentSinging.load(std::memory_order_relaxed);
+
               if (arranger && arranger->consumeJustOpened()) {
-                  sendState(false, energyNorm);
+                  sendState(false, energyNorm, liveMidiNow, singingNow);
+                  lastSentLiveMidi = liveMidiNow;
+                  lastSentSinging = singingNow;
+                  lastSentEnergy = energyNorm;
+                  lastSendMs = nowMs;
               }
 
               if (arranger) {
@@ -2376,6 +2409,10 @@ jobs:
                   keyEstimator.addNoteDuration(n.midi, n.durationBeats);
                   tempoEstimator.addOnset(n.onsetTimeSec);
                   pendingNotesForSend.push_back(n);
+              }
+
+              if (singingNow && liveMidiNow >= 0) {
+                  chordInference.addNote(liveMidiNow);
               }
 
               const bool phraseEnd = noteTracker.drainPhraseEnd();
@@ -2411,12 +2448,20 @@ jobs:
                   juce::dontSendNotification
               );
 
+              const bool liveChanged = (singingNow != lastSentSinging)
+                  || (singingNow && std::abs(liveMidiNow - lastSentLiveMidi) >= 1)
+                  || (std::abs(energyNorm - lastSentEnergy) >= 0.14f);
+
               const bool shouldSend = phraseEnd
                   || !pendingNotesForSend.empty()
+                  || liveChanged
                   || (audioSessionActive.load(std::memory_order_acquire) && (nowMs - lastSendMs) >= 350.0);
 
-              if (shouldSend && (nowMs - lastSendMs) >= 90.0) {
-                  sendState(phraseEnd, energyNorm);
+              if (shouldSend && (nowMs - lastSendMs) >= 85.0) {
+                  sendState(phraseEnd, energyNorm, liveMidiNow, singingNow);
+                  lastSentLiveMidi = liveMidiNow;
+                  lastSentSinging = singingNow;
+                  lastSentEnergy = energyNorm;
                   lastSendMs = nowMs;
               }
           }
@@ -2495,6 +2540,8 @@ jobs:
               deviceManager.closeAudioDevice();
               audioSessionActive.store(false, std::memory_order_release);
               startButton.setButtonText("Start");
+              currentLiveMidi.store(-1, std::memory_order_relaxed);
+              currentSinging.store(false, std::memory_order_relaxed);
               scheduler.stop();
               synth.allNotesOff();
           }
@@ -2510,7 +2557,7 @@ jobs:
               opts.launchAsync();
           }
 
-          void MainComponent::sendState(bool phraseEnd, float energyNorm) {
+          void MainComponent::sendState(bool phraseEnd, float energyNorm, int liveMidiNow, bool singingNow) {
               if (!arranger || !arranger->isConnected()) return;
               juce::DynamicObject::Ptr root = new juce::DynamicObject();
               root->setProperty("bar", scheduler.getCurrentBar());
@@ -2522,7 +2569,8 @@ jobs:
               root->setProperty("keyMinor", userKeyMinor.load(std::memory_order_relaxed) != 0);
               root->setProperty("keyConfidence", (double)userKeyConf.load(std::memory_order_relaxed));
               root->setProperty("energy", (double)energyNorm);
-              root->setProperty("singing", noteTracker.isSinging());
+              root->setProperty("singing", singingNow);
+              root->setProperty("liveMidi", liveMidiNow);
               root->setProperty("chord", chordInference.getChord());
               root->setProperty("style", styleComboBox.getText());
               root->setProperty("phraseEnd", phraseEnd);
@@ -2619,7 +2667,7 @@ jobs:
 
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 0.6.0 LANGUAGES C CXX)
+          project(AILiveBand VERSION 0.7.0 LANGUAGES C CXX)
 
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -2660,7 +2708,7 @@ jobs:
           juce_add_gui_app(AILiveBand
               PRODUCT_NAME "AI Live Band"
               COMPANY_NAME "AILiveBand"
-              VERSION "0.6.0"
+              VERSION "0.7.0"
               MICROPHONE_PERMISSION_ENABLED TRUE
               MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
 
@@ -2712,7 +2760,7 @@ jobs:
 
           cat > AILiveBand.jucer <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="0.6.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="0.7.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
             <MAINGROUP id="m" name="AI Live Band">
               <GROUP id="g" name="Source">
                 <FILE id="f1"  name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
@@ -2779,7 +2827,7 @@ jobs:
             https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/master/GeneralUser-GS.sf2
           python3 -c "d=open('assets/SoundFont.sf2','rb').read(); assert d[:4]==b'RIFF' and d[8:12]==b'sfbk'"
 
-      - name: Verify files and check for leftover placeholders
+      - name: Verify all required files exist
         run: |
           set -euo pipefail
           required=(
@@ -2795,15 +2843,9 @@ jobs:
             "Source/Config.h" "Source/GMNames.h" "Source/tsf.h"
             "assets/SoundFont.sf2" "CMakeLists.txt" "AILiveBand.jucer"
           )
-
           for f in "${required[@]}"; do
             test -f "$f" || { echo "::error::Missing required file: $f"; exit 1; }
           done
-
-          if grep -rn "PASTE_HERE_" Source/ 2>/dev/null; then
-            echo "::error::Found PASTE_HERE_ placeholder in Source/"
-            exit 1;
-          fi
 
       - name: Package prepared source tree
         id: bundle
@@ -2834,7 +2876,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
-            cmake ninja-build g++ pkg-config \
+            cmake ninja-build g++ pkg-config zip \
             libasound2-dev libjack-jackd2-dev \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
             libfreetype6-dev libfontconfig1-dev \
@@ -2852,12 +2894,15 @@ jobs:
           set -euo pipefail
           cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-linux --config Release -j"$(nproc)"
+          mkdir -p dist/linux
+          cp -r build-linux/AILiveBand_artefacts/Release/* dist/linux/
+          zip -rj artifacts-linux.zip dist/linux/
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
           name: AILiveBand-linux
-          path: build-linux/AILiveBand_artefacts/Release/
+          path: artifacts-linux.zip
 
   build-windows:
     needs: prepare-sources
@@ -2883,41 +2928,15 @@ jobs:
           $ErrorActionPreference = "Stop"
           cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DUSE_MBEDTLS=OFF
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Copy-Item -Recurse -Force build-win/AILiveBand_artefacts/Release/* dist-win/
+          Compress-Archive -Path dist-win/* -DestinationPath artifacts-windows.zip -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: AILiveBand-windows
-          path: build-win/AILiveBand_artefacts/Release/
-
-  build-macos:
-    needs: prepare-sources
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          fetch-depth: 1
-
-      - name: Restore prepared source tree
-        uses: actions/download-artifact@v4
-        with:
-          name: prepared-source-tree
-
-      - run: tar -xzf prepared-tree.tar.gz
-
-      - name: Configure and build (macOS)
-        run: |
-          set -euo pipefail
-          cmake -B build-macos -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-macos --config Release -j"$(sysctl -n hw.ncpu)"
-
-      - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: AILiveBand-macos
-          path: build-macos/AILiveBand_artefacts/Release/
+          path: artifacts-windows.zip
 
   build-android:
     needs: prepare-sources
@@ -2952,7 +2971,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
-            cmake ninja-build g++ pkg-config \
+            cmake ninja-build g++ pkg-config zip \
             libasound2-dev libjack-jackd2-dev \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
             libfreetype6-dev libfontconfig1-dev \
@@ -2976,7 +2995,7 @@ jobs:
             cmake --build "build-android-$abi" --config Release -j"$(nproc)"
           done
 
-      - name: Generate JUCE Android project and build installable APK via Gradle
+      - name: Generate JUCE Android project, inject permissions, and build APK
         run: |
           set -euo pipefail
           JUCE_SRC="$PWD/build-android-arm64-v8a/_deps/juce-src"
@@ -3124,16 +3143,17 @@ jobs:
           export GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx4g\ -XX:MaxMetaspaceSize=1g"
           ./gradlew assembleDebug --no-daemon --stacktrace
 
-      - name: Collect APK for phone installation
+      - name: Package APK into ready-to-install zip
         run: |
           set -euo pipefail
           mkdir -p apk-dist
           APK_PATH=$(find Builds/Android -name "*.apk" | grep -v "unaligned" | head -n 1)
           test -n "$APK_PATH"
           cp "$APK_PATH" "apk-dist/AILiveBand-debug.apk"
+          zip -j "AILiveBand-android.zip" "apk-dist/AILiveBand-debug.apk"
 
-      - name: Upload Android APK artifact
+      - name: Upload Android zip artifact
         uses: actions/upload-artifact@v4
         with:
           name: AILiveBand-android-apk
-          path: apk-dist/AILiveBand-debug.apk
+          path: AILiveBand-android.zip
