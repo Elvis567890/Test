@@ -1,4 +1,4 @@
-name: Build AI Live Band (Universal)
+name: Build AI Live Band (Raw Audio + Universal)
 
 on:
   push:
@@ -503,6 +503,7 @@ jobs:
           #include <JuceHeader.h>
           #include "Scheduler.h"
           #include <atomic>
+          #include <cstdint>
           #include <memory>
           #include <vector>
 
@@ -541,6 +542,7 @@ jobs:
               void start();
               void stop();
               void sendStateJson(const juce::String& json);
+              void sendRawAudioPcm16(const int16_t* samples, int numSamples, int sampleRate, int channels);
               std::vector<std::shared_ptr<PlanPayload>> drainPlans();
 
               bool isConnected() const { return connectionState.load() == ConnectionState::Connected; }
@@ -577,7 +579,9 @@ jobs:
           #include "TempoEstimator.h"
           #include "Arranger.h"
           #include "SoundFontSynth.h"
+          #include <array>
           #include <atomic>
+          #include <cstdint>
           #include <memory>
 
           class MainComponent : public juce::Component,
@@ -597,12 +601,15 @@ jobs:
           private:
               static constexpr float kDefaultMicThreshold = 0.012f;
               static constexpr float kSpeakerModeThresholdFloor = 0.060f;
+              static constexpr int kRawAudioRingSamples = 32768;
 
               void timerCallback() override;
               void startAudio();
               void launchAudioSession(bool enableMicInput);
               void stopAudio();
               void showAudioSettings();
+              void pushRawAudioForServer(const float* samples, int numSamples);
+              void flushRawAudioToServer();
               void sendState(bool phraseEnd, float energyNorm, int liveMidiNow, bool singingNow);
               void resetMixerSliders();
               void rebuildMixerFromSnapshot(const InstrumentSnapshot& snap);
@@ -622,6 +629,9 @@ jobs:
               TempoEstimator tempoEstimator;
               SoundFontSynth synth;
               std::unique_ptr<Arranger> arranger;
+
+              juce::AbstractFifo rawAudioFifo { kRawAudioRingSamples };
+              std::array<float, (size_t)kRawAudioRingSamples> rawAudioRing{};
 
               double micLevelNormalized = 0.0;
 
@@ -660,6 +670,7 @@ jobs:
 
               std::vector<NoteEventRecord> pendingNotesForSend;
               double lastSendMs = 0.0;
+              double lastAudioSendMs = 0.0;
               int lastSentLiveMidi = -999;
               bool lastSentSinging = false;
               float lastSentEnergy = -1.0f;
@@ -909,7 +920,7 @@ jobs:
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
-              const juce::String getApplicationVersion() override { return "0.7.0"; }
+              const juce::String getApplicationVersion() override { return "0.8.0"; }
               bool moreThanOneInstanceAllowed() override { return true; }
 
               void initialise(const juce::String&) override {
@@ -1929,6 +1940,8 @@ jobs:
           #include <ixwebsocket/IXWebSocket.h>
           #include "Arranger.h"
           #include "Config.h"
+          #include <algorithm>
+          #include <cstring>
 
           namespace {
           juce::String buildDialUrl(const juce::String& baseUrl, const juce::String& token) {
@@ -2009,6 +2022,46 @@ jobs:
               webSocket->sendText(json.toStdString());
           }
 
+          void Arranger::sendRawAudioPcm16(const int16_t* samples, int numSamples, int sampleRate, int channels) {
+              if (!webSocket || !isConnected() || samples == nullptr || numSamples <= 0) return;
+
+              const size_t numBytes = (size_t)numSamples * sizeof(int16_t);
+              std::string frame;
+              frame.reserve(16 + numBytes);
+
+              // Compact binary header + little-endian int16 raw PCM samples so the server can analyze raw audio directly
+              const uint32_t magic = 0x52415731u; // "RAW1"
+              const uint32_t sr32 = (uint32_t)std::max(1, sampleRate);
+              const uint32_t ch32 = (uint32_t)std::max(1, channels);
+              const uint32_t n32  = (uint32_t)numSamples;
+
+              auto appendU32 = [&frame](uint32_t v) {
+                  unsigned char b[4] = {
+                      (unsigned char)(v & 0xffu),
+                      (unsigned char)((v >> 8) & 0xffu),
+                      (unsigned char)((v >> 16) & 0xffu),
+                      (unsigned char)((v >> 24) & 0xffu),
+                  };
+                  frame.append(reinterpret_cast<const char*>(b), 4);
+              };
+
+              appendU32(magic);
+              appendU32(sr32);
+              appendU32(ch32);
+              appendU32(n32);
+
+              for (int i = 0; i < numSamples; ++i) {
+                  const int16_t s = samples[i];
+                  unsigned char pcmBytes[2] = {
+                      (unsigned char)((uint16_t)s & 0xffu),
+                      (unsigned char)(((uint16_t)s >> 8) & 0xffu),
+                  };
+                  frame.append(reinterpret_cast<const char*>(pcmBytes), 2);
+              }
+
+              webSocket->sendBinary(frame);
+          }
+
           std::vector<std::shared_ptr<PlanPayload>> Arranger::drainPlans() {
               std::vector<std::shared_ptr<PlanPayload>> out;
               const juce::ScopedLock sl(plansLock);
@@ -2080,11 +2133,14 @@ jobs:
           cat > Source/MainComponent.cpp <<'EOF'
           #include "MainComponent.h"
           #include "GMNames.h"
+          #include <algorithm>
           #include <cmath>
+          #include <vector>
 
           MainComponent::MainComponent()
               : micLevelMeter(micLevelNormalized) {
               (void)nextPingMs;
+              rawAudioRing.fill(0.0f);
               for (int i = 0; i < 16; ++i) channelIds[i] = i;
 
               addAndMakeVisible(noteLabel);
@@ -2283,6 +2339,47 @@ jobs:
               }
           }
 
+          void MainComponent::pushRawAudioForServer(const float* samples, int numSamples) {
+              if (samples == nullptr || numSamples <= 0) return;
+              int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
+              rawAudioFifo.prepareToWrite(numSamples, s1, n1, s2, n2);
+              if (n1 > 0) {
+                  std::copy_n(samples, (size_t)n1, rawAudioRing.data() + (size_t)s1);
+              }
+              if (n2 > 0) {
+                  std::copy_n(samples + n1, (size_t)n2, rawAudioRing.data() + (size_t)s2);
+              }
+              if (n1 + n2 > 0) {
+                  rawAudioFifo.finishedWrite(n1 + n2);
+              }
+          }
+
+          void MainComponent::flushRawAudioToServer() {
+              if (!arranger || !arranger->isConnected()) return;
+              const int ready = rawAudioFifo.getNumReady();
+              if (ready <= 0) return;
+
+              int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
+              rawAudioFifo.prepareToRead(ready, s1, n1, s2, n2);
+              const int total = n1 + n2;
+              if (total <= 0) return;
+
+              std::vector<int16_t> pcm16((size_t)total);
+              int outIdx = 0;
+              for (int i = 0; i < n1; ++i) {
+                  const float v = std::max(-1.0f, std::min(1.0f, rawAudioRing[(size_t)(s1 + i)]));
+                  pcm16[(size_t)(outIdx++)] = (int16_t)std::lrint(v * 32767.0f);
+              }
+              for (int i = 0; i < n2; ++i) {
+                  const float v = std::max(-1.0f, std::min(1.0f, rawAudioRing[(size_t)(s2 + i)]));
+                  pcm16[(size_t)(outIdx++)] = (int16_t)std::lrint(v * 32767.0f);
+              }
+              rawAudioFifo.finishedRead(total);
+
+              const int sr = (int)std::llround(currentSampleRate.load(std::memory_order_relaxed));
+              arranger->sendRawAudioPcm16(pcm16.data(), total, std::max(8000, sr), 1);
+          }
+
           void MainComponent::audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
                                                               int numInputChannels,
                                                               float* const* outputChannelData,
@@ -2300,6 +2397,7 @@ jobs:
                       rmsSum += v * v;
                   }
                   sampleCount = numSamples;
+                  pushRawAudioForServer(in0, numSamples);
                   if (auto* det = activeDetector.load(std::memory_order_acquire)) {
                       det->feed(in0, numSamples);
                   }
@@ -2346,6 +2444,7 @@ jobs:
               measuredOutputDelayMs.store((float)outLatMs, std::memory_order_relaxed);
               currentSampleRate.store(sr, std::memory_order_release);
               currentBufferSize.store(bs, std::memory_order_release);
+              rawAudioFifo.reset();
 
               synth.initialize(sr);
               synth.prepareLimiterForBlock(std::max(16, bs));
@@ -2358,12 +2457,18 @@ jobs:
               audioSessionActive.store(false, std::memory_order_release);
               currentLiveMidi.store(-1, std::memory_order_relaxed);
               currentSinging.store(false, std::memory_order_relaxed);
+              rawAudioFifo.reset();
               scheduler.stop();
               synth.allNotesOff();
           }
 
           void MainComponent::timerCallback() {
               const double nowMs = juce::Time::getMillisecondCounterHiRes();
+
+              if ((nowMs - lastAudioSendMs) >= 100.0) {
+                  flushRawAudioToServer();
+                  lastAudioSendMs = nowMs;
+              }
 
               const float energy = currentEnergy.load(std::memory_order_relaxed);
               const float energyNorm = juce::jlimit(0.0f, 1.0f, energy * 6.0f);
@@ -2373,6 +2478,7 @@ jobs:
               const bool singingNow = currentSinging.load(std::memory_order_relaxed);
 
               if (arranger && arranger->consumeJustOpened()) {
+                  flushRawAudioToServer();
                   sendState(false, energyNorm, liveMidiNow, singingNow);
                   lastSentLiveMidi = liveMidiNow;
                   lastSentSinging = singingNow;
@@ -2542,6 +2648,7 @@ jobs:
               startButton.setButtonText("Start");
               currentLiveMidi.store(-1, std::memory_order_relaxed);
               currentSinging.store(false, std::memory_order_relaxed);
+              rawAudioFifo.reset();
               scheduler.stop();
               synth.allNotesOff();
           }
@@ -2574,6 +2681,8 @@ jobs:
               root->setProperty("chord", chordInference.getChord());
               root->setProperty("style", styleComboBox.getText());
               root->setProperty("phraseEnd", phraseEnd);
+              root->setProperty("rawAudioFormat", "pcm16_le_mono");
+              root->setProperty("sampleRate", (int)std::llround(currentSampleRate.load(std::memory_order_relaxed)));
 
               juce::Array<juce::var> notesArr;
               for (const auto& n : pendingNotesForSend) {
@@ -2667,7 +2776,7 @@ jobs:
 
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 0.7.0 LANGUAGES C CXX)
+          project(AILiveBand VERSION 0.8.0 LANGUAGES C CXX)
 
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -2708,7 +2817,7 @@ jobs:
           juce_add_gui_app(AILiveBand
               PRODUCT_NAME "AI Live Band"
               COMPANY_NAME "AILiveBand"
-              VERSION "0.7.0"
+              VERSION "0.8.0"
               MICROPHONE_PERMISSION_ENABLED TRUE
               MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
 
@@ -2760,7 +2869,7 @@ jobs:
 
           cat > AILiveBand.jucer <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="0.7.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="0.8.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
             <MAINGROUP id="m" name="AI Live Band">
               <GROUP id="g" name="Source">
                 <FILE id="f1"  name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
