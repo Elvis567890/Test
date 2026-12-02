@@ -918,13 +918,24 @@ jobs:
                   explicit MainWindow(juce::String name)
                       : DocumentWindow(
                             name,
-                            juce::Desktop::getInstance().getDefaultLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId),
+                            juce::Colour(0xff14161a),
                             DocumentWindow::allButtons) {
                       setUsingNativeTitleBar(true);
                       setContentOwned(new MainComponent(), true);
+
+                     #if JUCE_ANDROID || JUCE_IOS
+                      setFullScreen(true);
+                     #else
                       setResizable(true, false);
-                      centreWithSize(getWidth(), getHeight());
+                      centreWithSize(900, 640);
+                     #endif
                       setVisible(true);
+                  }
+
+                  void resized() override {
+                      juce::DocumentWindow::resized();
+                      if (auto* c = getContentComponent())
+                          c->setBounds(getLocalBounds());
                   }
 
                   void closeButtonPressed() override {
@@ -2094,6 +2105,8 @@ jobs:
               styleComboBox.addItem("Gospel", 5);
               styleComboBox.setSelectedId(1, juce::dontSendNotification);
 
+              tempoSlider.setSliderStyle(juce::Slider::LinearHorizontal);
+              tempoSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
               tempoSlider.setRange(40.0, 240.0, 1.0);
               tempoSlider.setValue(120.0, juce::dontSendNotification);
               tempoSlider.onValueChange = [this]() {
@@ -2101,6 +2114,8 @@ jobs:
                   tempoLabel.setText("Tempo: " + juce::String((int)std::round(tempoSlider.getValue())) + " BPM", juce::dontSendNotification);
               };
 
+              micSensitivitySlider.setSliderStyle(juce::Slider::LinearHorizontal);
+              micSensitivitySlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
               micSensitivitySlider.setRange(0.002, 0.15, 0.001);
               micSensitivitySlider.setValue(kDefaultMicThreshold, juce::dontSendNotification);
               micSensitivitySlider.onValueChange = [this]() {
@@ -2133,7 +2148,16 @@ jobs:
               arranger = std::make_unique<Arranger>();
               arranger->start();
 
+             #if JUCE_ANDROID || JUCE_IOS
+              if (auto* disp = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) {
+                  auto b = disp->userArea.isEmpty() ? disp->totalArea : disp->userArea;
+                  setSize(std::max(320, b.getWidth()), std::max(480, b.getHeight()));
+              } else {
+                  setSize(360, 720);
+              }
+             #else
               setSize(900, 640);
+             #endif
               startTimerHz(30);
           }
 
@@ -2201,7 +2225,7 @@ jobs:
                   rttLabel.setBounds(infoRow2.removeFromLeft(thirdW));
                   latencyLabel.setBounds(infoRow2);
 
-                  auto meterRow = area.removeFromTop(30);
+                  auto meterRow = area.removeFromTop(28);
                   micLevelMeter.setBounds(meterRow.reduced(2));
 
                   auto gateRow = area.removeFromTop(30);
@@ -2219,7 +2243,7 @@ jobs:
               const int cols = (area.getWidth() < 560) ? 4 : 8;
               const int rows = std::max(1, (channelSliders.size() + cols - 1) / cols);
               const int colW = std::max(44, area.getWidth() / cols);
-              const int rowH = std::max(76, area.getHeight() / rows);
+              const int rowH = std::max(72, area.getHeight() / rows);
 
               for (int i = 0; i < channelSliders.size(); ++i) {
                   int r = i / cols;
