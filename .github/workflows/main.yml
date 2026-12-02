@@ -2872,7 +2872,7 @@ jobs:
 
           snippet = f"""
           set(IXWS_SRC "{ixws_src}")
-          set(IXWS_BUILD_DIR "${{CMAKE_CURRENT_BINARY_DIR}}/ixws_build")
+          set(IXWS_BUILD_DIR "{{CMAKE_CURRENT_BINARY_DIR}}/ixws_build")
           set(USE_TLS OFF CACHE BOOL "" FORCE)
           set(USE_SSL OFF CACHE BOOL "" FORCE)
           set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
