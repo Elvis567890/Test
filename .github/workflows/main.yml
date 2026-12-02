@@ -2821,9 +2821,22 @@ jobs:
           MODULES_DIR="$JUCE_SRC/modules"
           PROJUCER_MAKE_DIR="$JUCE_SRC/extras/Projucer/Builds/LinuxMakefile"
 
+          echo "Checking modules dir: $MODULES_DIR"
+          ls -la "$MODULES_DIR"
+
           make -C "$PROJUCER_MAKE_DIR" CONFIG=Release -j"$(nproc)"
           PROJUCER_BIN="$PROJUCER_MAKE_DIR/build/Projucer"
           test -x "$PROJUCER_BIN"
+
+          mkdir -p "$HOME/.config/JUCE"
+          cat > "$HOME/.config/JUCE/Projucer.settings" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <PROPERTIES>
+            <VALUE name="juceModulesFolder" val="$MODULES_DIR"/>
+            <VALUE name="juceGlobalModulesFolder" val="$MODULES_DIR"/>
+            <VALUE name="defaultJuceModulePath" val="$MODULES_DIR"/>
+          </PROPERTIES>
+          EOF
 
           python3 - "$PWD/AILiveBand.jucer" "$MODULES_DIR" <<'PYEOF'
           import os
@@ -2858,7 +2871,6 @@ jobs:
           tree.write(jucer_path, encoding="utf-8", xml_declaration=True)
           PYEOF
 
-          grep -n "MODULEPATH" "$PWD/AILiveBand.jucer"
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
 
           cd Builds/Android
