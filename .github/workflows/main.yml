@@ -214,9 +214,9 @@ jobs:
               float currentConfidence = 0.0f;
               double silenceStartBeat = 0.0;
 
-              static constexpr double kPhraseGapBeats = 1.0;
-              static constexpr double kMinNoteBeats = 0.08;
-              static constexpr double kNoteHoldSeconds = 0.060;
+              static constexpr double kPhraseGapBeats = 0.75;
+              static constexpr double kMinNoteBeats = 0.06;
+              static constexpr double kNoteHoldSeconds = 0.035;
               static constexpr int kMaxFlickerSemitones = 1;
           };
           EOF
@@ -601,7 +601,7 @@ jobs:
               void launchAudioSession(bool enableMicInput);
               void stopAudio();
               void showAudioSettings();
-              void sendState(bool phraseEnd);
+              void sendState(bool phraseEnd, float energyNorm);
               void resetMixerSliders();
               void rebuildMixerFromSnapshot(const InstrumentSnapshot& snap);
               void syncEffectiveThresholdToDetector();
@@ -902,7 +902,7 @@ jobs:
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
-              const juce::String getApplicationVersion() override { return "0.5.0"; }
+              const juce::String getApplicationVersion() override { return "0.6.0"; }
               bool moreThanOneInstanceAllowed() override { return true; }
 
               void initialise(const juce::String&) override {
@@ -1101,7 +1101,7 @@ jobs:
 
           void PitchDetector::run() {
               constexpr int64_t halfWin = kWindow / 2;
-              constexpr float yinThreshold = 0.15f;
+              constexpr float yinThreshold = 0.16f;
 
               while (!threadShouldExit()) {
                   const int64_t latestWrite = writePos.load(std::memory_order_acquire);
@@ -2110,8 +2110,10 @@ jobs:
               tempoSlider.setRange(40.0, 240.0, 1.0);
               tempoSlider.setValue(120.0, juce::dontSendNotification);
               tempoSlider.onValueChange = [this]() {
-                  scheduler.setTempo(tempoSlider.getValue());
-                  tempoLabel.setText("Tempo: " + juce::String((int)std::round(tempoSlider.getValue())) + " BPM", juce::dontSendNotification);
+                  const double bpm = tempoSlider.getValue();
+                  userTempoBpm.store((float)bpm, std::memory_order_relaxed);
+                  scheduler.setTempo(bpm);
+                  tempoLabel.setText("Tempo: " + juce::String((int)std::round(bpm)) + " BPM", juce::dontSendNotification);
               };
 
               micSensitivitySlider.setSliderStyle(juce::Slider::LinearHorizontal);
@@ -2337,8 +2339,12 @@ jobs:
           void MainComponent::timerCallback() {
               const double nowMs = juce::Time::getMillisecondCounterHiRes();
 
+              const float energy = currentEnergy.load(std::memory_order_relaxed);
+              const float energyNorm = juce::jlimit(0.0f, 1.0f, energy * 6.0f);
+              micLevelNormalized = (double)energyNorm;
+
               if (arranger && arranger->consumeJustOpened()) {
-                  sendState(false);
+                  sendState(false, energyNorm);
               }
 
               if (arranger) {
@@ -2373,22 +2379,27 @@ jobs:
               }
 
               const bool phraseEnd = noteTracker.drainPhraseEnd();
-              const float energy = currentEnergy.load(std::memory_order_relaxed);
-              micLevelNormalized = juce::jlimit(0.0, 1.0, (double)(energy * 6.0f));
-
               const float freq = currentFreq.load(std::memory_order_relaxed);
               noteLabel.setText("Note: " + PitchDetector::freqToNote(freq), juce::dontSendNotification);
               chordLabel.setText("Chord: " + chordInference.getChord(), juce::dontSendNotification);
 
               auto kr = keyEstimator.estimate();
+              userKeyPc.store(kr.tonic, std::memory_order_relaxed);
+              userKeyMinor.store(kr.isMinor ? 1 : 0, std::memory_order_relaxed);
+              userKeyConf.store(kr.confidence, std::memory_order_relaxed);
               keyLabel.setText(
                   "Key: " + juce::String(GM_KEYS[((kr.tonic % 12) + 12) % 12]) + (kr.isMinor ? "m" : ""),
                   juce::dontSendNotification
               );
 
               auto tr = tempoEstimator.estimate();
-              if (tr.confidence > 0.2f) {
+              userTempoBpm.store((float)tr.bpm, std::memory_order_relaxed);
+              userTempoConf.store(tr.confidence, std::memory_order_relaxed);
+              if (tr.confidence > 0.25f) {
                   tempoLabel.setText("Tempo: " + juce::String((int)std::round(tr.bpm)) + " BPM", juce::dontSendNotification);
+                  if (followTempoToggle.getToggleState() && tr.bpm >= 45.0 && tr.bpm <= 220.0) {
+                      scheduler.setTempo(tr.bpm);
+                  }
               }
 
               if (arranger) {
@@ -2400,8 +2411,12 @@ jobs:
                   juce::dontSendNotification
               );
 
-              if (phraseEnd || (!pendingNotesForSend.empty() && (nowMs - lastSendMs) >= 120.0)) {
-                  sendState(phraseEnd);
+              const bool shouldSend = phraseEnd
+                  || !pendingNotesForSend.empty()
+                  || (audioSessionActive.load(std::memory_order_acquire) && (nowMs - lastSendMs) >= 350.0);
+
+              if (shouldSend && (nowMs - lastSendMs) >= 90.0) {
+                  sendState(phraseEnd, energyNorm);
                   lastSendMs = nowMs;
               }
           }
@@ -2495,12 +2510,19 @@ jobs:
               opts.launchAsync();
           }
 
-          void MainComponent::sendState(bool phraseEnd) {
+          void MainComponent::sendState(bool phraseEnd, float energyNorm) {
               if (!arranger || !arranger->isConnected()) return;
               juce::DynamicObject::Ptr root = new juce::DynamicObject();
               root->setProperty("bar", scheduler.getCurrentBar());
               root->setProperty("beat", scheduler.getBeatPosition());
               root->setProperty("tempo", scheduler.getTempo());
+              root->setProperty("detectedTempo", (double)userTempoBpm.load(std::memory_order_relaxed));
+              root->setProperty("tempoConfidence", (double)userTempoConf.load(std::memory_order_relaxed));
+              root->setProperty("keyTonic", userKeyPc.load(std::memory_order_relaxed));
+              root->setProperty("keyMinor", userKeyMinor.load(std::memory_order_relaxed) != 0);
+              root->setProperty("keyConfidence", (double)userKeyConf.load(std::memory_order_relaxed));
+              root->setProperty("energy", (double)energyNorm);
+              root->setProperty("singing", noteTracker.isSinging());
               root->setProperty("chord", chordInference.getChord());
               root->setProperty("style", styleComboBox.getText());
               root->setProperty("phraseEnd", phraseEnd);
@@ -2597,7 +2619,7 @@ jobs:
 
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 0.5.0 LANGUAGES C CXX)
+          project(AILiveBand VERSION 0.6.0 LANGUAGES C CXX)
 
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -2638,7 +2660,7 @@ jobs:
           juce_add_gui_app(AILiveBand
               PRODUCT_NAME "AI Live Band"
               COMPANY_NAME "AILiveBand"
-              VERSION "0.5.0"
+              VERSION "0.6.0"
               MICROPHONE_PERMISSION_ENABLED TRUE
               MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
 
@@ -2690,7 +2712,7 @@ jobs:
 
           cat > AILiveBand.jucer <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="0.5.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="0.6.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
             <MAINGROUP id="m" name="AI Live Band">
               <GROUP id="g" name="Source">
                 <FILE id="f1"  name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
@@ -2780,7 +2802,7 @@ jobs:
 
           if grep -rn "PASTE_HERE_" Source/ 2>/dev/null; then
             echo "::error::Found PASTE_HERE_ placeholder in Source/"
-            exit 1
+            exit 1;
           fi
 
       - name: Package prepared source tree
