@@ -2818,11 +2818,42 @@ jobs:
         run: |
           set -euo pipefail
           JUCE_SRC="$PWD/build-android-arm64-v8a/_deps/juce-src"
+          MODULES_DIR="$JUCE_SRC/modules"
           PROJUCER_MAKE_DIR="$JUCE_SRC/extras/Projucer/Builds/LinuxMakefile"
 
           make -C "$PROJUCER_MAKE_DIR" CONFIG=Release -j"$(nproc)"
           PROJUCER_BIN="$PROJUCER_MAKE_DIR/build/Projucer"
           test -x "$PROJUCER_BIN"
+
+          python3 - "$PWD/AILiveBand.jucer" "$MODULES_DIR" <<'PYEOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          jucer_path, modules_dir = sys.argv[1], sys.argv[2]
+          tree = ET.parse(jucer_path)
+          root = tree.getroot()
+
+          modules_el = root.find("MODULES")
+          module_ids = []
+          if modules_el is not None:
+              for m in modules_el.findall("MODULE"):
+                  mid = m.get("id")
+                  if mid:
+                      module_ids.append(mid)
+                  m.set("useGlobalPath", "0")
+
+          existing_paths = root.find("MODULEPATHS")
+          if existing_paths is not None:
+              root.remove(existing_paths)
+
+          paths_el = ET.SubElement(root, "MODULEPATHS")
+          for mid in module_ids:
+              p = ET.SubElement(paths_el, "MODULEPATH")
+              p.set("id", mid)
+              p.set("path", modules_dir)
+
+          tree.write(jucer_path, encoding="utf-8", xml_declaration=True)
+          PYEOF
 
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
 
