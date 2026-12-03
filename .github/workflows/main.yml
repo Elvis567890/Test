@@ -1,4 +1,4 @@
-name: Build AI Live Band (Raw Audio + Universal)
+Name: Build AI Live Band (Raw Audio + Universal)
 
 on:
   push:
@@ -34,7 +34,7 @@ jobs:
 
           class AppConfig {
           public:
-              static juce::String serverUrl()      { return load().getValue("serverUrl", "ws://13.140.90.83:8765"); }
+              static juce::String serverUrl()      { return load().getValue("serverUrl", "ws://13.140.90.83:8765/ws/session"); }
               static juce::String accessToken()    { return load().getValue("accessToken", "ai-live-band-2024"); }
               static bool consentGiven()           { return load().getBoolValue("consent", false); }
               static bool contributeToTraining()   { return load().getBoolValue("contributeToTraining", false); }
