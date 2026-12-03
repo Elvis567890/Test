@@ -294,7 +294,8 @@ jobs:
 
           class SoundFontSynth {
           public:
-              static constexpr int kMaxVoices = 64;
+              static constexpr int kMaxVoicesPerBus = 48;
+              static constexpr int kMaxVoices = 96;
 
               SoundFontSynth();
               ~SoundFontSynth();
@@ -311,7 +312,7 @@ jobs:
 
           private:
               static bool isReverbChannel(int ch) { return ch == 0 || ch == 2 || ch == 4; }
-              void enforcePolyphony(tsf* targetSynth, int maxVoices);
+              void enforcePolyphonyForBus(bool reverbBus, int maxVoices);
               void recordVoice(int ch, int midi, bool reverbBus);
               void removeVoice(int ch, int midi, bool reverbBus);
 
@@ -668,6 +669,7 @@ jobs:
               std::atomic<int> userKeyMinor { 0 };
               std::atomic<float> userKeyConf { 0.0f };
 
+              juce::String serverChordText;
               std::vector<NoteEventRecord> pendingNotesForSend;
               double lastSendMs = 0.0;
               double lastAudioSendMs = 0.0;
@@ -1440,11 +1442,11 @@ jobs:
 
               if (drySynth) {
                   tsf_set_output(drySynth, TSF_STEREO_INTERLEAVED, (int)sr, 0.0f);
-                  tsf_set_max_voices(drySynth, kMaxVoices);
+                  tsf_set_max_voices(drySynth, kMaxVoicesPerBus);
               }
               if (wetSynth) {
                   tsf_set_output(wetSynth, TSF_STEREO_INTERLEAVED, (int)sr, 0.0f);
-                  tsf_set_max_voices(wetSynth, kMaxVoices);
+                  tsf_set_max_voices(wetSynth, kMaxVoicesPerBus);
               }
 
               juce::Reverb::Parameters revParams;
@@ -1488,12 +1490,24 @@ jobs:
               limiter.setRelease(50.0f);
           }
 
-          void SoundFontSynth::enforcePolyphony(tsf* targetSynth, int maxV) {
-              if (!targetSynth) return;
-              while (numActive >= maxV && numActive > 0) {
-                  ActiveVoice oldest = active[0];
-                  for (int i = 0; i < numActive - 1; ++i) active[i] = active[i + 1];
+          void SoundFontSynth::enforcePolyphonyForBus(bool reverbBus, int maxV) {
+              int busCount = 0;
+              for (int i = 0; i < numActive; ++i) {
+                  if (active[i].reverbBus == reverbBus) ++busCount;
+              }
+              while (busCount >= maxV) {
+                  int oldestIdx = -1;
+                  for (int i = 0; i < numActive; ++i) {
+                      if (active[i].reverbBus == reverbBus) {
+                          oldestIdx = i;
+                          break;
+                      }
+                  }
+                  if (oldestIdx < 0) break;
+                  ActiveVoice oldest = active[oldestIdx];
+                  for (int j = oldestIdx; j < numActive - 1; ++j) active[j] = active[j + 1];
                   --numActive;
+                  --busCount;
                   tsf* s = oldest.reverbBus ? wetSynth : drySynth;
                   if (s) tsf_channel_note_off(s, oldest.ch, oldest.midi);
               }
@@ -1520,7 +1534,7 @@ jobs:
               const bool rev = isReverbChannel(channel);
               tsf* target = rev ? wetSynth : drySynth;
               if (!target) return;
-              enforcePolyphony(target, kMaxVoices);
+              enforcePolyphonyForBus(rev, kMaxVoicesPerBus);
               tsf_channel_note_on(target, channel, midiNote, std::min(1.0f, velocity));
               recordVoice(channel, midiNote, rev);
           }
@@ -1677,12 +1691,23 @@ jobs:
 
           void Scheduler::seedDefaultGroove() {
               defaultGrooveCount = 0;
+              const int triad[3] = { 60, 64, 67 };
               for (int b = 0; b < 4; ++b) {
                   if (defaultGrooveCount < kMaxEventsPerBar) {
                       defaultGroove[defaultGrooveCount++] = { (double)b, 9, 36, 0.75f, 0.25 };
                   }
                   if (defaultGrooveCount < kMaxEventsPerBar) {
                       defaultGroove[defaultGrooveCount++] = { (double)b + 0.5, 9, 42, 0.55f, 0.25 };
+                  }
+                  if (defaultGrooveCount < kMaxEventsPerBar) {
+                      defaultGroove[defaultGrooveCount++] = { (double)b, 1, 36, 0.70f, 0.80 };
+                  }
+                  if (b == 0 || b == 2) {
+                      for (int n : triad) {
+                          if (defaultGrooveCount < kMaxEventsPerBar) {
+                              defaultGroove[defaultGrooveCount++] = { (double)b, 0, n, 0.60f, 1.80 };
+                          }
+                      }
                   }
               }
           }
@@ -1727,8 +1752,16 @@ jobs:
               }
 
               if (updateActiveBar) {
+                  const double curPos = beatPosition.load(std::memory_order_relaxed);
                   numActiveEvents = barSlots[slotIdx].count;
-                  for (int i = 0; i < numActiveEvents; ++i) activeEvents[i] = barSlots[slotIdx].events[i];
+                  for (int i = 0; i < numActiveEvents; ++i) {
+                      activeEvents[i] = barSlots[slotIdx].events[i];
+                      // If a plan arrives mid-bar, trigger beat-0 events that were just missed
+                      if (curPos > 0.0 && curPos < 0.5 && activeEvents[i].beat < curPos) {
+                          const double remDur = std::max(0.1, (activeEvents[i].beat + activeEvents[i].duration) - curPos);
+                          triggerNoteOnClean(activeEvents[i].channel, activeEvents[i].midi, activeEvents[i].velocity, curPos + remDur, synth);
+                      }
+                  }
                   if (numActiveEvents > 0) {
                       lastGoodEventCount = numActiveEvents;
                       lastGoodBar = plan.bar;
@@ -1909,17 +1942,24 @@ jobs:
               double nextPos = pos + beatsThisBlock;
 
               while (nextPos >= beatsPerBar) {
+                  for (int i = 0; i < numActiveEvents; ++i) {
+                      const auto& ev = activeEvents[i];
+                      if (ev.beat >= pos && ev.beat < beatsPerBar) {
+                          triggerNoteOnClean(ev.channel, ev.midi, ev.velocity, ev.beat + ev.duration, synth);
+                      }
+                  }
                   fireDueNoteOffs(beatsPerBar, synth);
                   nextPos -= beatsPerBar;
                   for (int i = 0; i < numOffs; ++i) offs[i].beat -= beatsPerBar;
                   ++bar;
                   currentBar.store(bar, std::memory_order_release);
                   loadBarEventsFor(bar, synth);
+                  pos = 0.0;
               }
 
               for (int i = 0; i < numActiveEvents; ++i) {
                   const auto& ev = activeEvents[i];
-                  if (ev.beat >= pos && ev.beat < (pos + beatsThisBlock)) {
+                  if (ev.beat >= pos && ev.beat < nextPos) {
                       triggerNoteOnClean(ev.channel, ev.midi, ev.velocity, ev.beat + ev.duration, synth);
                   }
               }
@@ -2029,7 +2069,6 @@ jobs:
               std::string frame;
               frame.reserve(16 + numBytes);
 
-              // Compact binary header + little-endian int16 raw PCM samples so the server can analyze raw audio directly
               const uint32_t magic = 0x52415731u; // "RAW1"
               const uint32_t sr32 = (uint32_t)std::max(1, sampleRate);
               const uint32_t ch32 = (uint32_t)std::max(1, channels);
@@ -2102,7 +2141,12 @@ jobs:
                       ev.bar = (double)item.getProperty("bar", (double)payload->bar);
                       ev.beat = (double)item.getProperty("beat", 0.0);
                       ev.channel = (int)item.getProperty("channel", 0);
-                      ev.midi = (int)item.getProperty("midi", 60);
+
+                      // Support both "note" (server PlanEvent field) and "midi"
+                      juce::var noteVar = item.getProperty("note", juce::var());
+                      if (noteVar.isVoid()) noteVar = item.getProperty("midi", 60);
+                      ev.midi = (int)noteVar;
+
                       ev.velocity = (float)(double)item.getProperty("velocity", 0.8);
                       ev.duration = (double)item.getProperty("duration", 0.5);
                       payload->events.push_back(ev);
@@ -2114,6 +2158,21 @@ jobs:
                   for (int ch = 0; ch < 16; ++ch) {
                       juce::var chVar = mixObj.getProperty(juce::String(ch), juce::var());
                       if (chVar.isObject()) {
+                          ChannelMix& cm = payload->mixer[(size_t)ch];
+                          cm.present = true;
+                          cm.preset = (int)chVar.getProperty("preset", -1);
+                          cm.volume = (float)(double)chVar.getProperty("volume", 0.8);
+                          cm.pan = (float)(double)chVar.getProperty("pan", 0.0);
+                          cm.mute = (bool)chVar.getProperty("mute", false);
+                          cm.fade = (float)(double)chVar.getProperty("fade", 0.0);
+                      }
+                  }
+              } else if (mixObj.isArray()) {
+                  for (int i = 0; i < mixObj.size(); ++i) {
+                      const juce::var& chVar = mixObj[i];
+                      if (!chVar.isObject()) continue;
+                      int ch = (int)chVar.getProperty("channel", i);
+                      if (ch >= 0 && ch < 16) {
                           ChannelMix& cm = payload->mixer[(size_t)ch];
                           cm.present = true;
                           cm.preset = (int)chVar.getProperty("preset", -1);
@@ -2490,6 +2549,9 @@ jobs:
                   auto plans = arranger->drainPlans();
                   for (const auto& p : plans) {
                       if (!p) continue;
+                      if (p->chord.isNotEmpty()) {
+                          serverChordText = p->chord;
+                      }
                       RawPlan raw;
                       raw.bar = p->bar;
                       raw.tempo = p->tempo;
@@ -2524,7 +2586,10 @@ jobs:
               const bool phraseEnd = noteTracker.drainPhraseEnd();
               const float freq = currentFreq.load(std::memory_order_relaxed);
               noteLabel.setText("Note: " + PitchDetector::freqToNote(freq), juce::dontSendNotification);
-              chordLabel.setText("Chord: " + chordInference.getChord(), juce::dontSendNotification);
+
+              const juce::String localChord = chordInference.getChord();
+              const juce::String displayChord = (localChord != "-") ? localChord : (serverChordText.isNotEmpty() ? serverChordText : "-");
+              chordLabel.setText("Chord: " + displayChord, juce::dontSendNotification);
 
               auto kr = keyEstimator.estimate();
               userKeyPc.store(kr.tonic, std::memory_order_relaxed);
@@ -2546,7 +2611,7 @@ jobs:
               }
 
               if (arranger) {
-                  stateLabel.setText("Status: " + arranger->getStatusDetail(), juce::dontSendNotification);
+                  stateLabel.setText("Status: " + arranger->getStatusDetail() + " | Bar " + juce::String(scheduler.getCurrentBar()), juce::dontSendNotification);
                   rttLabel.setText("RTT: " + juce::String((int)std::round(arranger->getRttMs())) + " ms", juce::dontSendNotification);
               }
               latencyLabel.setText(
@@ -2782,10 +2847,11 @@ jobs:
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
           set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
+          include(FetchContent)
+
           if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
               add_subdirectory(JUCE)
           else()
-              include(FetchContent)
               FetchContent_Declare(juce
                   GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
                   GIT_TAG $ENV{JUCE_TAG}
@@ -2806,7 +2872,6 @@ jobs:
           set(USE_WS OFF CACHE BOOL "" FORCE)
           set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
-          include(FetchContent)
           FetchContent_Declare(ixwebsocket
               GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
               GIT_TAG v11.4.4)
