@@ -9,7 +9,8 @@ on:
 
 env:
   JUCE_TAG: 8.0.4
-  AFRINODE_SERVER_URL: "ws://13.140.90.83:8765/ws/session"
+  AFRINODE_SERVER_URL: ws://13.140.90.83:8765/ws/session
+  AFRINODE_ACCESS_TOKEN: ai-live-band-2024
 
 jobs:
   prepare-sources:
@@ -48,7 +49,7 @@ jobs:
                  #ifdef AFRINODE_DEFAULT_SERVER_URL
                   return juce::String(AFRINODE_DEFAULT_SERVER_URL).trim();
                  #else
-                  return juce::String();
+                  return juce::String("ws://13.140.90.83:8765/ws/session");
                  #endif
               }
 
@@ -64,7 +65,7 @@ jobs:
                  #ifdef AFRINODE_BUILD_TOKEN
                   return juce::String(AFRINODE_BUILD_TOKEN).trim();
                  #else
-                  return juce::String();
+                  return juce::String("ai-live-band-2024");
                  #endif
               }
 
@@ -3258,7 +3259,7 @@ jobs:
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
           set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
-          option(AFRINODE_EMBED_DEV_DEFAULTS "Embed optional dev server URL/token defines at build time" OFF)
+          option(AFRINODE_EMBED_DEV_DEFAULTS "Embed optional dev server URL/token defines at build time" ON)
 
           include(FetchContent)
 
@@ -3319,15 +3320,20 @@ jobs:
               JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:AILiveBand,JUCE_PRODUCT_NAME>"
               JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:AILiveBand,JUCE_VERSION>")
 
+          set(_default_ws_url "$ENV{AFRINODE_SERVER_URL}")
+          if(_default_ws_url STREQUAL "")
+              set(_default_ws_url "ws://13.140.90.83:8765/ws/session")
+          endif()
+
+          set(_default_ws_token "$ENV{AFRINODE_ACCESS_TOKEN}")
+          if(_default_ws_token STREQUAL "")
+              set(_default_ws_token "ai-live-band-2024")
+          endif()
+
           if(AFRINODE_EMBED_DEV_DEFAULTS)
-              if(DEFINED ENV{AFRINODE_SERVER_URL} AND NOT "$ENV{AFRINODE_SERVER_URL}" STREQUAL "")
-                  target_compile_definitions(AILiveBand PRIVATE
-                      AFRINODE_DEFAULT_SERVER_URL="$ENV{AFRINODE_SERVER_URL}")
-              endif()
-              if(DEFINED ENV{AFRINODE_ACCESS_TOKEN} AND NOT "$ENV{AFRINODE_ACCESS_TOKEN}" STREQUAL "")
-                  target_compile_definitions(AILiveBand PRIVATE
-                      AFRINODE_BUILD_TOKEN="$ENV{AFRINODE_ACCESS_TOKEN}")
-              endif()
+              target_compile_definitions(AILiveBand PRIVATE
+                  AFRINODE_DEFAULT_SERVER_URL="${_default_ws_url}"
+                  AFRINODE_BUILD_TOKEN="${_default_ws_token}")
           endif()
 
           if(WIN32)
@@ -3490,7 +3496,7 @@ jobs:
       - name: Configure and build (Linux)
         run: |
           set -euo pipefail
-          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DAFRINODE_EMBED_DEV_DEFAULTS=ON
+          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-linux --config Release -j"$(nproc)"
           mkdir -p dist/linux
           cp -r build-linux/AILiveBand_artefacts/Release/* dist/linux/
@@ -3524,7 +3530,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DUSE_MBEDTLS=OFF -DAFRINODE_EMBED_DEV_DEFAULTS=ON
+          cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DUSE_MBEDTLS=OFF
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
           Copy-Item -Recurse -Force build-win/AILiveBand_artefacts/Release/* dist-win/
@@ -3589,14 +3595,11 @@ jobs:
               -DUSE_TLS=OFF \
               -DUSE_SSL=OFF \
               -DUSE_MBEDTLS=OFF \
-              -DAFRINODE_EMBED_DEV_DEFAULTS=ON \
               -DCMAKE_BUILD_TYPE=Release
             cmake --build "build-android-$abi" --config Release -j"$(nproc)"
           done
 
       - name: Generate JUCE Android project, inject permissions, and build APK
-        env:
-          AFRINODE_ACCESS_TOKEN: ${{ secrets.AFRINODE_ACCESS_TOKEN }}
         run: |
           set -euo pipefail
           JUCE_SRC="$PWD/build-android-arm64-v8a/_deps/juce-src"
@@ -3694,14 +3697,6 @@ jobs:
               content = f.read()
 
           D = "$"
-          def_lines = [
-              'if(DEFINED ENV{AFRINODE_SERVER_URL} AND NOT "$ENV{AFRINODE_SERVER_URL}" STREQUAL "")',
-              '  target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="$ENV{AFRINODE_SERVER_URL}")',
-              'endif()',
-              'if(DEFINED ENV{AFRINODE_ACCESS_TOKEN} AND NOT "$ENV{AFRINODE_ACCESS_TOKEN}" STREQUAL "")',
-              '  target_compile_definitions(juce_jni PRIVATE AFRINODE_BUILD_TOKEN="$ENV{AFRINODE_ACCESS_TOKEN}")',
-              'endif()',
-          ]
           snippet = "\n".join([
               f'set(IXWS_SRC "{ixws_src}")',
               f'set(IXWS_BUILD_DIR "{D}{{CMAKE_CURRENT_BINARY_DIR}}/ixws_build")',
@@ -3715,7 +3710,7 @@ jobs:
               f'add_subdirectory("{D}{{IXWS_SRC}}" "{D}{{IXWS_BUILD_DIR}}")',
               f'target_include_directories(juce_jni PRIVATE "{D}{{IXWS_SRC}}")',
               'target_link_libraries(juce_jni ixwebsocket)',
-              *def_lines,
+              'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="ws://13.140.90.83:8765/ws/session" AFRINODE_BUILD_TOKEN="ai-live-band-2024")',
           ]) + "\n"
 
           marker = "target_link_libraries(juce_jni"
