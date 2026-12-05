@@ -655,7 +655,8 @@ jobs:
               std::unique_ptr<ix::WebSocket> webSocket;
               std::atomic<ConnectionState> connectionState { ConnectionState::Disconnected };
               std::atomic<bool> justOpened { false };
-              std::atomic<float> rttMs { 0.0f };
+              std::atomic<float> rttMs { -1.0f };
+              std::atomic<double> lastPingSentMs { 0.0 };
 
               mutable juce::CriticalSection statusLock;
               juce::String statusDetail { "idle" };
@@ -2285,6 +2286,9 @@ jobs:
           }
 
           void Arranger::start() {
+              if (webSocket && connectionState.load(std::memory_order_acquire) != ConnectionState::Disconnected) {
+                  return;
+              }
               stop();
               const juce::String baseUrl = AppConfig::serverUrl().trim();
               if (baseUrl.isEmpty()) {
@@ -2294,6 +2298,7 @@ jobs:
               }
 
               connectionState.store(ConnectionState::Connecting, std::memory_order_release);
+              rttMs.store(-1.0f, std::memory_order_relaxed);
               setStatusDetail("connecting");
 
               const juce::String token = AppConfig::accessToken().trim();
@@ -2301,6 +2306,7 @@ jobs:
 
               webSocket = std::make_unique<ix::WebSocket>();
               webSocket->setUrl(dialUrl.toStdString());
+              webSocket->setPingInterval(15);
 
               ix::WebSocketHttpHeaders headers;
               if (token.isNotEmpty()) {
@@ -2313,16 +2319,30 @@ jobs:
                   if (msg->type == ix::WebSocketMessageType::Open) {
                       connectionState.store(ConnectionState::Connected, std::memory_order_release);
                       justOpened.store(true, std::memory_order_release);
+                      lastPingSentMs.store(juce::Time::getMillisecondCounterHiRes(), std::memory_order_relaxed);
                       setStatusDetail("connected");
+                      DBG("Arranger WS Open");
                   } else if (msg->type == ix::WebSocketMessageType::Close) {
                       connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
-                      setStatusDetail("closed: " + juce::String(msg->closeInfo.code) + " " + juce::String(msg->closeInfo.reason));
+                      rttMs.store(-1.0f, std::memory_order_relaxed);
+                      juce::String detail = "closed: " + juce::String(msg->closeInfo.code) + " " + juce::String(msg->closeInfo.reason);
+                      setStatusDetail(detail);
+                      DBG("Arranger WS " + detail);
                   } else if (msg->type == ix::WebSocketMessageType::Error) {
                       connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
+                      rttMs.store(-1.0f, std::memory_order_relaxed);
                       // Avoid logging URL query parameters or bearer tokens
-                      setStatusDetail("ws error: " + juce::String(msg->errorInfo.reason));
+                      juce::String detail = "ws error: " + juce::String(msg->errorInfo.reason);
+                      setStatusDetail(detail);
+                      DBG("Arranger " + detail);
+                  } else if (msg->type == ix::WebSocketMessageType::Ping) {
+                      lastPingSentMs.store(juce::Time::getMillisecondCounterHiRes(), std::memory_order_relaxed);
                   } else if (msg->type == ix::WebSocketMessageType::Pong) {
-                      rttMs.store((float)msg->wireSize, std::memory_order_relaxed);
+                      const double nowMs = juce::Time::getMillisecondCounterHiRes();
+                      const double sentMs = lastPingSentMs.load(std::memory_order_relaxed);
+                      if (sentMs > 0.0 && nowMs >= sentMs) {
+                          rttMs.store((float)(nowMs - sentMs), std::memory_order_relaxed);
+                      }
                   } else if (msg->type == ix::WebSocketMessageType::Message) {
                       handleMessage(msg->str);
                   }
@@ -2337,6 +2357,7 @@ jobs:
                   webSocket.reset();
               }
               connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
+              rttMs.store(-1.0f, std::memory_order_relaxed);
               setStatusDetail("stopped");
           }
 
@@ -2527,6 +2548,7 @@ jobs:
               }
 
               payload->signature = computePlanSignature(*payload);
+              DBG("Arranger plan bar=" + juce::String(payload->bar) + " events=" + juce::String((int)payload->events.size()));
 
               const juce::ScopedLock sl(plansLock);
               for (int i = 0; i < 32; ++i) {
@@ -3019,7 +3041,11 @@ jobs:
               if (arranger) {
                   const juce::String secSuffix = serverSectionText.isNotEmpty() ? (" [" + serverSectionText + "]") : juce::String();
                   stateLabel.setText("Status: " + arranger->getStatusDetail() + " | Bar " + juce::String(scheduler.getCurrentBar()) + secSuffix, juce::dontSendNotification);
-                  rttLabel.setText("RTT: " + juce::String((int)std::round(arranger->getRttMs())) + " ms", juce::dontSendNotification);
+                  const float rtt = arranger->getRttMs();
+                  rttLabel.setText(
+                      rtt >= 0.0f ? ("RTT: " + juce::String((int)std::round(rtt)) + " ms") : juce::String("RTT: - ms"),
+                      juce::dontSendNotification
+                  );
               }
               latencyLabel.setText(
                   "Latency: " + juce::String((int)std::round(measuredOutputDelayMs.load(std::memory_order_relaxed))) + " ms",
@@ -3688,11 +3714,11 @@ jobs:
 
           grep -q "RECORD_AUDIO" Builds/Android/app/src/main/AndroidManifest.xml
 
-          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$IXWS_SRC" <<'PYEOF'
+          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$IXWS_SRC" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" <<'PYEOF'
           import os
           import sys
 
-          cmake_path, ixws_src = sys.argv[1], os.path.abspath(sys.argv[2]).replace("\\", "/")
+          cmake_path, ixws_src, ws_url, ws_token = sys.argv[1], os.path.abspath(sys.argv[2]).replace("\\", "/"), sys.argv[3], sys.argv[4]
           with open(cmake_path, "r", encoding="utf-8") as f:
               content = f.read()
 
@@ -3710,7 +3736,7 @@ jobs:
               f'add_subdirectory("{D}{{IXWS_SRC}}" "{D}{{IXWS_BUILD_DIR}}")',
               f'target_include_directories(juce_jni PRIVATE "{D}{{IXWS_SRC}}")',
               'target_link_libraries(juce_jni ixwebsocket)',
-              'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="ws://13.140.90.83:8765/ws/session" AFRINODE_BUILD_TOKEN="ai-live-band-2024")',
+              f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}")',
           ]) + "\n"
 
           marker = "target_link_libraries(juce_jni"
