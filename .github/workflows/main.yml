@@ -37,11 +37,11 @@ jobs:
           public:
               static juce::String serverUrl() {
                   if (const char* envUrl = std::getenv("AFRINODE_SERVER_URL")) {
-                      juce::String u(juce::CharPointer_UTF8(envUrl));
-                      if (u.trim().isNotEmpty())
-                          return u.trim();
+                      juce::String u = juce::String::fromUTF8(envUrl).trim();
+                      if (u.isNotEmpty())
+                          return u;
                   }
-                  juce::String stored = load().getValue("serverUrl", "").toString().trim();
+                  juce::String stored = load().getValue("serverUrl", "").trim();
                   if (stored.isNotEmpty())
                       return stored;
                  #ifdef AFRINODE_DEFAULT_SERVER_URL
@@ -53,11 +53,11 @@ jobs:
 
               static juce::String accessToken() {
                   if (const char* envTok = std::getenv("AFRINODE_ACCESS_TOKEN")) {
-                      juce::String t(juce::CharPointer_UTF8(envTok));
-                      if (t.trim().isNotEmpty())
-                          return t.trim();
+                      juce::String t = juce::String::fromUTF8(envTok).trim();
+                      if (t.isNotEmpty())
+                          return t;
                   }
-                  juce::String stored = load().getValue("accessToken", "").toString().trim();
+                  juce::String stored = load().getValue("accessToken", "").trim();
                   if (stored.isNotEmpty())
                       return stored;
                  #ifdef AFRINODE_BUILD_TOKEN
@@ -68,7 +68,7 @@ jobs:
               }
 
               static juce::String singerId() {
-                  juce::String s = load().getValue("singerId", "default_singer").toString().trim();
+                  juce::String s = load().getValue("singerId", "default_singer").trim();
                   return s.isNotEmpty() ? s : juce::String("default_singer");
               }
 
@@ -474,7 +474,6 @@ jobs:
               bool isPlanStale(const RawPlan& plan, int activeBar, double activeBeat) const;
               bool isDuplicatePlan(const RawPlan& plan) const;
               void rememberPlanSig(uint64_t sig);
-              bool isDuplicateEventInBar(uint64_t sig, int countSoFar) const;
               void applyPlanAtBar(const RawPlan& plan, SoundFontSynth& synth, bool updateActiveBar);
               void applyPendingPlansUpToBar(int bar, SoundFontSynth& synth);
               void drainPlanRing();
@@ -1088,22 +1087,24 @@ jobs:
 
           float medianOf(std::array<float, 8>& vals, int n) {
               if (n <= 0) return 0.0f;
+              const int count = std::min(n, 8);
               std::array<float, 8> sorted{};
-              for (int i = 0; i < n; ++i) sorted[(size_t)i] = vals[(size_t)i];
-              std::sort(sorted.begin(), sorted.begin() + n);
-              if (n % 2 == 1) return sorted[(size_t)(n / 2)];
-              return 0.5f * (sorted[(size_t)(n / 2 - 1)] + sorted[(size_t)(n / 2)]);
+              for (int i = 0; i < count; ++i) sorted[(size_t)i] = vals[(size_t)i];
+              std::sort(sorted.begin(), sorted.begin() + count);
+              if (count % 2 == 1) return sorted[(size_t)(count / 2)];
+              return 0.5f * (sorted[(size_t)(count / 2 - 1)] + sorted[(size_t)(count / 2)]);
           }
 
           int modeMidiOf(const std::array<int, 8>& vals, int n) {
               if (n <= 0) return -1;
+              const int count = std::min(n, 8);
               int bestMidi = vals[0];
               int bestCount = 0;
-              for (int i = 0; i < n; ++i) {
+              for (int i = 0; i < count; ++i) {
                   int candidate = vals[(size_t)i];
                   if (candidate < 0) continue;
                   int cnt = 0;
-                  for (int j = 0; j < n; ++j) {
+                  for (int j = 0; j < count; ++j) {
                       if (vals[(size_t)j] == candidate) ++cnt;
                   }
                   if (cnt > bestCount || (cnt == bestCount && i > 0)) {
@@ -1735,6 +1736,18 @@ jobs:
               h *= 1099511628211ULL;
               return h;
           }
+
+          void copyCStringSafe(char* dst, size_t dstSize, const char* src) {
+              if (!dst || dstSize == 0) return;
+              if (!src) {
+                  dst[0] = '\0';
+                  return;
+              }
+              const size_t len = std::strlen(src);
+              const size_t n = (len < dstSize - 1) ? len : (dstSize - 1);
+              std::memcpy(dst, src, n);
+              dst[n] = '\0';
+          }
           } // namespace
 
           Scheduler::Scheduler() {
@@ -1772,7 +1785,6 @@ jobs:
               int r = planRingRead.load(std::memory_order_acquire);
               int next = (w + 1) % kPlanRingSize;
               if (next == r) {
-                  // Drop oldest queued plan if ring is full so newer plans are not starved
                   r = (r + 1) % kPlanRingSize;
                   planRingRead.store(r, std::memory_order_release);
               }
@@ -1838,7 +1850,6 @@ jobs:
               if (plan.bar < 0) return true;
               if (plan.bar < activeBar - kLateBarGrace) return true;
               if (plan.bar == activeBar && activeBeat > kLateBeatGrace) {
-                  // Reject late plan arriving deep into an already-playing bar unless it carries events ahead of activeBeat
                   bool hasUpcoming = false;
                   for (int i = 0; i < plan.numEvents; ++i) {
                       if (plan.events[i].beat >= activeBeat - 0.05) {
@@ -1865,14 +1876,6 @@ jobs:
               seenPlanIdx = (seenPlanIdx + 1) % kRecentPlanHistory;
           }
 
-          bool Scheduler::isDuplicateEventInBar(uint64_t sig, int countSoFar) const {
-              if (sig == 0) return false;
-              for (int i = 0; i < countSoFar; ++i) {
-                  if (barSlots[0].events[i].eventSig == sig) return true;
-              }
-              return false;
-          }
-
           void Scheduler::applyPlanAtBar(const RawPlan& plan, SoundFontSynth& synth, bool updateActiveBar) {
               if (plan.bar < 0) return;
               rememberPlanSig(plan.planSig);
@@ -1885,10 +1888,8 @@ jobs:
               InstrumentSnapshot snap = instSnap[(size_t)(1 - nextIdx)];
               snap.activeBar = plan.bar;
               snap.tempo = plan.tempo;
-              std::strncpy(snap.section, plan.section, sizeof(snap.section) - 1);
-              snap.section[sizeof(snap.section) - 1] = '\0';
-              std::strncpy(snap.chord, plan.chord, sizeof(snap.chord) - 1);
-              snap.chord[sizeof(snap.chord) - 1] = '\0';
+              copyCStringSafe(snap.section, sizeof(snap.section), plan.section);
+              copyCStringSafe(snap.chord, sizeof(snap.chord), plan.chord);
 
               for (int ch = 0; ch < 16; ++ch) {
                   const ChannelMix& m = plan.mixer[ch];
@@ -1918,7 +1919,6 @@ jobs:
               barSlots[slotIdx].bar = plan.bar;
               barSlots[slotIdx].planSig = plan.planSig;
 
-              // Deduplicate events within the plan and clamp beat/duration to bar bounds
               int accepted = 0;
               for (int i = 0; i < plan.numEvents && accepted < kMaxEventsPerBar; ++i) {
                   ScheduledEvent ev = plan.events[i];
@@ -1955,7 +1955,6 @@ jobs:
                   numActiveEvents = barSlots[slotIdx].count;
                   for (int i = 0; i < numActiveEvents; ++i) {
                       activeEvents[i] = barSlots[slotIdx].events[i];
-                      // Only catch up on beat-0 events within a tight grace window without re-triggering already-fired notes
                       if (curPos > 0.0 && curPos <= 0.20 && activeEvents[i].beat < curPos) {
                           const double remDur = std::max(0.1, (activeEvents[i].beat + activeEvents[i].duration) - curPos);
                           bool alreadyFired = false;
@@ -1991,7 +1990,6 @@ jobs:
               const int activeBar = currentBar.load(std::memory_order_acquire);
               const double activeBeat = beatPosition.load(std::memory_order_acquire);
 
-              // Sort pending plans by bar ascending so out-of-order plans apply cleanly
               for (int i = 0; i < numPending; ++i) {
                   for (int j = i + 1; j < numPending; ++j) {
                       if (pendingPlans[j].bar < pendingPlans[i].bar) {
@@ -2028,7 +2026,6 @@ jobs:
                   if (numPending < kMaxBarSlots) {
                       pendingPlans[numPending++] = planRing[(size_t)r];
                   } else {
-                      // Evict earliest bar slot in pendingPlans to keep upcoming bars
                       int evictIdx = 0;
                       for (int k = 1; k < numPending; ++k) {
                           if (pendingPlans[k].bar < pendingPlans[evictIdx].bar) evictIdx = k;
@@ -2113,10 +2110,8 @@ jobs:
               for (int s = 0; s < 2; ++s) {
                   instSnap[s].activeBar = 0;
                   instSnap[s].tempo = 120.0;
-                  std::strncpy(instSnap[s].section, "verse", sizeof(instSnap[s].section) - 1);
-                  instSnap[s].section[sizeof(instSnap[s].section) - 1] = '\0';
-                  std::strncpy(instSnap[s].chord, "C", sizeof(instSnap[s].chord) - 1);
-                  instSnap[s].chord[sizeof(instSnap[s].chord) - 1] = '\0';
+                  copyCStringSafe(instSnap[s].section, sizeof(instSnap[s].section), "verse");
+                  copyCStringSafe(instSnap[s].chord, sizeof(instSnap[s].chord), "C");
                   for (int c = 0; c < 16; ++c) {
                       instSnap[s].ch[c].preset = -1;
                       instSnap[s].ch[c].present = false;
@@ -2319,11 +2314,11 @@ jobs:
                       setStatusDetail("connected");
                   } else if (msg->type == ix::WebSocketMessageType::Close) {
                       connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
-                      setStatusDetail("closed");
+                      setStatusDetail("closed: " + juce::String(msg->closeInfo.code) + " " + juce::String(msg->closeInfo.reason));
                   } else if (msg->type == ix::WebSocketMessageType::Error) {
                       connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
                       // Avoid logging URL query parameters or bearer tokens
-                      setStatusDetail("ws error: " + juce::String(msg->errorInfo.httpStatus) + " " + juce::String(msg->errorInfo.reason));
+                      setStatusDetail("ws error: " + juce::String(msg->errorInfo.reason));
                   } else if (msg->type == ix::WebSocketMessageType::Pong) {
                       rttMs.store((float)msg->wireSize, std::memory_order_relaxed);
                   } else if (msg->type == ix::WebSocketMessageType::Message) {
@@ -2551,6 +2546,20 @@ jobs:
           #include <cmath>
           #include <cstring>
           #include <vector>
+
+          namespace {
+          void copyCStringSafe(char* dst, size_t dstSize, const char* src) {
+              if (!dst || dstSize == 0) return;
+              if (!src) {
+                  dst[0] = '\0';
+                  return;
+              }
+              const size_t len = std::strlen(src);
+              const size_t n = (len < dstSize - 1) ? len : (dstSize - 1);
+              std::memcpy(dst, src, n);
+              dst[n] = '\0';
+          }
+          } // namespace
 
           MainComponent::MainComponent()
               : micLevelMeter(micLevelNormalized) {
@@ -2945,10 +2954,8 @@ jobs:
                       raw.bar = p->bar;
                       raw.tempo = p->tempo;
                       raw.planSig = p->signature;
-                      std::strncpy(raw.section, p->section.toRawUTF8(), sizeof(raw.section) - 1);
-                      raw.section[sizeof(raw.section) - 1] = '\0';
-                      std::strncpy(raw.chord, p->chord.toRawUTF8(), sizeof(raw.chord) - 1);
-                      raw.chord[sizeof(raw.chord) - 1] = '\0';
+                      copyCStringSafe(raw.section, sizeof(raw.section), p->section.toRawUTF8());
+                      copyCStringSafe(raw.chord, sizeof(raw.chord), p->chord.toRawUTF8());
 
                       raw.numEvents = std::min((int)p->events.size(), kMaxEventsPerBar);
                       for (int i = 0; i < raw.numEvents; ++i) {
@@ -3323,7 +3330,7 @@ jobs:
           endif()
 
           if(WIN32)
-              target_compile_definitions(AILiveBand PRIVATE NOMINMAX)
+              target_compile_definitions(AILiveBand PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
           endif()
 
           if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
