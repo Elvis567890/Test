@@ -345,6 +345,7 @@ jobs:
               ~SoundFontSynth();
 
               void initialize(double sampleRate);
+              bool isReady() const { return drySynth != nullptr || wetSynth != nullptr; }
               void noteOn(int channel, int midiNote, float velocity);
               void noteOff(int channel, int midiNote);
               void allNotesOff();
@@ -1544,8 +1545,14 @@ jobs:
               if (drySynth) { tsf_close(drySynth); drySynth = nullptr; }
               if (wetSynth) { tsf_close(wetSynth); wetSynth = nullptr; }
 
-              drySynth = tsf_load_memory(BinaryData::SoundFont_sf2, BinaryData::SoundFont_sf2Size);
-              wetSynth = tsf_load_memory(BinaryData::SoundFont_sf2, BinaryData::SoundFont_sf2Size);
+              if (BinaryData::SoundFont_sf2 != nullptr && BinaryData::SoundFont_sf2Size > 0) {
+                  drySynth = tsf_load_memory(BinaryData::SoundFont_sf2, BinaryData::SoundFont_sf2Size);
+                  wetSynth = tsf_load_memory(BinaryData::SoundFont_sf2, BinaryData::SoundFont_sf2Size);
+              }
+
+              if (!drySynth && !wetSynth) {
+                  DBG("SoundFontSynth ERROR: failed to load SoundFont.sf2");
+              }
 
               if (drySynth) {
                   tsf_set_output(drySynth, TSF_STEREO_INTERLEAVED, (int)sr, 0.0f);
@@ -2364,6 +2371,7 @@ jobs:
 
           void Arranger::sendStateJson(const juce::String& json) {
               if (!webSocket || !isConnected()) return;
+              DBG("Arranger sendState bytes=" + juce::String(json.length()));
               webSocket->sendText(json.toStdString());
           }
 
@@ -2416,6 +2424,9 @@ jobs:
                   frame.append(reinterpret_cast<const char*>(pcmBuf), 2);
               }
 
+              if ((meta.seq % 10ULL) == 1ULL) {
+                  DBG("Arranger sendAudioChunk seq=" + juce::String((juce::int64)meta.seq) + " samples=" + juce::String(numSamples));
+              }
               webSocket->sendBinary(frame);
           }
 
@@ -2475,10 +2486,16 @@ jobs:
 
           void Arranger::handleMessage(const std::string& text) {
               const juce::var parsed = juce::JSON::parse(juce::String::fromUTF8(text.c_str(), (int)text.size()));
-              if (!parsed.isObject()) return;
+              if (!parsed.isObject()) {
+                  DBG("Arranger non-object msg len=" + juce::String((int)text.size()));
+                  return;
+              }
 
               const juce::String msgType = parsed.getProperty("type", "").toString();
-              if (msgType.isNotEmpty() && msgType != "plan") return;
+              if (msgType.isNotEmpty() && msgType != "plan") {
+                  DBG("Arranger msg type=" + msgType);
+                  return;
+              }
 
               auto payload = std::make_shared<PlanPayload>();
               payload->bar = (int)parsed.getProperty("bar", 0);
@@ -3041,7 +3058,8 @@ jobs:
 
               if (arranger) {
                   const juce::String secSuffix = serverSectionText.isNotEmpty() ? (" [" + serverSectionText + "]") : juce::String();
-                  stateLabel.setText("Status: " + arranger->getStatusDetail() + " | Bar " + juce::String(scheduler.getCurrentBar()) + secSuffix, juce::dontSendNotification);
+                  const juce::String sfFlag = (audioSessionActive.load(std::memory_order_acquire) && !synth.isReady()) ? " [SF2:ERR]" : juce::String();
+                  stateLabel.setText("Status: " + arranger->getStatusDetail() + " | Bar " + juce::String(scheduler.getCurrentBar()) + secSuffix + sfFlag, juce::dontSendNotification);
                   const float rtt = arranger->getRttMs();
                   rttLabel.setText(
                       rtt >= 0.0f ? ("RTT: " + juce::String((int)std::round(rtt)) + " ms") : juce::String("RTT: - ms"),
