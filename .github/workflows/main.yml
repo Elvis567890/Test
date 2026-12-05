@@ -3595,6 +3595,8 @@ jobs:
           done
 
       - name: Generate JUCE Android project, inject permissions, and build APK
+        env:
+          AFRINODE_ACCESS_TOKEN: ${{ secrets.AFRINODE_ACCESS_TOKEN }}
         run: |
           set -euo pipefail
           JUCE_SRC="$PWD/build-android-arm64-v8a/_deps/juce-src"
@@ -3692,6 +3694,14 @@ jobs:
               content = f.read()
 
           D = "$"
+          def_lines = [
+              'if(DEFINED ENV{AFRINODE_SERVER_URL} AND NOT "$ENV{AFRINODE_SERVER_URL}" STREQUAL "")',
+              '  target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="$ENV{AFRINODE_SERVER_URL}")',
+              'endif()',
+              'if(DEFINED ENV{AFRINODE_ACCESS_TOKEN} AND NOT "$ENV{AFRINODE_ACCESS_TOKEN}" STREQUAL "")',
+              '  target_compile_definitions(juce_jni PRIVATE AFRINODE_BUILD_TOKEN="$ENV{AFRINODE_ACCESS_TOKEN}")',
+              'endif()',
+          ]
           snippet = "\n".join([
               f'set(IXWS_SRC "{ixws_src}")',
               f'set(IXWS_BUILD_DIR "{D}{{CMAKE_CURRENT_BINARY_DIR}}/ixws_build")',
@@ -3705,6 +3715,7 @@ jobs:
               f'add_subdirectory("{D}{{IXWS_SRC}}" "{D}{{IXWS_BUILD_DIR}}")',
               f'target_include_directories(juce_jni PRIVATE "{D}{{IXWS_SRC}}")',
               'target_link_libraries(juce_jni ixwebsocket)',
+              *def_lines,
           ]) + "\n"
 
           marker = "target_link_libraries(juce_jni"
