@@ -9,6 +9,7 @@ on:
 
 env:
   JUCE_TAG: 8.0.4
+  AFRINODE_SERVER_URL: "ws://13.140.90.83:8765/ws/session"
 
 jobs:
   prepare-sources:
@@ -3489,7 +3490,7 @@ jobs:
       - name: Configure and build (Linux)
         run: |
           set -euo pipefail
-          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DAFRINODE_EMBED_DEV_DEFAULTS=ON
           cmake --build build-linux --config Release -j"$(nproc)"
           mkdir -p dist/linux
           cp -r build-linux/AILiveBand_artefacts/Release/* dist/linux/
@@ -3523,7 +3524,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DUSE_MBEDTLS=OFF
+          cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DUSE_MBEDTLS=OFF -DAFRINODE_EMBED_DEV_DEFAULTS=ON
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
           Copy-Item -Recurse -Force build-win/AILiveBand_artefacts/Release/* dist-win/
@@ -3588,6 +3589,7 @@ jobs:
               -DUSE_TLS=OFF \
               -DUSE_SSL=OFF \
               -DUSE_MBEDTLS=OFF \
+              -DAFRINODE_EMBED_DEV_DEFAULTS=ON \
               -DCMAKE_BUILD_TYPE=Release
             cmake --build "build-android-$abi" --config Release -j"$(nproc)"
           done
