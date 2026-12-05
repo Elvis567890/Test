@@ -31,20 +31,62 @@ jobs:
           cat > Source/Config.h <<'EOF'
           #pragma once
           #include <JuceHeader.h>
+          #include <cstdlib>
 
           class AppConfig {
           public:
-              static juce::String serverUrl()      { return load().getValue("serverUrl", "ws://13.140.90.83:8765/ws/session"); }
-              static juce::String accessToken()    { return load().getValue("accessToken", "ai-live-band-2024"); }
-              static bool consentGiven()           { return load().getBoolValue("consent", false); }
-              static bool contributeToTraining()   { return load().getBoolValue("contributeToTraining", false); }
-              static int  retentionDays()          { return (int)load().getIntValue("retentionDays", 7); }
+              static juce::String serverUrl() {
+                  if (const char* envUrl = std::getenv("AFRINODE_SERVER_URL")) {
+                      juce::String u(juce::CharPointer_UTF8(envUrl));
+                      if (u.trim().isNotEmpty())
+                          return u.trim();
+                  }
+                  juce::String stored = load().getValue("serverUrl", "").toString().trim();
+                  if (stored.isNotEmpty())
+                      return stored;
+                 #ifdef AFRINODE_DEFAULT_SERVER_URL
+                  return juce::String(AFRINODE_DEFAULT_SERVER_URL).trim();
+                 #else
+                  return juce::String();
+                 #endif
+              }
 
-              static void setServerUrl(const juce::String& u)   { save("serverUrl", u); }
-              static void setAccessToken(const juce::String& t) { save("accessToken", t); }
-              static void setConsentGiven(bool v)               { save("consent", v); }
-              static void setContributeToTraining(bool v)       { save("contributeToTraining", v); }
-              static void setRetentionDays(int d)               { save("retentionDays", d); }
+              static juce::String accessToken() {
+                  if (const char* envTok = std::getenv("AFRINODE_ACCESS_TOKEN")) {
+                      juce::String t(juce::CharPointer_UTF8(envTok));
+                      if (t.trim().isNotEmpty())
+                          return t.trim();
+                  }
+                  juce::String stored = load().getValue("accessToken", "").toString().trim();
+                  if (stored.isNotEmpty())
+                      return stored;
+                 #ifdef AFRINODE_BUILD_TOKEN
+                  return juce::String(AFRINODE_BUILD_TOKEN).trim();
+                 #else
+                  return juce::String();
+                 #endif
+              }
+
+              static juce::String singerId() {
+                  juce::String s = load().getValue("singerId", "default_singer").toString().trim();
+                  return s.isNotEmpty() ? s : juce::String("default_singer");
+              }
+
+              static bool allowSingerMemory() {
+                  return load().getBoolValue("allowSingerMemory", true);
+              }
+
+              static bool consentGiven()         { return load().getBoolValue("consent", false); }
+              static bool contributeToTraining() { return load().getBoolValue("contributeToTraining", false); }
+              static int  retentionDays()        { return (int)load().getIntValue("retentionDays", 7); }
+
+              static void setServerUrl(const juce::String& u)       { save("serverUrl", u.trim()); }
+              static void setAccessToken(const juce::String& t)     { save("accessToken", t.trim()); }
+              static void setSingerId(const juce::String& s)        { save("singerId", s.trim()); }
+              static void setAllowSingerMemory(bool v)              { save("allowSingerMemory", v); }
+              static void setConsentGiven(bool v)                   { save("consent", v); }
+              static void setContributeToTraining(bool v)           { save("contributeToTraining", v); }
+              static void setRetentionDays(int d)                   { save("retentionDays", d); }
 
           private:
               static juce::PropertiesFile& load() {
@@ -346,16 +388,19 @@ jobs:
           #include <JuceHeader.h>
           #include <array>
           #include <atomic>
+          #include <cstdint>
           #include <random>
 
           class SoundFontSynth;
 
           struct ScheduledEvent {
+              int bar = 0;
               double beat = 0.0;
               int channel = 0;
               int midi = 60;
               float velocity = 0.8f;
               double duration = 0.5;
+              uint64_t eventSig = 0;
           };
 
           static constexpr int kMaxEventsPerBar = 64;
@@ -372,6 +417,9 @@ jobs:
           struct RawPlan {
               int bar = -1;
               double tempo = 120.0;
+              char section[32] { 0 };
+              char chord[24] { 0 };
+              uint64_t planSig = 0;
               int numEvents = 0;
               ScheduledEvent events[kMaxEventsPerBar];
               ChannelMix mixer[16];
@@ -382,6 +430,10 @@ jobs:
                   int preset = -1;
                   bool present = false;
               } ch[16];
+              int activeBar = 0;
+              double tempo = 120.0;
+              char section[32] { 0 };
+              char chord[24] { 0 };
           };
 
           class Scheduler {
@@ -389,15 +441,15 @@ jobs:
               Scheduler();
 
               void setSampleRate(double sr) { sampleRate = sr; }
-              void setTempo(double bpm) { tempo.store(bpm); }
-              double getTempo() const { return tempo.load(); }
-              void setFollowServerTempo(bool follow) { followServerTempo.store(follow); }
-              bool getFollowServerTempo() const { return followServerTempo.load(); }
+              void setTempo(double bpm) { tempo.store(bpm, std::memory_order_relaxed); }
+              double getTempo() const { return tempo.load(std::memory_order_relaxed); }
+              void setFollowServerTempo(bool follow) { followServerTempo.store(follow, std::memory_order_release); }
+              bool getFollowServerTempo() const { return followServerTempo.load(std::memory_order_acquire); }
               double getBeatsPerBar() const { return beatsPerBar; }
-              bool isRunning() const { return running.load(); }
+              bool isRunning() const { return running.load(std::memory_order_acquire); }
               bool isCountingIn() const { return countInRemaining > 0.0; }
-              int getCurrentBar() const { return currentBar.load(); }
-              double getBeatPosition() const { return beatPosition.load(); }
+              int getCurrentBar() const { return currentBar.load(std::memory_order_acquire); }
+              double getBeatPosition() const { return beatPosition.load(std::memory_order_acquire); }
 
               void start();
               void stop();
@@ -414,8 +466,15 @@ jobs:
               };
 
           private:
+              static constexpr int kLateBarGrace = 1;
+              static constexpr double kLateBeatGrace = 0.35;
+
               void applyStartRequestOnAudioThread(SoundFontSynth& synth);
               void seedDefaultGroove();
+              bool isPlanStale(const RawPlan& plan, int activeBar, double activeBeat) const;
+              bool isDuplicatePlan(const RawPlan& plan) const;
+              void rememberPlanSig(uint64_t sig);
+              bool isDuplicateEventInBar(uint64_t sig, int countSoFar) const;
               void applyPlanAtBar(const RawPlan& plan, SoundFontSynth& synth, bool updateActiveBar);
               void applyPendingPlansUpToBar(int bar, SoundFontSynth& synth);
               void drainPlanRing();
@@ -434,6 +493,7 @@ jobs:
               static constexpr int kMaxBarSlots = 16;
               static constexpr int kMaxOffs = 256;
               static constexpr int kMaxSliderMsgs = 64;
+              static constexpr int kRecentPlanHistory = 32;
               static constexpr int kClickMidi = 76;
 
               double sampleRate = 44100.0;
@@ -452,6 +512,7 @@ jobs:
 
               struct BarSlot {
                   int bar = -1;
+                  uint64_t planSig = 0;
                   int count = 0;
                   ScheduledEvent events[kMaxEventsPerBar];
               };
@@ -460,9 +521,15 @@ jobs:
               RawPlan pendingPlans[kMaxBarSlots];
               int numPending = 0;
 
+              uint64_t seenPlanSigs[kRecentPlanHistory] { 0 };
+              int seenPlanIdx = 0;
+
+              uint64_t triggeredEventSigs[kMaxEventsPerBar] { 0 };
+              int triggeredEventCount = 0;
+              int triggeredEventBar = -1;
+
               ScheduledEvent activeEvents[kMaxEventsPerBar];
               int numActiveEvents = 0;
-              int eventCursor = 0;
 
               ScheduledEvent lastGoodEvents[kMaxEventsPerBar];
               int lastGoodEventCount = 0;
@@ -503,26 +570,48 @@ jobs:
           #pragma once
           #include <JuceHeader.h>
           #include "Scheduler.h"
+          #include <array>
           #include <atomic>
           #include <cstdint>
           #include <memory>
+          #include <string>
           #include <vector>
 
           namespace ix { class WebSocket; }
+
+          struct AudioChunkHeaderMeta {
+              juce::String sessionId;
+              uint64_t seq = 0;
+              int64_t tMs = 0;
+              bool consent = false;
+              juce::String singerId;
+              bool allowSingerMemory = true;
+              double tempo = 120.0;
+              juce::String key = "C";
+              juce::String chord = "C";
+              int bar = 0;
+              double beat = 0.0;
+              juce::String section = "verse";
+              juce::String style = "auto";
+              int sampleRate = 16000;
+              int channels = 1;
+          };
 
           struct PlanPayload {
               int bar = 0;
               double tempo = 120.0;
               juce::String section;
               juce::String chord;
+              uint64_t signature = 0;
 
               struct Event {
-                  double bar;
-                  double beat;
-                  int channel;
-                  int midi;
-                  float velocity;
-                  double duration;
+                  int bar = 0;
+                  double beat = 0.0;
+                  int channel = 0;
+                  int midi = 60;
+                  float velocity = 0.8f;
+                  double duration = 0.5;
+                  uint64_t eventSig = 0;
               };
 
               std::vector<Event> events;
@@ -543,18 +632,24 @@ jobs:
               void start();
               void stop();
               void sendStateJson(const juce::String& json);
-              void sendRawAudioPcm16(const int16_t* samples, int numSamples, int sampleRate, int channels);
+
+              // Exact backend wire format:
+              // [4-byte big-endian uint32 header length][UTF-8 JSON header][signed 16-bit little-endian PCM]
+              void sendAudioChunk(const AudioChunkHeaderMeta& meta, const int16_t* samples, int numSamples);
+
               std::vector<std::shared_ptr<PlanPayload>> drainPlans();
 
-              bool isConnected() const { return connectionState.load() == ConnectionState::Connected; }
-              ConnectionState getConnectionState() const { return connectionState.load(); }
+              bool isConnected() const { return connectionState.load(std::memory_order_acquire) == ConnectionState::Connected; }
+              ConnectionState getConnectionState() const { return connectionState.load(std::memory_order_acquire); }
               juce::String getStatusDetail() const;
-              float getRttMs() const { return rttMs.load(); }
+              float getRttMs() const { return rttMs.load(std::memory_order_relaxed); }
               bool consumeJustOpened();
 
           private:
               void setStatusDetail(const juce::String& s);
               void handleMessage(const std::string& text);
+              static uint64_t computePlanSignature(const PlanPayload& p);
+              static uint64_t computeEventSignature(int bar, double beat, int ch, int midi, double dur, float vel);
 
               std::unique_ptr<ix::WebSocket> webSocket;
               std::atomic<ConnectionState> connectionState { ConnectionState::Disconnected };
@@ -566,6 +661,8 @@ jobs:
 
               mutable juce::CriticalSection plansLock;
               std::vector<std::shared_ptr<PlanPayload>> pendingPlans;
+              uint64_t recentPlanSigs[32] { 0 };
+              int recentPlanSigIdx = 0;
           };
           EOF
 
@@ -584,6 +681,7 @@ jobs:
           #include <atomic>
           #include <cstdint>
           #include <memory>
+          #include <vector>
 
           class MainComponent : public juce::Component,
                                 public juce::AudioIODeviceCallback,
@@ -633,7 +731,11 @@ jobs:
 
               juce::AbstractFifo rawAudioFifo { kRawAudioRingSamples };
               std::array<float, (size_t)kRawAudioRingSamples> rawAudioRing{};
+              std::vector<int16_t> pcmScratch;
 
+              juce::String sessionId;
+              uint64_t audioSeq = 0;
+              double sessionStartMs = 0.0;
               double micLevelNormalized = 0.0;
 
               juce::Label noteLabel, chordLabel, stateLabel, keyLabel, tempoLabel,
@@ -670,6 +772,7 @@ jobs:
               std::atomic<float> userKeyConf { 0.0f };
 
               juce::String serverChordText;
+              juce::String serverSectionText;
               std::vector<NoteEventRecord> pendingNotesForSend;
               double lastSendMs = 0.0;
               double lastAudioSendMs = 0.0;
@@ -1624,6 +1727,15 @@ jobs:
           #include "SoundFontSynth.h"
           #include <algorithm>
           #include <cmath>
+          #include <cstring>
+
+          namespace {
+          uint64_t fnv1aMix(uint64_t h, uint64_t v) {
+              h ^= v;
+              h *= 1099511628211ULL;
+              return h;
+          }
+          } // namespace
 
           Scheduler::Scheduler() {
               for (int i = 0; i < 16; ++i) {
@@ -1647,16 +1759,23 @@ jobs:
               running.store(false, std::memory_order_release);
               countInRemaining = 0.0;
               numOffs = 0;
-              eventCursor = 0;
+              numActiveEvents = 0;
+              triggeredEventCount = 0;
+              triggeredEventBar = -1;
               beatPosition.store(0.0, std::memory_order_release);
               currentBar.store(0, std::memory_order_release);
           }
 
           void Scheduler::queuePlan(const RawPlan& plan) {
+              if (plan.bar < 0) return;
               int w = planRingWrite.load(std::memory_order_relaxed);
               int r = planRingRead.load(std::memory_order_acquire);
               int next = (w + 1) % kPlanRingSize;
-              if (next == r) return;
+              if (next == r) {
+                  // Drop oldest queued plan if ring is full so newer plans are not starved
+                  r = (r + 1) % kPlanRingSize;
+                  planRingRead.store(r, std::memory_order_release);
+              }
               planRing[(size_t)w] = plan;
               planRingWrite.store(next, std::memory_order_release);
           }
@@ -1679,7 +1798,10 @@ jobs:
               if (!startRequested.exchange(false, std::memory_order_acq_rel)) return;
               synth.allNotesOff();
               numOffs = 0;
-              eventCursor = 0;
+              triggeredEventCount = 0;
+              triggeredEventBar = -1;
+              for (int i = 0; i < kRecentPlanHistory; ++i) seenPlanSigs[i] = 0;
+              seenPlanIdx = 0;
               countInRemaining = beatsPerBar;
               countInBeatsElapsed = 0.0;
               lastCountInIdx = -1;
@@ -1694,32 +1816,80 @@ jobs:
               const int triad[3] = { 60, 64, 67 };
               for (int b = 0; b < 4; ++b) {
                   if (defaultGrooveCount < kMaxEventsPerBar) {
-                      defaultGroove[defaultGrooveCount++] = { (double)b, 9, 36, 0.75f, 0.25 };
+                      defaultGroove[defaultGrooveCount++] = { 0, (double)b, 9, 36, 0.75f, 0.25, 0 };
                   }
                   if (defaultGrooveCount < kMaxEventsPerBar) {
-                      defaultGroove[defaultGrooveCount++] = { (double)b + 0.5, 9, 42, 0.55f, 0.25 };
+                      defaultGroove[defaultGrooveCount++] = { 0, (double)b + 0.5, 9, 42, 0.55f, 0.25, 0 };
                   }
                   if (defaultGrooveCount < kMaxEventsPerBar) {
-                      defaultGroove[defaultGrooveCount++] = { (double)b, 1, 36, 0.70f, 0.80 };
+                      defaultGroove[defaultGrooveCount++] = { 0, (double)b, 1, 36, 0.70f, 0.80, 0 };
                   }
                   if (b == 0 || b == 2) {
                       for (int n : triad) {
                           if (defaultGrooveCount < kMaxEventsPerBar) {
-                              defaultGroove[defaultGrooveCount++] = { (double)b, 0, n, 0.60f, 1.80 };
+                              defaultGroove[defaultGrooveCount++] = { 0, (double)b, 0, n, 0.60f, 1.80, 0 };
                           }
                       }
                   }
               }
           }
 
+          bool Scheduler::isPlanStale(const RawPlan& plan, int activeBar, double activeBeat) const {
+              if (plan.bar < 0) return true;
+              if (plan.bar < activeBar - kLateBarGrace) return true;
+              if (plan.bar == activeBar && activeBeat > kLateBeatGrace) {
+                  // Reject late plan arriving deep into an already-playing bar unless it carries events ahead of activeBeat
+                  bool hasUpcoming = false;
+                  for (int i = 0; i < plan.numEvents; ++i) {
+                      if (plan.events[i].beat >= activeBeat - 0.05) {
+                          hasUpcoming = true;
+                          break;
+                      }
+                  }
+                  if (!hasUpcoming && plan.numEvents > 0) return true;
+              }
+              return false;
+          }
+
+          bool Scheduler::isDuplicatePlan(const RawPlan& plan) const {
+              if (plan.planSig == 0) return false;
+              for (int i = 0; i < kRecentPlanHistory; ++i) {
+                  if (seenPlanSigs[i] == plan.planSig) return true;
+              }
+              return false;
+          }
+
+          void Scheduler::rememberPlanSig(uint64_t sig) {
+              if (sig == 0) return;
+              seenPlanSigs[(size_t)seenPlanIdx] = sig;
+              seenPlanIdx = (seenPlanIdx + 1) % kRecentPlanHistory;
+          }
+
+          bool Scheduler::isDuplicateEventInBar(uint64_t sig, int countSoFar) const {
+              if (sig == 0) return false;
+              for (int i = 0; i < countSoFar; ++i) {
+                  if (barSlots[0].events[i].eventSig == sig) return true;
+              }
+              return false;
+          }
+
           void Scheduler::applyPlanAtBar(const RawPlan& plan, SoundFontSynth& synth, bool updateActiveBar) {
               if (plan.bar < 0) return;
-              if (followServerTempo.load(std::memory_order_relaxed) && plan.tempo >= 40.0 && plan.tempo <= 240.0) {
+              rememberPlanSig(plan.planSig);
+
+              if (followServerTempo.load(std::memory_order_acquire) && plan.tempo >= 40.0 && plan.tempo <= 240.0) {
                   tempo.store(plan.tempo, std::memory_order_relaxed);
               }
 
               int nextIdx = 1 - instSnapIdx.load(std::memory_order_relaxed);
               InstrumentSnapshot snap = instSnap[(size_t)(1 - nextIdx)];
+              snap.activeBar = plan.bar;
+              snap.tempo = plan.tempo;
+              std::strncpy(snap.section, plan.section, sizeof(snap.section) - 1);
+              snap.section[sizeof(snap.section) - 1] = '\0';
+              std::strncpy(snap.chord, plan.chord, sizeof(snap.chord) - 1);
+              snap.chord[sizeof(snap.chord) - 1] = '\0';
+
               for (int ch = 0; ch < 16; ++ch) {
                   const ChannelMix& m = plan.mixer[ch];
                   if (m.present) {
@@ -1746,20 +1916,67 @@ jobs:
 
               int slotIdx = plan.bar % kMaxBarSlots;
               barSlots[slotIdx].bar = plan.bar;
-              barSlots[slotIdx].count = std::min(plan.numEvents, kMaxEventsPerBar);
-              for (int i = 0; i < barSlots[slotIdx].count; ++i) {
-                  barSlots[slotIdx].events[i] = plan.events[i];
+              barSlots[slotIdx].planSig = plan.planSig;
+
+              // Deduplicate events within the plan and clamp beat/duration to bar bounds
+              int accepted = 0;
+              for (int i = 0; i < plan.numEvents && accepted < kMaxEventsPerBar; ++i) {
+                  ScheduledEvent ev = plan.events[i];
+                  ev.bar = plan.bar;
+                  ev.beat = std::max(0.0, std::min(beatsPerBar - 0.001, ev.beat));
+                  ev.duration = std::max(0.05, std::min(beatsPerBar - ev.beat, ev.duration));
+                  if (ev.channel < 0 || ev.channel >= 16 || ev.midi < 0 || ev.midi > 127) continue;
+
+                  uint64_t esig = ev.eventSig;
+                  if (esig == 0) {
+                      esig = 14695981039346656037ULL;
+                      esig = fnv1aMix(esig, (uint64_t)ev.bar);
+                      esig = fnv1aMix(esig, (uint64_t)std::llround(ev.beat * 1000.0));
+                      esig = fnv1aMix(esig, (uint64_t)ev.channel);
+                      esig = fnv1aMix(esig, (uint64_t)ev.midi);
+                      ev.eventSig = esig;
+                  }
+
+                  bool dup = false;
+                  for (int k = 0; k < accepted; ++k) {
+                      if (barSlots[slotIdx].events[k].eventSig == esig) {
+                          dup = true;
+                          break;
+                      }
+                  }
+                  if (!dup) {
+                      barSlots[slotIdx].events[accepted++] = ev;
+                  }
               }
+              barSlots[slotIdx].count = accepted;
 
               if (updateActiveBar) {
-                  const double curPos = beatPosition.load(std::memory_order_relaxed);
+                  const double curPos = beatPosition.load(std::memory_order_acquire);
                   numActiveEvents = barSlots[slotIdx].count;
                   for (int i = 0; i < numActiveEvents; ++i) {
                       activeEvents[i] = barSlots[slotIdx].events[i];
-                      // If a plan arrives mid-bar, trigger beat-0 events that were just missed
-                      if (curPos > 0.0 && curPos < 0.5 && activeEvents[i].beat < curPos) {
+                      // Only catch up on beat-0 events within a tight grace window without re-triggering already-fired notes
+                      if (curPos > 0.0 && curPos <= 0.20 && activeEvents[i].beat < curPos) {
                           const double remDur = std::max(0.1, (activeEvents[i].beat + activeEvents[i].duration) - curPos);
-                          triggerNoteOnClean(activeEvents[i].channel, activeEvents[i].midi, activeEvents[i].velocity, curPos + remDur, synth);
+                          bool alreadyFired = false;
+                          if (triggeredEventBar == plan.bar) {
+                              for (int t = 0; t < triggeredEventCount; ++t) {
+                                  if (triggeredEventSigs[t] == activeEvents[i].eventSig) {
+                                      alreadyFired = true;
+                                      break;
+                                  }
+                              }
+                          }
+                          if (!alreadyFired) {
+                              if (triggeredEventBar != plan.bar) {
+                                  triggeredEventBar = plan.bar;
+                                  triggeredEventCount = 0;
+                              }
+                              if (triggeredEventCount < kMaxEventsPerBar) {
+                                  triggeredEventSigs[triggeredEventCount++] = activeEvents[i].eventSig;
+                              }
+                              triggerNoteOnClean(activeEvents[i].channel, activeEvents[i].midi, activeEvents[i].velocity, curPos + remDur, synth);
+                          }
                       }
                   }
                   if (numActiveEvents > 0) {
@@ -1771,9 +1988,28 @@ jobs:
           }
 
           void Scheduler::applyPendingPlansUpToBar(int bar, SoundFontSynth& synth) {
-              const int activeBar = currentBar.load(std::memory_order_relaxed);
+              const int activeBar = currentBar.load(std::memory_order_acquire);
+              const double activeBeat = beatPosition.load(std::memory_order_acquire);
+
+              // Sort pending plans by bar ascending so out-of-order plans apply cleanly
+              for (int i = 0; i < numPending; ++i) {
+                  for (int j = i + 1; j < numPending; ++j) {
+                      if (pendingPlans[j].bar < pendingPlans[i].bar) {
+                          RawPlan tmp = pendingPlans[i];
+                          pendingPlans[i] = pendingPlans[j];
+                          pendingPlans[j] = tmp;
+                      }
+                  }
+              }
+
               int remaining = 0;
               for (int i = 0; i < numPending; ++i) {
+                  if (isPlanStale(pendingPlans[i], activeBar, activeBeat)) {
+                      continue;
+                  }
+                  if (isDuplicatePlan(pendingPlans[i]) && pendingPlans[i].bar != activeBar) {
+                      continue;
+                  }
                   if (pendingPlans[i].bar == activeBar && countInRemaining <= 0.0) {
                       applyPlanAtBar(pendingPlans[i], synth, true);
                   } else if (pendingPlans[i].bar <= bar) {
@@ -1792,7 +2028,12 @@ jobs:
                   if (numPending < kMaxBarSlots) {
                       pendingPlans[numPending++] = planRing[(size_t)r];
                   } else {
-                      pendingPlans[kMaxBarSlots - 1] = planRing[(size_t)r];
+                      // Evict earliest bar slot in pendingPlans to keep upcoming bars
+                      int evictIdx = 0;
+                      for (int k = 1; k < numPending; ++k) {
+                          if (pendingPlans[k].bar < pendingPlans[evictIdx].bar) evictIdx = k;
+                      }
+                      pendingPlans[evictIdx] = planRing[(size_t)r];
                   }
                   r = (r + 1) % kPlanRingSize;
               }
@@ -1831,7 +2072,8 @@ jobs:
               applyPendingPlansUpToBar(bar, synth);
               int slotIdx = bar % kMaxBarSlots;
               numActiveEvents = 0;
-              eventCursor = 0;
+              triggeredEventBar = bar;
+              triggeredEventCount = 0;
 
               if (barSlots[slotIdx].bar == bar && barSlots[slotIdx].count > 0) {
                   numActiveEvents = barSlots[slotIdx].count;
@@ -1841,10 +2083,16 @@ jobs:
                   for (int i = 0; i < lastGoodEventCount; ++i) lastGoodEvents[i] = activeEvents[i];
               } else if (lastGoodEventCount > 0) {
                   numActiveEvents = lastGoodEventCount;
-                  for (int i = 0; i < numActiveEvents; ++i) activeEvents[i] = lastGoodEvents[i];
+                  for (int i = 0; i < numActiveEvents; ++i) {
+                      activeEvents[i] = lastGoodEvents[i];
+                      activeEvents[i].bar = bar;
+                  }
               } else {
                   numActiveEvents = defaultGrooveCount;
-                  for (int i = 0; i < numActiveEvents; ++i) activeEvents[i] = defaultGroove[i];
+                  for (int i = 0; i < numActiveEvents; ++i) {
+                      activeEvents[i] = defaultGroove[i];
+                      activeEvents[i].bar = bar;
+                  }
               }
           }
 
@@ -1855,6 +2103,7 @@ jobs:
           void Scheduler::clearBarSlots() {
               for (int i = 0; i < kMaxBarSlots; ++i) {
                   barSlots[i].bar = -1;
+                  barSlots[i].planSig = 0;
                   barSlots[i].count = 0;
               }
               numPending = 0;
@@ -1862,6 +2111,12 @@ jobs:
 
           void Scheduler::resetSnapshot() {
               for (int s = 0; s < 2; ++s) {
+                  instSnap[s].activeBar = 0;
+                  instSnap[s].tempo = 120.0;
+                  std::strncpy(instSnap[s].section, "verse", sizeof(instSnap[s].section) - 1);
+                  instSnap[s].section[sizeof(instSnap[s].section) - 1] = '\0';
+                  std::strncpy(instSnap[s].chord, "C", sizeof(instSnap[s].chord) - 1);
+                  instSnap[s].chord[sizeof(instSnap[s].chord) - 1] = '\0';
                   for (int c = 0; c < 16; ++c) {
                       instSnap[s].ch[c].preset = -1;
                       instSnap[s].ch[c].present = false;
@@ -1913,7 +2168,7 @@ jobs:
               const double beatsThisBlock = ((double)numSamples / sr) * (bpm / 60.0);
 
               advanceFades(beatsThisBlock);
-              applyPendingPlansUpToBar(currentBar.load(std::memory_order_relaxed), synth);
+              applyPendingPlansUpToBar(currentBar.load(std::memory_order_acquire), synth);
               for (int ch = 0; ch < 16; ++ch) applyVolumeForChannel(ch, synth);
 
               if (countInRemaining > 0.0) {
@@ -1937,17 +2192,37 @@ jobs:
                   return;
               }
 
-              double pos = beatPosition.load(std::memory_order_relaxed);
-              int bar = currentBar.load(std::memory_order_relaxed);
+              double pos = beatPosition.load(std::memory_order_acquire);
+              int bar = currentBar.load(std::memory_order_acquire);
               double nextPos = pos + beatsThisBlock;
 
-              while (nextPos >= beatsPerBar) {
+              auto fireRangeInCurrentBar = [&](double startB, double endB, int bNum) {
+                  if (triggeredEventBar != bNum) {
+                      triggeredEventBar = bNum;
+                      triggeredEventCount = 0;
+                  }
                   for (int i = 0; i < numActiveEvents; ++i) {
                       const auto& ev = activeEvents[i];
-                      if (ev.beat >= pos && ev.beat < beatsPerBar) {
-                          triggerNoteOnClean(ev.channel, ev.midi, ev.velocity, ev.beat + ev.duration, synth);
+                      if (ev.beat >= startB && ev.beat < endB) {
+                          bool already = false;
+                          for (int t = 0; t < triggeredEventCount; ++t) {
+                              if (triggeredEventSigs[t] == ev.eventSig) {
+                                  already = true;
+                                  break;
+                              }
+                          }
+                          if (!already) {
+                              if (triggeredEventCount < kMaxEventsPerBar) {
+                                  triggeredEventSigs[triggeredEventCount++] = ev.eventSig;
+                              }
+                              triggerNoteOnClean(ev.channel, ev.midi, ev.velocity, ev.beat + ev.duration, synth);
+                          }
                       }
                   }
+              };
+
+              while (nextPos >= beatsPerBar) {
+                  fireRangeInCurrentBar(pos, beatsPerBar, bar);
                   fireDueNoteOffs(beatsPerBar, synth);
                   nextPos -= beatsPerBar;
                   for (int i = 0; i < numOffs; ++i) offs[i].beat -= beatsPerBar;
@@ -1957,13 +2232,7 @@ jobs:
                   pos = 0.0;
               }
 
-              for (int i = 0; i < numActiveEvents; ++i) {
-                  const auto& ev = activeEvents[i];
-                  if (ev.beat >= pos && ev.beat < nextPos) {
-                      triggerNoteOnClean(ev.channel, ev.midi, ev.velocity, ev.beat + ev.duration, synth);
-                  }
-              }
-
+              fireRangeInCurrentBar(pos, nextPos, bar);
               fireDueNoteOffs(nextPos, synth);
               beatPosition.store(nextPos, std::memory_order_release);
           }
@@ -1981,6 +2250,7 @@ jobs:
           #include "Arranger.h"
           #include "Config.h"
           #include <algorithm>
+          #include <cmath>
           #include <cstring>
 
           namespace {
@@ -1990,6 +2260,21 @@ jobs:
               if (url.contains("token=")) return url;
               const juce::String sep = url.contains("?") ? "&" : "?";
               return url + sep + "token=" + juce::URL::addEscapeChars(token.trim(), false);
+          }
+
+          uint64_t mix64(uint64_t h, uint64_t v) {
+              h ^= v;
+              h *= 1099511628211ULL;
+              return h;
+          }
+
+          uint64_t hashString64(const juce::String& s) {
+              uint64_t h = 14695981039346656037ULL;
+              const char* utf8 = s.toRawUTF8();
+              for (size_t i = 0; utf8[i] != '\0'; ++i) {
+                  h = mix64(h, (unsigned char)utf8[i]);
+              }
+              return h;
           }
           } // namespace
 
@@ -2006,7 +2291,7 @@ jobs:
               stop();
               const juce::String baseUrl = AppConfig::serverUrl().trim();
               if (baseUrl.isEmpty()) {
-                  setStatusDetail("no server URL");
+                  setStatusDetail("no server URL configured");
                   connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
                   return;
               }
@@ -2037,7 +2322,8 @@ jobs:
                       setStatusDetail("closed");
                   } else if (msg->type == ix::WebSocketMessageType::Error) {
                       connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
-                      setStatusDetail(juce::String(msg->errorInfo.reason));
+                      // Avoid logging URL query parameters or bearer tokens
+                      setStatusDetail("ws error: " + juce::String(msg->errorInfo.httpStatus) + " " + juce::String(msg->errorInfo.reason));
                   } else if (msg->type == ix::WebSocketMessageType::Pong) {
                       rttMs.store((float)msg->wireSize, std::memory_order_relaxed);
                   } else if (msg->type == ix::WebSocketMessageType::Message) {
@@ -2062,40 +2348,53 @@ jobs:
               webSocket->sendText(json.toStdString());
           }
 
-          void Arranger::sendRawAudioPcm16(const int16_t* samples, int numSamples, int sampleRate, int channels) {
+          void Arranger::sendAudioChunk(const AudioChunkHeaderMeta& meta, const int16_t* samples, int numSamples) {
               if (!webSocket || !isConnected() || samples == nullptr || numSamples <= 0) return;
 
-              const size_t numBytes = (size_t)numSamples * sizeof(int16_t);
+              juce::DynamicObject::Ptr hdrObj = new juce::DynamicObject();
+              hdrObj->setProperty("type", "audio_chunk");
+              hdrObj->setProperty("session_id", meta.sessionId);
+              hdrObj->setProperty("seq", (juce::int64)meta.seq);
+              hdrObj->setProperty("t_ms", (juce::int64)meta.tMs);
+              hdrObj->setProperty("consent", meta.consent);
+              hdrObj->setProperty("singer_id", meta.singerId);
+              hdrObj->setProperty("allow_singer_memory", meta.allowSingerMemory);
+              hdrObj->setProperty("tempo", meta.tempo);
+              hdrObj->setProperty("key", meta.key);
+              hdrObj->setProperty("chord", meta.chord);
+              hdrObj->setProperty("bar", meta.bar);
+              hdrObj->setProperty("beat", meta.beat);
+              hdrObj->setProperty("section", meta.section);
+              hdrObj->setProperty("style", meta.style);
+              hdrObj->setProperty("sample_rate", meta.sampleRate);
+              hdrObj->setProperty("channels", meta.channels);
+              hdrObj->setProperty("encoding", "pcm_s16le");
+
+              const std::string hdrJson = juce::JSON::toString(juce::var(hdrObj.get()), false).toStdString();
+              const uint32_t hdrLen = (uint32_t)hdrJson.size();
+              const size_t pcmBytes = (size_t)numSamples * sizeof(int16_t);
+
               std::string frame;
-              frame.reserve(16 + numBytes);
+              frame.reserve(4 + hdrJson.size() + pcmBytes);
 
-              const uint32_t magic = 0x52415731u; // "RAW1"
-              const uint32_t sr32 = (uint32_t)std::max(1, sampleRate);
-              const uint32_t ch32 = (uint32_t)std::max(1, channels);
-              const uint32_t n32  = (uint32_t)numSamples;
-
-              auto appendU32 = [&frame](uint32_t v) {
-                  unsigned char b[4] = {
-                      (unsigned char)(v & 0xffu),
-                      (unsigned char)((v >> 8) & 0xffu),
-                      (unsigned char)((v >> 16) & 0xffu),
-                      (unsigned char)((v >> 24) & 0xffu),
-                  };
-                  frame.append(reinterpret_cast<const char*>(b), 4);
+              // 4-byte big-endian (>I) UTF-8 JSON header length
+              unsigned char lenBuf[4] = {
+                  (unsigned char)((hdrLen >> 24) & 0xffu),
+                  (unsigned char)((hdrLen >> 16) & 0xffu),
+                  (unsigned char)((hdrLen >> 8) & 0xffu),
+                  (unsigned char)(hdrLen & 0xffu),
               };
+              frame.append(reinterpret_cast<const char*>(lenBuf), 4);
+              frame.append(hdrJson);
 
-              appendU32(magic);
-              appendU32(sr32);
-              appendU32(ch32);
-              appendU32(n32);
-
+              // Signed 16-bit little-endian PCM samples
               for (int i = 0; i < numSamples; ++i) {
-                  const int16_t s = samples[i];
-                  unsigned char pcmBytes[2] = {
-                      (unsigned char)((uint16_t)s & 0xffu),
-                      (unsigned char)(((uint16_t)s >> 8) & 0xffu),
+                  const uint16_t u16 = (uint16_t)samples[i];
+                  unsigned char pcmBuf[2] = {
+                      (unsigned char)(u16 & 0xffu),
+                      (unsigned char)((u16 >> 8) & 0xffu),
                   };
-                  frame.append(reinterpret_cast<const char*>(pcmBytes), 2);
+                  frame.append(reinterpret_cast<const char*>(pcmBuf), 2);
               }
 
               webSocket->sendBinary(frame);
@@ -2122,9 +2421,45 @@ jobs:
               statusDetail = s;
           }
 
+          uint64_t Arranger::computeEventSignature(int bar, double beat, int ch, int midi, double dur, float vel) {
+              uint64_t h = 14695981039346656037ULL;
+              h = mix64(h, (uint64_t)bar);
+              h = mix64(h, (uint64_t)std::llround(beat * 1000.0));
+              h = mix64(h, (uint64_t)ch);
+              h = mix64(h, (uint64_t)midi);
+              h = mix64(h, (uint64_t)std::llround(dur * 1000.0));
+              h = mix64(h, (uint64_t)std::llround(vel * 1000.0));
+              return h;
+          }
+
+          uint64_t Arranger::computePlanSignature(const PlanPayload& p) {
+              uint64_t h = 14695981039346656037ULL;
+              h = mix64(h, (uint64_t)p.bar);
+              h = mix64(h, (uint64_t)std::llround(p.tempo * 100.0));
+              h = mix64(h, hashString64(p.section));
+              h = mix64(h, hashString64(p.chord));
+              h = mix64(h, (uint64_t)p.events.size());
+              for (const auto& ev : p.events) {
+                  h = mix64(h, ev.eventSig);
+              }
+              for (int ch = 0; ch < 16; ++ch) {
+                  const auto& m = p.mixer[(size_t)ch];
+                  if (m.present) {
+                      h = mix64(h, (uint64_t)ch);
+                      h = mix64(h, (uint64_t)(m.preset + 1));
+                      h = mix64(h, (uint64_t)std::llround(m.volume * 1000.0));
+                      h = mix64(h, m.mute ? 1ULL : 0ULL);
+                  }
+              }
+              return h;
+          }
+
           void Arranger::handleMessage(const std::string& text) {
               const juce::var parsed = juce::JSON::parse(juce::String::fromUTF8(text.c_str(), (int)text.size()));
               if (!parsed.isObject()) return;
+
+              const juce::String msgType = parsed.getProperty("type", "").toString();
+              if (msgType.isNotEmpty() && msgType != "plan") return;
 
               auto payload = std::make_shared<PlanPayload>();
               payload->bar = (int)parsed.getProperty("bar", 0);
@@ -2138,18 +2473,28 @@ jobs:
                       const juce::var& item = evArr[i];
                       if (!item.isObject()) continue;
                       PlanPayload::Event ev;
-                      ev.bar = (double)item.getProperty("bar", (double)payload->bar);
+                      ev.bar = (int)item.getProperty("bar", payload->bar);
                       ev.beat = (double)item.getProperty("beat", 0.0);
                       ev.channel = (int)item.getProperty("channel", 0);
 
-                      // Support both "note" (server PlanEvent field) and "midi"
                       juce::var noteVar = item.getProperty("note", juce::var());
                       if (noteVar.isVoid()) noteVar = item.getProperty("midi", 60);
                       ev.midi = (int)noteVar;
 
                       ev.velocity = (float)(double)item.getProperty("velocity", 0.8);
                       ev.duration = (double)item.getProperty("duration", 0.5);
-                      payload->events.push_back(ev);
+                      ev.eventSig = computeEventSignature(ev.bar, ev.beat, ev.channel, ev.midi, ev.duration, ev.velocity);
+
+                      bool duplicateEv = false;
+                      for (const auto& existing : payload->events) {
+                          if (existing.eventSig == ev.eventSig) {
+                              duplicateEv = true;
+                              break;
+                          }
+                      }
+                      if (!duplicateEv) {
+                          payload->events.push_back(ev);
+                      }
                   }
               }
 
@@ -2184,22 +2529,37 @@ jobs:
                   }
               }
 
+              payload->signature = computePlanSignature(*payload);
+
               const juce::ScopedLock sl(plansLock);
+              for (int i = 0; i < 32; ++i) {
+                  if (recentPlanSigs[i] == payload->signature) {
+                      return;
+                  }
+              }
+              recentPlanSigs[(size_t)recentPlanSigIdx] = payload->signature;
+              recentPlanSigIdx = (recentPlanSigIdx + 1) % 32;
               pendingPlans.push_back(std::move(payload));
           }
           EOF
 
           cat > Source/MainComponent.cpp <<'EOF'
           #include "MainComponent.h"
+          #include "Config.h"
           #include "GMNames.h"
           #include <algorithm>
           #include <cmath>
+          #include <cstring>
           #include <vector>
 
           MainComponent::MainComponent()
               : micLevelMeter(micLevelNormalized) {
               (void)nextPingMs;
               rawAudioRing.fill(0.0f);
+              pcmScratch.reserve(kRawAudioRingSamples);
+              sessionId = "sess_" + juce::Uuid().toString().substring(0, 12);
+              sessionStartMs = juce::Time::getMillisecondCounterHiRes();
+
               for (int i = 0; i < 16; ++i) channelIds[i] = i;
 
               addAndMakeVisible(noteLabel);
@@ -2423,20 +2783,46 @@ jobs:
               const int total = n1 + n2;
               if (total <= 0) return;
 
-              std::vector<int16_t> pcm16((size_t)total);
+              if ((int)pcmScratch.size() < total) {
+                  pcmScratch.resize((size_t)total);
+              }
+
               int outIdx = 0;
               for (int i = 0; i < n1; ++i) {
                   const float v = std::max(-1.0f, std::min(1.0f, rawAudioRing[(size_t)(s1 + i)]));
-                  pcm16[(size_t)(outIdx++)] = (int16_t)std::lrint(v * 32767.0f);
+                  pcmScratch[(size_t)(outIdx++)] = (int16_t)std::lrint(v * 32767.0f);
               }
               for (int i = 0; i < n2; ++i) {
                   const float v = std::max(-1.0f, std::min(1.0f, rawAudioRing[(size_t)(s2 + i)]));
-                  pcm16[(size_t)(outIdx++)] = (int16_t)std::lrint(v * 32767.0f);
+                  pcmScratch[(size_t)(outIdx++)] = (int16_t)std::lrint(v * 32767.0f);
               }
               rawAudioFifo.finishedRead(total);
 
-              const int sr = (int)std::llround(currentSampleRate.load(std::memory_order_relaxed));
-              arranger->sendRawAudioPcm16(pcm16.data(), total, std::max(8000, sr), 1);
+              const int sr = std::max(8000, (int)std::llround(currentSampleRate.load(std::memory_order_acquire)));
+              auto kr = keyEstimator.estimate();
+              const juce::String estKey = juce::String(GM_KEYS[((kr.tonic % 12) + 12) % 12]) + (kr.isMinor ? "m" : "");
+              const juce::String localChord = chordInference.getChord();
+              const juce::String activeChord = (localChord != "-") ? localChord : (serverChordText.isNotEmpty() ? serverChordText : "C");
+              const juce::String activeSection = serverSectionText.isNotEmpty() ? serverSectionText : "verse";
+
+              AudioChunkHeaderMeta meta;
+              meta.sessionId = sessionId;
+              meta.seq = ++audioSeq;
+              meta.tMs = (int64_t)std::llround(juce::Time::getMillisecondCounterHiRes() - sessionStartMs);
+              meta.consent = AppConfig::consentGiven();
+              meta.singerId = AppConfig::singerId();
+              meta.allowSingerMemory = AppConfig::allowSingerMemory();
+              meta.tempo = scheduler.getTempo();
+              meta.key = estKey;
+              meta.chord = activeChord;
+              meta.bar = scheduler.getCurrentBar();
+              meta.beat = scheduler.getBeatPosition();
+              meta.section = activeSection;
+              meta.style = styleComboBox.getText();
+              meta.sampleRate = sr;
+              meta.channels = 1;
+
+              arranger->sendAudioChunk(meta, pcmScratch.data(), total);
           }
 
           void MainComponent::audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
@@ -2474,7 +2860,7 @@ jobs:
               currentLiveMidi.store(frame.voiced ? frame.midi : -1, std::memory_order_relaxed);
               currentSinging.store(frame.voiced && frame.midi >= 0, std::memory_order_relaxed);
 
-              const double sr = currentSampleRate.load(std::memory_order_relaxed);
+              const double sr = currentSampleRate.load(std::memory_order_acquire);
               const double beat = scheduler.getBeatPosition();
               const int bar = scheduler.getCurrentBar();
               noteTracker.processBlockFrames(frame, beat, bar, numSamples, sr);
@@ -2552,17 +2938,28 @@ jobs:
                       if (p->chord.isNotEmpty()) {
                           serverChordText = p->chord;
                       }
+                      if (p->section.isNotEmpty()) {
+                          serverSectionText = p->section;
+                      }
                       RawPlan raw;
                       raw.bar = p->bar;
                       raw.tempo = p->tempo;
+                      raw.planSig = p->signature;
+                      std::strncpy(raw.section, p->section.toRawUTF8(), sizeof(raw.section) - 1);
+                      raw.section[sizeof(raw.section) - 1] = '\0';
+                      std::strncpy(raw.chord, p->chord.toRawUTF8(), sizeof(raw.chord) - 1);
+                      raw.chord[sizeof(raw.chord) - 1] = '\0';
+
                       raw.numEvents = std::min((int)p->events.size(), kMaxEventsPerBar);
                       for (int i = 0; i < raw.numEvents; ++i) {
                           raw.events[i] = {
+                              p->events[(size_t)i].bar,
                               p->events[(size_t)i].beat,
                               p->events[(size_t)i].channel,
                               p->events[(size_t)i].midi,
                               p->events[(size_t)i].velocity,
-                              p->events[(size_t)i].duration
+                              p->events[(size_t)i].duration,
+                              p->events[(size_t)i].eventSig
                           };
                       }
                       for (int ch = 0; ch < 16; ++ch) raw.mixer[ch] = p->mixer[(size_t)ch];
@@ -2611,7 +3008,8 @@ jobs:
               }
 
               if (arranger) {
-                  stateLabel.setText("Status: " + arranger->getStatusDetail() + " | Bar " + juce::String(scheduler.getCurrentBar()), juce::dontSendNotification);
+                  const juce::String secSuffix = serverSectionText.isNotEmpty() ? (" [" + serverSectionText + "]") : juce::String();
+                  stateLabel.setText("Status: " + arranger->getStatusDetail() + " | Bar " + juce::String(scheduler.getCurrentBar()) + secSuffix, juce::dontSendNotification);
                   rttLabel.setText("RTT: " + juce::String((int)std::round(arranger->getRttMs())) + " ms", juce::dontSendNotification);
               }
               latencyLabel.setText(
@@ -2732,6 +3130,10 @@ jobs:
           void MainComponent::sendState(bool phraseEnd, float energyNorm, int liveMidiNow, bool singingNow) {
               if (!arranger || !arranger->isConnected()) return;
               juce::DynamicObject::Ptr root = new juce::DynamicObject();
+              root->setProperty("session_id", sessionId);
+              root->setProperty("singer_id", AppConfig::singerId());
+              root->setProperty("allow_singer_memory", AppConfig::allowSingerMemory());
+              root->setProperty("consent", AppConfig::consentGiven());
               root->setProperty("bar", scheduler.getCurrentBar());
               root->setProperty("beat", scheduler.getBeatPosition());
               root->setProperty("tempo", scheduler.getTempo());
@@ -2744,10 +3146,11 @@ jobs:
               root->setProperty("singing", singingNow);
               root->setProperty("liveMidi", liveMidiNow);
               root->setProperty("chord", chordInference.getChord());
+              root->setProperty("section", serverSectionText.isNotEmpty() ? serverSectionText : "verse");
               root->setProperty("style", styleComboBox.getText());
               root->setProperty("phraseEnd", phraseEnd);
-              root->setProperty("rawAudioFormat", "pcm16_le_mono");
-              root->setProperty("sampleRate", (int)std::llround(currentSampleRate.load(std::memory_order_relaxed)));
+              root->setProperty("rawAudioFormat", "pcm_s16le_header_u32be");
+              root->setProperty("sampleRate", (int)std::llround(currentSampleRate.load(std::memory_order_acquire)));
 
               juce::Array<juce::var> notesArr;
               for (const auto& n : pendingNotesForSend) {
@@ -2763,7 +3166,7 @@ jobs:
               root->setProperty("notes", notesArr);
               pendingNotesForSend.clear();
 
-              arranger->sendStateJson(juce::JSON::toString(juce::var(root.get()), true));
+              arranger->sendStateJson(juce::JSON::toString(juce::var(root.get()), false));
           }
 
           void MainComponent::resetMixerSliders() {
@@ -2803,7 +3206,7 @@ jobs:
 
           void MainComponent::syncEffectiveThresholdToDetector() {
               float t = micThresholdSetting.load(std::memory_order_relaxed);
-              if (speakerModeOn.load(std::memory_order_relaxed)) {
+              if (speakerModeOn.load(std::memory_order_acquire)) {
                   t = std::max(t, kSpeakerModeThresholdFloor);
               }
               if (auto* det = activeDetector.load(std::memory_order_acquire)) {
@@ -2815,7 +3218,7 @@ jobs:
               auto next = std::make_unique<PitchDetector>();
               next->prepare(sr);
               float t = micThresholdSetting.load(std::memory_order_relaxed);
-              if (speakerModeOn.load(std::memory_order_relaxed)) {
+              if (speakerModeOn.load(std::memory_order_acquire)) {
                   t = std::max(t, kSpeakerModeThresholdFloor);
               }
               next->setVoicedThreshold(t);
@@ -2846,6 +3249,8 @@ jobs:
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
           set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+
+          option(AFRINODE_EMBED_DEV_DEFAULTS "Embed optional dev server URL/token defines at build time" OFF)
 
           include(FetchContent)
 
@@ -2905,6 +3310,17 @@ jobs:
               JUCE_USE_CURL=0
               JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:AILiveBand,JUCE_PRODUCT_NAME>"
               JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:AILiveBand,JUCE_VERSION>")
+
+          if(AFRINODE_EMBED_DEV_DEFAULTS)
+              if(DEFINED ENV{AFRINODE_SERVER_URL} AND NOT "$ENV{AFRINODE_SERVER_URL}" STREQUAL "")
+                  target_compile_definitions(AILiveBand PRIVATE
+                      AFRINODE_DEFAULT_SERVER_URL="$ENV{AFRINODE_SERVER_URL}")
+              endif()
+              if(DEFINED ENV{AFRINODE_ACCESS_TOKEN} AND NOT "$ENV{AFRINODE_ACCESS_TOKEN}" STREQUAL "")
+                  target_compile_definitions(AILiveBand PRIVATE
+                      AFRINODE_BUILD_TOKEN="$ENV{AFRINODE_ACCESS_TOKEN}")
+              endif()
+          endif()
 
           if(WIN32)
               target_compile_definitions(AILiveBand PRIVATE NOMINMAX)
