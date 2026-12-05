@@ -2306,6 +2306,7 @@ jobs:
 
               webSocket = std::make_unique<ix::WebSocket>();
               webSocket->setUrl(dialUrl.toStdString());
+              webSocket->disableAutomaticReconnection();
               webSocket->setPingInterval(15);
 
               ix::WebSocketHttpHeaders headers;
