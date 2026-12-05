@@ -78,7 +78,7 @@ jobs:
                   return load().getBoolValue("allowSingerMemory", true);
               }
 
-              static bool consentGiven()         { return load().getBoolValue("consent", false); }
+              static bool consentGiven()         { return load().getBoolValue("consent", true); }
               static bool contributeToTraining() { return load().getBoolValue("contributeToTraining", false); }
               static int  retentionDays()        { return (int)load().getIntValue("retentionDays", 7); }
 
@@ -585,7 +585,7 @@ jobs:
               juce::String sessionId;
               uint64_t seq = 0;
               int64_t tMs = 0;
-              bool consent = false;
+              bool consent = true;
               juce::String singerId;
               bool allowSingerMemory = true;
               double tempo = 120.0;
@@ -595,7 +595,7 @@ jobs:
               double beat = 0.0;
               juce::String section = "verse";
               juce::String style = "auto";
-              int sampleRate = 16000;
+              int sampleRate = 48000;
               int channels = 1;
           };
 
@@ -635,8 +635,8 @@ jobs:
               void stop();
               void sendStateJson(const juce::String& json);
 
-              // Exact backend wire format:
-              // [4-byte big-endian uint32 header length][UTF-8 JSON header][signed 16-bit little-endian PCM]
+              // RAW1 wire format:
+              // [4-byte magic "RAW1"][12-byte header][signed 16-bit little-endian PCM]
               void sendAudioChunk(const AudioChunkHeaderMeta& meta, const int16_t* samples, int numSamples);
 
               std::vector<std::shared_ptr<PlanPayload>> drainPlans();
@@ -2339,7 +2339,6 @@ jobs:
                   } else if (msg->type == ix::WebSocketMessageType::Error) {
                       connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
                       rttMs.store(-1.0f, std::memory_order_relaxed);
-                      // Avoid logging URL query parameters or bearer tokens
                       juce::String detail = "ws error: " + juce::String(msg->errorInfo.reason);
                       setStatusDetail(detail);
                       DBG("Arranger " + detail);
@@ -2378,43 +2377,34 @@ jobs:
           void Arranger::sendAudioChunk(const AudioChunkHeaderMeta& meta, const int16_t* samples, int numSamples) {
               if (!webSocket || !isConnected() || samples == nullptr || numSamples <= 0) return;
 
-              juce::DynamicObject::Ptr hdrObj = new juce::DynamicObject();
-              hdrObj->setProperty("type", "audio_chunk");
-              hdrObj->setProperty("session_id", meta.sessionId);
-              hdrObj->setProperty("seq", (juce::int64)meta.seq);
-              hdrObj->setProperty("t_ms", (juce::int64)meta.tMs);
-              hdrObj->setProperty("consent", meta.consent);
-              hdrObj->setProperty("singer_id", meta.singerId);
-              hdrObj->setProperty("allow_singer_memory", meta.allowSingerMemory);
-              hdrObj->setProperty("tempo", meta.tempo);
-              hdrObj->setProperty("key", meta.key);
-              hdrObj->setProperty("chord", meta.chord);
-              hdrObj->setProperty("bar", meta.bar);
-              hdrObj->setProperty("beat", meta.beat);
-              hdrObj->setProperty("section", meta.section);
-              hdrObj->setProperty("style", meta.style);
-              hdrObj->setProperty("sample_rate", meta.sampleRate);
-              hdrObj->setProperty("channels", meta.channels);
-              hdrObj->setProperty("encoding", "pcm_s16le");
-
-              const std::string hdrJson = juce::JSON::toString(juce::var(hdrObj.get()), false).toStdString();
-              const uint32_t hdrLen = (uint32_t)hdrJson.size();
+              const uint32_t barU32 = (meta.bar > 0) ? (uint32_t)meta.bar : 0u;
+              const uint32_t srU32  = (meta.sampleRate > 0) ? (uint32_t)meta.sampleRate : 48000u;
+              const uint32_t flagsU32 = meta.consent ? 1u : 0u;
               const size_t pcmBytes = (size_t)numSamples * sizeof(int16_t);
 
+              // 16-byte RAW1 frame header:
+              // [0..3]   "RAW1"
+              // [4..7]   bar (little-endian uint32)
+              // [8..11]  sampleRate (little-endian uint32)
+              // [12..15] flags: bit0 = consent (little-endian uint32)
               std::string frame;
-              frame.reserve(4 + hdrJson.size() + pcmBytes);
+              frame.reserve(16 + pcmBytes);
+              frame.append("RAW1", 4);
 
-              // 4-byte big-endian (>I) UTF-8 JSON header length
-              unsigned char lenBuf[4] = {
-                  (unsigned char)((hdrLen >> 24) & 0xffu),
-                  (unsigned char)((hdrLen >> 16) & 0xffu),
-                  (unsigned char)((hdrLen >> 8) & 0xffu),
-                  (unsigned char)(hdrLen & 0xffu),
+              auto appendU32LE = [&frame](uint32_t v) {
+                  unsigned char b[4] = {
+                      (unsigned char)(v & 0xffu),
+                      (unsigned char)((v >> 8) & 0xffu),
+                      (unsigned char)((v >> 16) & 0xffu),
+                      (unsigned char)((v >> 24) & 0xffu),
+                  };
+                  frame.append(reinterpret_cast<const char*>(b), 4);
               };
-              frame.append(reinterpret_cast<const char*>(lenBuf), 4);
-              frame.append(hdrJson);
 
-              // Signed 16-bit little-endian PCM samples
+              appendU32LE(barU32);
+              appendU32LE(srU32);
+              appendU32LE(flagsU32);
+
               for (int i = 0; i < numSamples; ++i) {
                   const uint16_t u16 = (uint16_t)samples[i];
                   unsigned char pcmBuf[2] = {
@@ -2425,7 +2415,7 @@ jobs:
               }
 
               if ((meta.seq % 10ULL) == 1ULL) {
-                  DBG("Arranger sendAudioChunk seq=" + juce::String((juce::int64)meta.seq) + " samples=" + juce::String(numSamples));
+                  DBG("Arranger sendAudioChunk RAW1 seq=" + juce::String((juce::int64)meta.seq) + " samples=" + juce::String(numSamples));
               }
               webSocket->sendBinary(frame);
           }
@@ -3203,7 +3193,7 @@ jobs:
               root->setProperty("section", serverSectionText.isNotEmpty() ? serverSectionText : "verse");
               root->setProperty("style", styleComboBox.getText());
               root->setProperty("phraseEnd", phraseEnd);
-              root->setProperty("rawAudioFormat", "pcm_s16le_header_u32be");
+              root->setProperty("rawAudioFormat", "raw1_pcm_s16le");
               root->setProperty("sampleRate", (int)std::llround(currentSampleRate.load(std::memory_order_acquire)));
 
               juce::Array<juce::var> notesArr;
