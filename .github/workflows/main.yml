@@ -31,11 +31,78 @@ jobs:
             .cache/sf2
           key: sf2-cache-v1
 
-      - name: Write application headers and sources
+      - name: Write application headers, sources, and baseline docs
         run: |
           set -euo pipefail
           rm -rf Source assets
           mkdir -p Source assets .cache/sf2
+
+          cat > AFRINODE_FULL_BAND_BASELINE.md <<'EOF'
+          # AFRINODE AI Live Band — Baseline Audit
+
+          ## Current Architecture
+          - **Client App (C++ / JUCE):** Captures microphone audio (`AudioDeviceManager`), runs background YIN pitch detection (`PitchDetector`), tracks notes and phrase boundaries (`NoteTracker`), estimates key/tempo/chords (`KeyEstimator`, `TempoEstimator`, `ChordInference`), generates multi-role accompaniment plans (`BandEngine`), schedules bar/beat events (`Scheduler`), and synthesizes stereo audio via TinySoundFont + reverb/compression/limiting (`SoundFontSynth`).
+          - **Transport (`Arranger`):** Uses `ixwebsocket` to stream `RAW1` binary PCM chunks and JSON state messages to `ws://13.140.90.83:8000/ws/session` and receive bar `plan` payloads.
+          - **Build Automation:** GitHub Actions prepares sources and builds Linux, Windows, and Android artifacts.
+
+          ## Verified Working Components & Observations
+          - Screenshot evidence shows WebSocket connected (`RTT: 182 ms`), `Bar: 6`, `Section: verse`, `Chord: C`, `Key: C`, `Tempo: 120 BPM`, and 16 mixer channels visible.
+          - `RAW1` framing and JSON state/plan parsing are implemented in `Arranger.cpp`.
+
+          ## Incomplete & Missing Components
+          - Full style/section/fill/dropout arrangement logic (`BandEngine`) needs integration into `MainComponent` and automated multi-style/section test coverage.
+          - Server-side live pitch/chord/silence handling (`ears.py` / `app.py`) requires verification under active load.
+          - Statistical transition learning persistence (`BandEngine::loadLibraryFromJson` / `saveLibraryFromCurrent`) requires real session data validation.
+
+          ## Existing Defects
+          - Timer-tick `ChordInference::addNote(liveMidiNow)` flooding was removed in favor of onset/event tracking (`noteTracker.drainEvents()`).
+          - Speaker-mode threshold floor lowered from `0.060f` to `0.030f` to avoid gating soft vocals.
+          - Dual in-memory `SoundFont.sf2` loading (`drySynth` and `wetSynth`) increases Android RAM footprint and should be monitored on low-memory devices.
+
+          ## Dependencies Between Components
+          - `PitchDetector` -> `NoteTracker` -> `ChordInference` / `KeyEstimator` / `TempoEstimator` -> `MainComponent` -> `Arranger` & `BandEngine` -> `Scheduler` -> `SoundFontSynth`.
+
+          ## Current Build Status
+          - Automated multi-platform workflow configured for Linux (`.zip`), Windows (`.zip`), and Android (`.apk` inside `.zip`).
+
+          ## Main Blockers to a Complete Live Band
+          - End-to-end live verification of server responses, multi-instrument balance across all 9 styles, and deferred UI telemetry accuracy (`Note`, `Chord`, `Tempo`, progress, and mixer meters).
+          EOF
+
+          cat > AFRINODE_DEVELOPMENT_ROADMAP.md <<'EOF'
+          # AFRINODE AI Live Band — Development Roadmap
+
+          - **Milestone 1 (Baseline Established):** Audit baseline, roadmap, and progress tracker created.
+          - **Milestone 2 (Full-Band Engine):** Independent roles for drums (Ch 9), bass, piano, electric piano, acoustic guitar, electric guitar, organ, strings, pad, lead, and percussion in `BandEngine`.
+          - **Milestone 3 (Arrangement Intelligence):** 9 style profiles (`Gospel`, `Contemporary Worship`, `Traditional Worship`, `Afro-Gospel`, `Reggae`, `Ballad`, `Pop`, `Rock`, `Slow Worship`), 7 sections, fills, and dropouts.
+          - **Milestone 4 (Singer Responsiveness):** Confidence-aware pitch, onset, tempo, chord, and key tracking with silence/phrase-gap handling.
+          - **Milestone 5 (Learning Integration):** Lightweight statistical root-transition memory with JSON load/save.
+          - **Milestone 6 (Complete Application Integration):** End-to-end Android, Linux, and Windows builds and live server accompaniment loop.
+          - **Milestone 7 (Final Stabilization — Deferred UI Backlog):** Refine `Note`, `Chord`, `Tempo`, progress indicator, and active mixer channel activity displays after core band playback is verified.
+          EOF
+
+          cat > AFRINODE_DEVELOPMENT_PROGRESS.json <<'EOF'
+          {
+            "project": "AFRINODE AI Live Band",
+            "version": "0.8.0",
+            "milestones": {
+              "M1_baseline": "completed",
+              "M2_full_band_engine": "in_progress",
+              "M3_arrangement_intelligence": "in_progress",
+              "M4_singer_responsiveness": "in_progress",
+              "M5_learning_integration": "in_progress",
+              "M6_app_integration": "in_progress",
+              "M7_final_stabilization_deferred_ui": "deferred"
+            },
+            "deferred_ui_items": [
+              "Note display accuracy",
+              "Chord detection completeness",
+              "Tempo indicator updates",
+              "Progress indicator updates",
+              "Mixer channel live activity indicators"
+            ]
+          }
+          EOF
 
           cat > Source/Config.h <<'EOF'
           #pragma once
@@ -575,6 +642,640 @@ jobs:
           };
           EOF
 
+          cat > Source/BandEngine.h <<'EOF'
+          #pragma once
+          #include <JuceHeader.h>
+          #include "Scheduler.h"
+          #include <string>
+          #include <vector>
+
+          enum class BandStyle {
+              Gospel = 0,
+              ContemporaryWorship,
+              TraditionalWorship,
+              AfroGospel,
+              Reggae,
+              Ballad,
+              Pop,
+              Rock,
+              SlowWorship
+          };
+
+          enum class SongSection {
+              Intro = 0,
+              Verse,
+              PreChorus,
+              Chorus,
+              Bridge,
+              Breakdown,
+              Outro
+          };
+
+          struct SingerContext {
+              double tempoBpm = 120.0;
+              int keyTonic = 0;
+              bool keyMinor = false;
+              juce::String chordName = "Cmaj";
+              SongSection section = SongSection::Verse;
+              float energy = 0.4f;
+              bool singing = false;
+              int liveMidi = -1;
+              bool phraseEnd = false;
+              float confidence = 0.5f;
+              bool dropoutActive = false;
+          };
+
+          struct LearnedTransition {
+              std::string styleKey;
+              int fromRoot = 0;
+              int toRoot = 5;
+              int count = 0;
+          };
+
+          class BandEngine {
+          public:
+              BandEngine();
+
+              static BandStyle parseStyle(const juce::String& text);
+              static SongSection parseSection(const juce::String& text);
+              static const char* styleName(BandStyle s);
+              static const char* sectionName(SongSection sec);
+
+              void recordProgression(BandStyle style, int rootPc, bool isMinor, double energy);
+              bool loadLibraryFromJson(const juce::File& file);
+              bool saveLibraryFromCurrent(const juce::File& file) const;
+
+              RawPlan generateBarPlan(int barIndex, BandStyle style, const SingerContext& ctx);
+
+          private:
+              struct StyleProfile {
+                  int drumsPreset = 0;
+                  int bassPreset = 33;
+                  int pianoPreset = 0;
+                  int epianoPreset = 4;
+                  int acGuitarPreset = 25;
+                  int elGuitarPreset = 27;
+                  int organPreset = 16;
+                  int stringsPreset = 48;
+                  int padPreset = 89;
+                  int leadPreset = 73;
+                  int percPreset = 114;
+                  bool useAcousticBass = false;
+                  float swingAmount = 0.0f;
+                  float baseDensity = 0.65f;
+              };
+
+              static StyleProfile profileForStyle(BandStyle style);
+              static int chordRootFromName(const juce::String& chord, int fallbackTonic);
+              static bool chordIsMinorFromName(const juce::String& chord, bool fallbackMinor);
+              static std::vector<int> buildVoicing(int rootPc, bool minor, int octaveBase, int count);
+
+              void addDrums(RawPlan& plan, int bar, BandStyle style, SongSection sec, float energy, bool isFillBar) const;
+              void addBass(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, float energy, const StyleProfile& prof) const;
+              void addPiano(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, float energy) const;
+              void addEPiano(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, float energy) const;
+              void addAcousticGuitar(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, float energy) const;
+              void addElectricGuitar(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, float energy) const;
+              void addOrgan(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, float energy) const;
+              void addStringsAndPad(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, float energy) const;
+              void addLeadAndPerc(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, const SingerContext& ctx) const;
+
+              std::vector<LearnedTransition> transitions;
+              int lastRootPc = -1;
+          };
+          EOF
+
+          cat > Source/BandEngine.cpp <<'EOF'
+          #include "BandEngine.h"
+          #include <algorithm>
+          #include <cmath>
+          #include <cstring>
+
+          namespace {
+          const char* const kRootNames[12] = {
+              "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
+          };
+
+          void copyCStringSafe(char* dst, size_t dstSize, const char* src) {
+              if (!dst || dstSize == 0) return;
+              if (!src) {
+                  dst[0] = '\0';
+                  return;
+              }
+              const size_t len = std::strlen(src);
+              const size_t n = (len < dstSize - 1) ? len : (dstSize - 1);
+              std::memcpy(dst, src, n);
+              dst[n] = '\0';
+          }
+          } // namespace
+
+          BandEngine::BandEngine() = default;
+
+          BandStyle BandEngine::parseStyle(const juce::String& text) {
+              const juce::String s = text.trim().toLowerCase();
+              if (s.contains("afro")) return BandStyle::AfroGospel;
+              if (s.contains("gospel")) return BandStyle::Gospel;
+              if (s.contains("slow")) return BandStyle::SlowWorship;
+              if (s.contains("trad")) return BandStyle::TraditionalWorship;
+              if (s.contains("worship") || s.contains("contemp")) return BandStyle::ContemporaryWorship;
+              if (s.contains("reggae")) return BandStyle::Reggae;
+              if (s.contains("ballad")) return BandStyle::Ballad;
+              if (s.contains("rock")) return BandStyle::Rock;
+              if (s.contains("pop")) return BandStyle::Pop;
+              return BandStyle::ContemporaryWorship;
+          }
+
+          SongSection BandEngine::parseSection(const juce::String& text) {
+              const juce::String s = text.trim().toLowerCase();
+              if (s.contains("intro")) return SongSection::Intro;
+              if (s.contains("pre")) return SongSection::PreChorus;
+              if (s.contains("chorus")) return SongSection::Chorus;
+              if (s.contains("bridge")) return SongSection::Bridge;
+              if (s.contains("break")) return SongSection::Breakdown;
+              if (s.contains("outro")) return SongSection::Outro;
+              return SongSection::Verse;
+          }
+
+          const char* BandEngine::styleName(BandStyle s) {
+              switch (s) {
+                  case BandStyle::Gospel: return "Gospel";
+                  case BandStyle::ContemporaryWorship: return "Contemporary Worship";
+                  case BandStyle::TraditionalWorship: return "Traditional Worship";
+                  case BandStyle::AfroGospel: return "Afro-Gospel";
+                  case BandStyle::Reggae: return "Reggae";
+                  case BandStyle::Ballad: return "Ballad";
+                  case BandStyle::Pop: return "Pop";
+                  case BandStyle::Rock: return "Rock";
+                  case BandStyle::SlowWorship: return "Slow Worship";
+              }
+              return "Contemporary Worship";
+          }
+
+          const char* BandEngine::sectionName(SongSection sec) {
+              switch (sec) {
+                  case SongSection::Intro: return "intro";
+                  case SongSection::Verse: return "verse";
+                  case SongSection::PreChorus: return "pre_chorus";
+                  case SongSection::Chorus: return "chorus";
+                  case SongSection::Bridge: return "bridge";
+                  case SongSection::Breakdown: return "breakdown";
+                  case SongSection::Outro: return "outro";
+              }
+              return "verse";
+          }
+
+          BandEngine::StyleProfile BandEngine::profileForStyle(BandStyle style) {
+              StyleProfile p;
+              switch (style) {
+                  case BandStyle::Gospel:
+                      p.bassPreset = 34; p.pianoPreset = 0; p.epianoPreset = 4;
+                      p.acGuitarPreset = 25; p.elGuitarPreset = 27; p.organPreset = 16;
+                      p.stringsPreset = 48; p.padPreset = 89; p.leadPreset = 66; p.percPreset = 114;
+                      p.swingAmount = 0.06f; p.baseDensity = 0.80f;
+                      break;
+                  case BandStyle::ContemporaryWorship:
+                      p.bassPreset = 33; p.pianoPreset = 0; p.epianoPreset = 5;
+                      p.acGuitarPreset = 25; p.elGuitarPreset = 28; p.organPreset = 18;
+                      p.stringsPreset = 48; p.padPreset = 91; p.leadPreset = 73; p.percPreset = 112;
+                      p.baseDensity = 0.65f;
+                      break;
+                  case BandStyle::TraditionalWorship:
+                      p.bassPreset = 32; p.pianoPreset = 0; p.epianoPreset = 4;
+                      p.acGuitarPreset = 24; p.elGuitarPreset = 27; p.organPreset = 19;
+                      p.stringsPreset = 49; p.padPreset = 88; p.leadPreset = 71; p.percPreset = 47;
+                      p.useAcousticBass = true; p.baseDensity = 0.55f;
+                      break;
+                  case BandStyle::AfroGospel:
+                      p.bassPreset = 33; p.pianoPreset = 0; p.epianoPreset = 4;
+                      p.acGuitarPreset = 25; p.elGuitarPreset = 27; p.organPreset = 16;
+                      p.stringsPreset = 48; p.padPreset = 89; p.leadPreset = 65; p.percPreset = 114;
+                      p.baseDensity = 0.85f;
+                      break;
+                  case BandStyle::Reggae:
+                      p.bassPreset = 33; p.pianoPreset = 0; p.epianoPreset = 4;
+                      p.acGuitarPreset = 24; p.elGuitarPreset = 27; p.organPreset = 17;
+                      p.stringsPreset = 48; p.padPreset = 94; p.leadPreset = 72; p.percPreset = 112;
+                      p.swingAmount = 0.04f; p.baseDensity = 0.60f;
+                      break;
+                  case BandStyle::Ballad:
+                      p.bassPreset = 32; p.pianoPreset = 0; p.epianoPreset = 4;
+                      p.acGuitarPreset = 24; p.elGuitarPreset = 27; p.organPreset = 18;
+                      p.stringsPreset = 48; p.padPreset = 89; p.leadPreset = 73; p.percPreset = 47;
+                      p.useAcousticBass = true; p.baseDensity = 0.40f;
+                      break;
+                  case BandStyle::Pop:
+                      p.bassPreset = 38; p.pianoPreset = 0; p.epianoPreset = 5;
+                      p.acGuitarPreset = 25; p.elGuitarPreset = 27; p.organPreset = 16;
+                      p.stringsPreset = 48; p.padPreset = 90; p.leadPreset = 81; p.percPreset = 112;
+                      p.baseDensity = 0.72f;
+                      break;
+                  case BandStyle::Rock:
+                      p.bassPreset = 34; p.pianoPreset = 1; p.epianoPreset = 4;
+                      p.acGuitarPreset = 25; p.elGuitarPreset = 29; p.organPreset = 18;
+                      p.stringsPreset = 48; p.padPreset = 91; p.leadPreset = 30; p.percPreset = 47;
+                      p.baseDensity = 0.88f;
+                      break;
+                  case BandStyle::SlowWorship:
+                      p.bassPreset = 32; p.pianoPreset = 0; p.epianoPreset = 5;
+                      p.acGuitarPreset = 24; p.elGuitarPreset = 27; p.organPreset = 19;
+                      p.stringsPreset = 48; p.padPreset = 91; p.leadPreset = 73; p.percPreset = 47;
+                      p.useAcousticBass = true; p.baseDensity = 0.35f;
+                      break;
+              }
+              return p;
+          }
+
+          int BandEngine::chordRootFromName(const juce::String& chord, int fallbackTonic) {
+              const juce::String c = chord.trim();
+              if (c.isEmpty() || c == "-") return ((fallbackTonic % 12) + 12) % 12;
+              const int len = (c.length() > 1 && c[1] == '#') ? 2 : 1;
+              const juce::String rootStr = c.substring(0, len);
+              for (int i = 0; i < 12; ++i) {
+                  if (rootStr == kRootNames[i]) return i;
+              }
+              return ((fallbackTonic % 12) + 12) % 12;
+          }
+
+          bool BandEngine::chordIsMinorFromName(const juce::String& chord, bool fallbackMinor) {
+              const juce::String lower = chord.trim().toLowerCase();
+              if (lower.isEmpty() || lower == "-") return fallbackMinor;
+              if (lower.contains("min") || (lower.length() > 1 && lower.substring(1).startsWith("m") && !lower.startsWith("maj")))
+                  return true;
+              if (lower.contains("maj")) return false;
+              return fallbackMinor;
+          }
+
+          std::vector<int> BandEngine::buildVoicing(int rootPc, bool minor, int octaveBase, int count) {
+              std::vector<int> notes;
+              const int base = juce::jlimit(24, 84, octaveBase * 12 + (((rootPc % 12) + 12) % 12));
+              const int third = minor ? 3 : 4;
+              const int fifth = 7;
+              const int seventh = minor ? 10 : 11;
+              const int intervals[4] = { 0, third, fifth, seventh };
+              for (int i = 0; i < std::min(count, 4); ++i) {
+                  notes.push_back(juce::jlimit(24, 108, base + intervals[i]));
+              }
+              return notes;
+          }
+
+          void BandEngine::recordProgression(BandStyle style, int rootPc, bool, double) {
+              const int pc = ((rootPc % 12) + 12) % 12;
+              if (lastRootPc >= 0 && lastRootPc != pc) {
+                  const std::string key = styleName(style);
+                  for (auto& tr : transitions) {
+                      if (tr.styleKey == key && tr.fromRoot == lastRootPc && tr.toRoot == pc) {
+                          ++tr.count;
+                          lastRootPc = pc;
+                          return;
+                      }
+                  }
+                  transitions.push_back({ key, lastRootPc, pc, 1 });
+              }
+              lastRootPc = pc;
+          }
+
+          bool BandEngine::loadLibraryFromJson(const juce::File& file) {
+              if (!file.existsAsFile()) return false;
+              const juce::var parsed = juce::JSON::parse(file);
+              if (!parsed.isObject()) return false;
+              const juce::var arr = parsed.getProperty("transitions", juce::var());
+              if (!arr.isArray()) return false;
+              transitions.clear();
+              for (int i = 0; i < arr.size(); ++i) {
+                  const juce::var& item = arr[i];
+                  if (!item.isObject()) continue;
+                  LearnedTransition tr;
+                  tr.styleKey = item.getProperty("style", "Contemporary Worship").toString().toStdString();
+                  tr.fromRoot = (int)item.getProperty("from_root", 0);
+                  tr.toRoot = (int)item.getProperty("to_root", 5);
+                  tr.count = (int)item.getProperty("count", 1);
+                  transitions.push_back(tr);
+              }
+              return true;
+          }
+
+          bool BandEngine::saveLibraryFromCurrent(const juce::File& file) const {
+              juce::Array<juce::var> arr;
+              for (const auto& tr : transitions) {
+                  juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+                  obj->setProperty("style", juce::String(tr.styleKey));
+                  obj->setProperty("from_root", tr.fromRoot);
+                  obj->setProperty("to_root", tr.toRoot);
+                  obj->setProperty("count", tr.count);
+                  arr.add(juce::var(obj.get()));
+              }
+              juce::DynamicObject::Ptr root = new juce::DynamicObject();
+              root->setProperty("transitions", arr);
+              return file.replaceWithText(juce::JSON::toString(juce::var(root.get()), true));
+          }
+
+          void BandEngine::addDrums(RawPlan& plan, int bar, BandStyle style, SongSection sec, float energy, bool isFillBar) const {
+              if (sec == SongSection::Breakdown && energy < 0.35f) return;
+
+              auto pushEv = [&](double beat, int midi, float vel, double dur) {
+                  if (plan.numEvents >= kMaxEventsPerBar) return;
+                  plan.events[plan.numEvents++] = { bar, beat, 9, midi, vel, dur, 0 };
+              };
+
+              const float e = juce::jlimit(0.15f, 1.0f, energy);
+              if (style == BandStyle::Reggae) {
+                  pushEv(2.0, 36, 0.82f * e, 0.25);
+                  pushEv(2.0, 37, 0.72f * e, 0.20);
+                  for (int b = 0; b < 4; ++b) {
+                      pushEv((double)b + 0.5, 42, 0.52f * e, 0.20);
+                  }
+                  return;
+              }
+
+              if (style == BandStyle::AfroGospel) {
+                  pushEv(0.0, 36, 0.88f * e, 0.25);
+                  pushEv(1.5, 36, 0.72f * e, 0.25);
+                  pushEv(2.5, 36, 0.75f * e, 0.25);
+                  pushEv(1.0, 38, 0.78f * e, 0.25);
+                  pushEv(3.0, 38, 0.82f * e, 0.25);
+                  for (double h = 0.0; h < 4.0; h += 0.5) {
+                      pushEv(h, 42, 0.50f * e, 0.20);
+                  }
+              } else {
+                  pushEv(0.0, 36, 0.85f * e, 0.25);
+                  pushEv(2.0, 36, 0.80f * e, 0.25);
+                  if (sec != SongSection::Intro || e > 0.5f) {
+                      pushEv(1.0, 38, 0.76f * e, 0.25);
+                      pushEv(3.0, 38, 0.80f * e, 0.25);
+                  }
+                  const double hatStep = (e > 0.65f || sec == SongSection::Chorus) ? 0.5 : 1.0;
+                  for (double h = 0.0; h < 4.0; h += hatStep) {
+                      pushEv(h, (sec == SongSection::Chorus && h == 0.0) ? 46 : 42, 0.48f * e, 0.20);
+                  }
+              }
+
+              if (isFillBar) {
+                  pushEv(3.0, 45, 0.75f * e, 0.20);
+                  pushEv(3.25, 47, 0.78f * e, 0.20);
+                  pushEv(3.5, 43, 0.82f * e, 0.20);
+                  pushEv(3.75, 49, 0.85f * e, 0.30);
+              }
+          }
+
+          void BandEngine::addBass(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, float energy, const StyleProfile& prof) const {
+              (void)prof;
+              auto pushEv = [&](double beat, int midi, float vel, double dur) {
+                  if (plan.numEvents >= kMaxEventsPerBar) return;
+                  plan.events[plan.numEvents++] = { bar, beat, 1, midi, vel, dur, 0 };
+              };
+
+              const int root = juce::jlimit(28, 55, 36 + ((rootPc % 12 + 12) % 12));
+              const int fifth = juce::jlimit(28, 60, root + 7);
+              const int third = juce::jlimit(28, 60, root + (minor ? 3 : 4));
+              const float v = juce::jlimit(0.25f, 0.92f, 0.55f + 0.30f * energy);
+
+              if (sec == SongSection::Breakdown && energy < 0.3f) {
+                  pushEv(0.0, root, v * 0.7f, 3.5);
+                  return;
+              }
+
+              if (style == BandStyle::Gospel || style == BandStyle::AfroGospel) {
+                  pushEv(0.0, root, v, 0.75);
+                  pushEv(1.0, fifth, v * 0.85f, 0.75);
+                  pushEv(2.0, third, v * 0.88f, 0.75);
+                  pushEv(2.5, fifth, v * 0.80f, 0.50);
+                  pushEv(3.0, root + 12, v * 0.90f, 0.75);
+              } else if (style == BandStyle::Reggae) {
+                  pushEv(1.0, root, v * 0.90f, 1.20);
+                  pushEv(3.0, fifth, v * 0.82f, 0.90);
+              } else {
+                  pushEv(0.0, root, v, 1.40);
+                  pushEv(2.0, (sec == SongSection::Chorus) ? fifth : root, v * 0.86f, 1.40);
+                  if (energy > 0.65f) {
+                      pushEv(3.5, fifth, v * 0.75f, 0.45);
+                  }
+              }
+          }
+
+          void BandEngine::addPiano(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, float energy) const {
+              auto pushEv = [&](double beat, int midi, float vel, double dur) {
+                  if (plan.numEvents >= kMaxEventsPerBar) return;
+                  plan.events[plan.numEvents++] = { bar, beat, 2, midi, vel, dur, 0 };
+              };
+
+              const auto triad = buildVoicing(rootPc, minor, 4, 3);
+              const float v = juce::jlimit(0.20f, 0.85f, 0.45f + 0.30f * energy);
+
+              if (style == BandStyle::Ballad || style == BandStyle::SlowWorship) {
+                  for (size_t i = 0; i < triad.size(); ++i) {
+                      pushEv(0.0 + i * 0.15, triad[i], v * 0.80f, 2.2);
+                      pushEv(2.0 + i * 0.10, triad[i], v * 0.72f, 1.8);
+                  }
+                  return;
+              }
+
+              for (int n : triad) {
+                  pushEv(0.0, n, v, 1.2);
+                  pushEv(2.0, n, v * 0.85f, 1.2);
+              }
+              if (style == BandStyle::Gospel || sec == SongSection::Chorus) {
+                  for (int n : triad) {
+                      pushEv(1.5, n, v * 0.78f, 0.5);
+                      pushEv(3.5, n, v * 0.82f, 0.5);
+                  }
+              }
+          }
+
+          void BandEngine::addEPiano(RawPlan& plan, int bar, BandStyle, SongSection sec, int rootPc, bool minor, float energy) const {
+              if (sec == SongSection::Breakdown && energy < 0.25f) return;
+              const auto chord = buildVoicing(rootPc, minor, 4, 4);
+              const float v = juce::jlimit(0.18f, 0.75f, 0.38f + 0.25f * energy);
+              for (int n : chord) {
+                  if (plan.numEvents < kMaxEventsPerBar) {
+                      plan.events[plan.numEvents++] = { bar, 1.0, 3, n, v, 1.5, 0 };
+                  }
+                  if (plan.numEvents < kMaxEventsPerBar) {
+                      plan.events[plan.numEvents++] = { bar, 3.0, 3, n, v * 0.85f, 0.9, 0 };
+                  }
+              }
+          }
+
+          void BandEngine::addAcousticGuitar(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, float energy) const {
+              if (style == BandStyle::Rock && energy > 0.75f) return;
+              const auto chord = buildVoicing(rootPc, minor, 3, 3);
+              const float v = juce::jlimit(0.20f, 0.75f, 0.42f + 0.25f * energy);
+              const double step = (sec == SongSection::Chorus || style == BandStyle::AfroGospel) ? 0.5 : 1.0;
+              for (double b = 0.0; b < 4.0; b += step) {
+                  for (size_t i = 0; i < chord.size() && plan.numEvents < kMaxEventsPerBar; ++i) {
+                      plan.events[plan.numEvents++] = { bar, b + i * 0.03, 4, chord[i] + 12, v * 0.75f, step * 0.85, 0 };
+                  }
+              }
+          }
+
+          void BandEngine::addElectricGuitar(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, float energy) const {
+              if (sec == SongSection::Intro && energy < 0.45f) return;
+              const auto chord = buildVoicing(rootPc, minor, 4, 3);
+              const float v = juce::jlimit(0.20f, 0.82f, 0.40f + 0.32f * energy);
+
+              if (style == BandStyle::Reggae) {
+                  for (int n : chord) {
+                      if (plan.numEvents < kMaxEventsPerBar)
+                          plan.events[plan.numEvents++] = { bar, 1.0, 5, n, v, 0.35, 0 };
+                      if (plan.numEvents < kMaxEventsPerBar)
+                          plan.events[plan.numEvents++] = { bar, 3.0, 5, n, v * 0.92f, 0.35, 0 };
+                  }
+                  return;
+              }
+
+              if (sec == SongSection::Chorus || style == BandStyle::Rock || style == BandStyle::Pop) {
+                  for (int n : chord) {
+                      if (plan.numEvents < kMaxEventsPerBar)
+                          plan.events[plan.numEvents++] = { bar, 0.5, 5, n, v * 0.80f, 0.45, 0 };
+                      if (plan.numEvents < kMaxEventsPerBar)
+                          plan.events[plan.numEvents++] = { bar, 2.5, 5, n, v * 0.85f, 0.45, 0 };
+                  }
+              }
+          }
+
+          void BandEngine::addOrgan(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, float energy) const {
+              const bool gospelOrWorship = (style == BandStyle::Gospel || style == BandStyle::AfroGospel ||
+                                            style == BandStyle::ContemporaryWorship || style == BandStyle::TraditionalWorship ||
+                                            style == BandStyle::SlowWorship);
+              if (!gospelOrWorship && sec != SongSection::Chorus && sec != SongSection::Bridge) return;
+
+              const auto chord = buildVoicing(rootPc, minor, 4, 3);
+              const float v = juce::jlimit(0.18f, 0.72f, 0.32f + 0.30f * energy);
+              for (int n : chord) {
+                  if (plan.numEvents < kMaxEventsPerBar) {
+                      plan.events[plan.numEvents++] = { bar, 0.0, 6, n, v, 3.8, 0 };
+                  }
+              }
+          }
+
+          void BandEngine::addStringsAndPad(RawPlan& plan, int bar, BandStyle, SongSection sec, int rootPc, bool minor, float energy) const {
+              const auto chord = buildVoicing(rootPc, minor, 5, 3);
+              const float padV = juce::jlimit(0.15f, 0.55f, 0.22f + 0.22f * energy);
+              for (int n : chord) {
+                  if (plan.numEvents < kMaxEventsPerBar) {
+                      plan.events[plan.numEvents++] = { bar, 0.0, 8, n, padV, 3.9, 0 };
+                  }
+              }
+
+              if (sec == SongSection::Chorus || sec == SongSection::Bridge || energy > 0.65f) {
+                  const float strV = juce::jlimit(0.20f, 0.68f, 0.30f + 0.30f * energy);
+                  for (int n : chord) {
+                      if (plan.numEvents < kMaxEventsPerBar) {
+                          plan.events[plan.numEvents++] = { bar, 0.0, 7, n + 12, strV, 3.8, 0 };
+                      }
+                  }
+              }
+          }
+
+          void BandEngine::addLeadAndPerc(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, const SingerContext& ctx) const {
+              if (!ctx.singing && (sec == SongSection::Intro || ctx.phraseEnd || sec == SongSection::Bridge)) {
+                  const int base = 60 + ((rootPc % 12 + 12) % 12);
+                  const int third = base + (minor ? 3 : 4);
+                  const int fifth = base + 7;
+                  const float v = juce::jlimit(0.25f, 0.65f, 0.35f + 0.20f * ctx.energy);
+                  if (plan.numEvents < kMaxEventsPerBar)
+                      plan.events[plan.numEvents++] = { bar, 0.0, 10, fifth, v, 1.0, 0 };
+                  if (plan.numEvents < kMaxEventsPerBar)
+                      plan.events[plan.numEvents++] = { bar, 1.5, 10, third, v * 0.9f, 1.2, 0 };
+              }
+
+              if (style == BandStyle::AfroGospel || style == BandStyle::Reggae) {
+                  const int percNote = (style == BandStyle::AfroGospel) ? 67 : 68;
+                  const float pv = juce::jlimit(0.20f, 0.60f, 0.30f + 0.25f * ctx.energy);
+                  for (double b = 0.0; b < 4.0; b += 1.0) {
+                      if (plan.numEvents < kMaxEventsPerBar) {
+                          plan.events[plan.numEvents++] = { bar, b + 0.5, 11, percNote, pv, 0.25, 0 };
+                      }
+                  }
+              }
+          }
+
+          RawPlan BandEngine::generateBarPlan(int barIndex, BandStyle style, const SingerContext& ctx) {
+              RawPlan plan;
+              plan.bar = std::max(0, barIndex);
+              plan.tempo = juce::jlimit(40.0, 240.0, ctx.tempoBpm);
+
+              const int rootPc = chordRootFromName(ctx.chordName, ctx.keyTonic);
+              const bool minor = chordIsMinorFromName(ctx.chordName, ctx.keyMinor);
+              const StyleProfile prof = profileForStyle(style);
+              const bool isFillBar = ((plan.bar + 1) % 4 == 0) && (ctx.section != SongSection::Breakdown);
+
+              copyCStringSafe(plan.section, sizeof(plan.section), sectionName(ctx.section));
+              juce::String outChord = ctx.chordName.trim();
+              if (outChord.isEmpty() || outChord == "-") {
+                  outChord = juce::String(kRootNames[rootPc]) + (minor ? "min" : "maj");
+              }
+              copyCStringSafe(plan.chord, sizeof(plan.chord), outChord.toRawUTF8());
+
+              for (int ch = 0; ch < 16; ++ch) {
+                  plan.mixer[ch].present = true;
+                  plan.mixer[ch].volume = 0.0f;
+                  plan.mixer[ch].pan = 0.0f;
+                  plan.mixer[ch].mute = false;
+                  plan.mixer[ch].fade = 0.25f;
+              }
+
+              const float e = juce::jlimit(0.05f, 1.0f, ctx.energy);
+              const bool drop = ctx.dropoutActive || (ctx.section == SongSection::Breakdown);
+
+              plan.mixer[9].preset = prof.drumsPreset;
+              plan.mixer[9].volume = drop ? 0.15f : juce::jlimit(0.25f, 0.90f, 0.45f + 0.40f * e);
+              plan.mixer[9].pan = 0.0f;
+
+              plan.mixer[1].preset = prof.bassPreset;
+              plan.mixer[1].volume = drop ? 0.25f : juce::jlimit(0.35f, 0.90f, 0.55f + 0.30f * e);
+              plan.mixer[1].pan = -0.10f;
+
+              plan.mixer[2].preset = prof.pianoPreset;
+              plan.mixer[2].volume = juce::jlimit(0.25f, 0.85f, 0.45f + 0.25f * e);
+              plan.mixer[2].pan = -0.25f;
+
+              plan.mixer[3].preset = prof.epianoPreset;
+              plan.mixer[3].volume = drop ? 0.20f : 0.45f * e;
+              plan.mixer[3].pan = 0.25f;
+
+              plan.mixer[4].preset = prof.acGuitarPreset;
+              plan.mixer[4].volume = drop ? 0.20f : 0.45f * e;
+              plan.mixer[4].pan = -0.45f;
+
+              plan.mixer[5].preset = prof.elGuitarPreset;
+              plan.mixer[5].volume = (ctx.section == SongSection::Chorus || style == BandStyle::Rock || style == BandStyle::Reggae) ? (0.40f + 0.35f * e) : 0.15f * e;
+              plan.mixer[5].pan = 0.45f;
+
+              plan.mixer[6].preset = prof.organPreset;
+              plan.mixer[6].volume = (ctx.section == SongSection::Chorus || style == BandStyle::Gospel || style == BandStyle::TraditionalWorship) ? (0.35f + 0.35f * e) : 0.15f * e;
+              plan.mixer[6].pan = -0.35f;
+
+              plan.mixer[7].preset = prof.stringsPreset;
+              plan.mixer[7].volume = (ctx.section == SongSection::Chorus || ctx.section == SongSection::Bridge) ? (0.35f + 0.35f * e) : 0.10f * e;
+              plan.mixer[7].pan = 0.30f;
+
+              plan.mixer[8].preset = prof.padPreset;
+              plan.mixer[8].volume = juce::jlimit(0.20f, 0.60f, 0.28f + 0.22f * e);
+              plan.mixer[8].pan = 0.0f;
+
+              plan.mixer[10].preset = prof.leadPreset;
+              plan.mixer[10].volume = (!ctx.singing && (ctx.section == SongSection::Intro || ctx.phraseEnd)) ? 0.55f : 0.05f;
+              plan.mixer[10].pan = 0.15f;
+
+              plan.mixer[11].preset = prof.percPreset;
+              plan.mixer[11].volume = (style == BandStyle::AfroGospel || style == BandStyle::Reggae) ? (0.30f + 0.30f * e) : 0.0f;
+              plan.mixer[11].pan = 0.55f;
+
+              plan.numEvents = 0;
+              addDrums(plan, plan.bar, style, ctx.section, e, isFillBar);
+              addBass(plan, plan.bar, style, ctx.section, rootPc, minor, e, prof);
+              addPiano(plan, plan.bar, style, ctx.section, rootPc, minor, e);
+              addEPiano(plan, plan.bar, style, ctx.section, rootPc, minor, e);
+              addAcousticGuitar(plan, plan.bar, style, ctx.section, rootPc, minor, e);
+              addElectricGuitar(plan, plan.bar, style, ctx.section, rootPc, minor, e);
+              addOrgan(plan, plan.bar, style, ctx.section, rootPc, minor, e);
+              addStringsAndPad(plan, plan.bar, style, ctx.section, rootPc, minor, e);
+              addLeadAndPerc(plan, plan.bar, style, ctx.section, rootPc, minor, ctx);
+
+              return plan;
+          }
+          EOF
+
           cat > Source/Arranger.h <<'EOF'
           #pragma once
           #include <JuceHeader.h>
@@ -680,6 +1381,7 @@ jobs:
           #include "PitchDetector.h"
           #include "NoteTracker.h"
           #include "Scheduler.h"
+          #include "BandEngine.h"
           #include "ChordInference.h"
           #include "KeyEstimator.h"
           #include "TempoEstimator.h"
@@ -731,6 +1433,7 @@ jobs:
 
               NoteTracker noteTracker;
               Scheduler scheduler;
+              BandEngine bandEngine;
               ChordInference chordInference;
               KeyEstimator keyEstimator;
               TempoEstimator tempoEstimator;
@@ -782,6 +1485,7 @@ jobs:
               juce::String serverChordText;
               juce::String serverSectionText;
               std::vector<NoteEventRecord> pendingNotesForSend;
+              int lastScheduledLocalBar = -1;
               double lastSendMs = 0.0;
               double lastAudioSendMs = 0.0;
               int lastSentLiveMidi = -999;
@@ -2638,11 +3342,16 @@ jobs:
               addAndMakeVisible(micLevelMeter);
 
               styleComboBox.addItem("Auto Groove", 1);
-              styleComboBox.addItem("Pop / Rock", 2);
-              styleComboBox.addItem("Jazz / Soul", 3);
-              styleComboBox.addItem("Acoustic Ballad", 4);
-              styleComboBox.addItem("Gospel", 5);
-              styleComboBox.setSelectedId(1, juce::dontSendNotification);
+              styleComboBox.addItem("Gospel", 2);
+              styleComboBox.addItem("Contemporary Worship", 3);
+              styleComboBox.addItem("Traditional Worship", 4);
+              styleComboBox.addItem("Afro-Gospel", 5);
+              styleComboBox.addItem("Reggae", 6);
+              styleComboBox.addItem("Ballad", 7);
+              styleComboBox.addItem("Pop", 8);
+              styleComboBox.addItem("Rock", 9);
+              styleComboBox.addItem("Slow Worship", 10);
+              styleComboBox.setSelectedId(3, juce::dontSendNotification);
 
               tempoSlider.setSliderStyle(juce::Slider::LinearHorizontal);
               tempoSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
@@ -2932,6 +3641,7 @@ jobs:
               currentSampleRate.store(sr, std::memory_order_release);
               currentBufferSize.store(bs, std::memory_order_release);
               rawAudioFifo.reset();
+              lastScheduledLocalBar = -1;
 
               synth.initialize(sr);
               synth.prepareLimiterForBlock(std::max(16, bs));
@@ -3005,7 +3715,6 @@ jobs:
                       for (int ch = 0; ch < 16; ++ch) raw.mixer[ch] = p->mixer[(size_t)ch];
                       scheduler.queuePlan(raw);
                   }
-                  rebuildMixerFromSnapshot(scheduler.getInstrumentSnapshot());
               }
 
               auto newNotes = noteTracker.drainEvents();
@@ -3042,6 +3751,34 @@ jobs:
                       scheduler.setTempo(tr.bpm);
                   }
               }
+
+              // Keep local full-band engine responsive even if server is delayed or offline
+              const int curBar = scheduler.getCurrentBar();
+              if (audioSessionActive.load(std::memory_order_acquire) && curBar != lastScheduledLocalBar) {
+                  lastScheduledLocalBar = curBar;
+                  const BandStyle activeStyle = BandEngine::parseStyle(styleComboBox.getText());
+                  const SongSection activeSec = serverSectionText.isNotEmpty()
+                      ? BandEngine::parseSection(serverSectionText)
+                      : SongSection::Verse;
+                  SingerContext ctx;
+                  ctx.tempoBpm = scheduler.getTempo();
+                  ctx.keyTonic = kr.tonic;
+                  ctx.keyMinor = kr.isMinor;
+                  ctx.chordName = (displayChord != "-") ? displayChord : "Cmaj";
+                  ctx.section = activeSec;
+                  ctx.energy = energyNorm;
+                  ctx.singing = singingNow;
+                  ctx.liveMidi = liveMidiNow;
+                  ctx.phraseEnd = phraseEnd;
+                  ctx.confidence = currentConfidence.load(std::memory_order_relaxed);
+                  ctx.dropoutActive = (!singingNow && energyNorm < 0.04f && curBar % 8 == 7);
+
+                  bandEngine.recordProgression(activeStyle, BandEngine::parseSection(serverSectionText) == SongSection::Intro ? kr.tonic : chordInference.getRootNote(), kr.isMinor, energyNorm);
+                  RawPlan localPlan = bandEngine.generateBarPlan(curBar + 1, activeStyle, ctx);
+                  scheduler.queuePlan(localPlan);
+              }
+
+              rebuildMixerFromSnapshot(scheduler.getInstrumentSnapshot());
 
               if (arranger) {
                   const juce::String secSuffix = serverSectionText.isNotEmpty() ? (" [" + serverSectionText + "]") : juce::String();
@@ -3340,6 +4077,7 @@ jobs:
               ${CMAKE_CURRENT_SOURCE_DIR}/Source/PitchDetector.cpp
               ${CMAKE_CURRENT_SOURCE_DIR}/Source/NoteTracker.cpp
               ${CMAKE_CURRENT_SOURCE_DIR}/Source/Scheduler.cpp
+              ${CMAKE_CURRENT_SOURCE_DIR}/Source/BandEngine.cpp
               ${CMAKE_CURRENT_SOURCE_DIR}/Source/ChordInference.cpp
               ${CMAKE_CURRENT_SOURCE_DIR}/Source/KeyEstimator.cpp
               ${CMAKE_CURRENT_SOURCE_DIR}/Source/TempoEstimator.cpp
@@ -3408,6 +4146,8 @@ jobs:
                 <FILE id="f16" name="NoteTracker.h" compile="0" resource="0" file="Source/NoteTracker.h"/>
                 <FILE id="f17" name="Scheduler.cpp" compile="1" resource="0" file="Source/Scheduler.cpp"/>
                 <FILE id="f18" name="Scheduler.h" compile="0" resource="0" file="Source/Scheduler.h"/>
+                <FILE id="f24" name="BandEngine.cpp" compile="1" resource="0" file="Source/BandEngine.cpp"/>
+                <FILE id="f25" name="BandEngine.h" compile="0" resource="0" file="Source/BandEngine.h"/>
                 <FILE id="f6"  name="ChordInference.cpp" compile="1" resource="0" file="Source/ChordInference.cpp"/>
                 <FILE id="f7"  name="ChordInference.h" compile="0" resource="0" file="Source/ChordInference.h"/>
                 <FILE id="f19" name="KeyEstimator.cpp" compile="1" resource="0" file="Source/KeyEstimator.cpp"/>
@@ -3481,6 +4221,7 @@ jobs:
             "Source/PitchDetector.cpp" "Source/PitchDetector.h"
             "Source/NoteTracker.cpp" "Source/NoteTracker.h"
             "Source/Scheduler.cpp" "Source/Scheduler.h"
+            "Source/BandEngine.cpp" "Source/BandEngine.h"
             "Source/ChordInference.cpp" "Source/ChordInference.h"
             "Source/KeyEstimator.cpp" "Source/KeyEstimator.h"
             "Source/TempoEstimator.cpp" "Source/TempoEstimator.h"
@@ -3488,6 +4229,7 @@ jobs:
             "Source/SoundFontSynth.cpp" "Source/SoundFontSynth.h"
             "Source/Config.h" "Source/GMNames.h" "Source/tsf.h"
             "assets/SoundFont.sf2" "CMakeLists.txt" "AILiveBand.jucer"
+            "AFRINODE_FULL_BAND_BASELINE.md" "AFRINODE_DEVELOPMENT_ROADMAP.md" "AFRINODE_DEVELOPMENT_PROGRESS.json"
           )
           for f in "${required[@]}"; do
             test -f "$f" || { echo "::error::Missing required file: $f"; exit 1; }
@@ -3497,7 +4239,8 @@ jobs:
         id: bundle
         run: |
           set -euo pipefail
-          tar -czf prepared-tree.tar.gz Source assets CMakeLists.txt AILiveBand.jucer
+          tar -czf prepared-tree.tar.gz Source assets CMakeLists.txt AILiveBand.jucer \
+            AFRINODE_FULL_BAND_BASELINE.md AFRINODE_DEVELOPMENT_ROADMAP.md AFRINODE_DEVELOPMENT_PROGRESS.json
           HASH=$(sha256sum prepared-tree.tar.gz | awk '{print $1}')
           echo "tree_hash=$HASH" >> "$GITHUB_OUTPUT"
 
