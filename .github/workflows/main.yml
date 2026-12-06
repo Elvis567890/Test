@@ -9,7 +9,7 @@ on:
 
 env:
   JUCE_TAG: 8.0.4
-  AFRINODE_SERVER_URL: ws://13.140.90.83:8765/ws/session
+  AFRINODE_SERVER_URL: ws://13.140.90.83:8000/ws/session
   AFRINODE_ACCESS_TOKEN: ai-live-band-2024
 
 jobs:
@@ -49,7 +49,7 @@ jobs:
                  #ifdef AFRINODE_DEFAULT_SERVER_URL
                   return juce::String(AFRINODE_DEFAULT_SERVER_URL).trim();
                  #else
-                  return juce::String("ws://13.140.90.83:8765/ws/session");
+                  return juce::String("ws://13.140.90.83:8000/ws/session");
                  #endif
               }
 
@@ -3357,7 +3357,7 @@ jobs:
 
           set(_default_ws_url "$ENV{AFRINODE_SERVER_URL}")
           if(_default_ws_url STREQUAL "")
-              set(_default_ws_url "ws://13.140.90.83:8765/ws/session")
+              set(_default_ws_url "ws://13.140.90.83:8000/ws/session")
           endif()
 
           set(_default_ws_token "$ENV{AFRINODE_ACCESS_TOKEN}")
