@@ -24,11 +24,18 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Cache fetched SF2 and TSF header
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/sf2
+          key: sf2-cache-v1
+
       - name: Write application headers and sources
         run: |
           set -euo pipefail
           rm -rf Source assets
-          mkdir -p Source assets
+          mkdir -p Source assets .cache/sf2
 
           cat > Source/Config.h <<'EOF'
           #pragma once
@@ -635,8 +642,6 @@ jobs:
               void stop();
               void sendStateJson(const juce::String& json);
 
-              // RAW1 wire format:
-              // [4-byte magic "RAW1"][12-byte header][signed 16-bit little-endian PCM]
               void sendAudioChunk(const AudioChunkHeaderMeta& meta, const int16_t* samples, int numSamples);
 
               std::vector<std::shared_ptr<PlanPayload>> drainPlans();
@@ -702,7 +707,7 @@ jobs:
 
           private:
               static constexpr float kDefaultMicThreshold = 0.012f;
-              static constexpr float kSpeakerModeThresholdFloor = 0.060f;
+              static constexpr float kSpeakerModeThresholdFloor = 0.030f;
               static constexpr int kRawAudioRingSamples = 32768;
 
               void timerCallback() override;
@@ -942,6 +947,7 @@ jobs:
 
           void ChordInference::addNote(int m) {
               if (m <= 0) return;
+              if (!recent.empty() && recent.back() == m) return;
               recent.push_back(m);
               if (recent.size() > 12) recent.erase(recent.begin());
           }
@@ -2382,11 +2388,6 @@ jobs:
               const uint32_t flagsU32 = meta.consent ? 1u : 0u;
               const size_t pcmBytes = (size_t)numSamples * sizeof(int16_t);
 
-              // 16-byte RAW1 frame header:
-              // [0..3]   "RAW1"
-              // [4..7]   bar (little-endian uint32)
-              // [8..11]  sampleRate (little-endian uint32)
-              // [12..15] flags: bit0 = consent (little-endian uint32)
               std::string frame;
               frame.reserve(16 + pcmBytes);
               frame.append("RAW1", 4);
@@ -3015,10 +3016,6 @@ jobs:
                   pendingNotesForSend.push_back(n);
               }
 
-              if (singingNow && liveMidiNow >= 0) {
-                  chordInference.addNote(liveMidiNow);
-              }
-
               const bool phraseEnd = noteTracker.drainPhraseEnd();
               const float freq = currentFreq.load(std::memory_order_relaxed);
               noteLabel.setText("Note: " + PitchDetector::freqToNote(freq), juce::dontSendNotification);
@@ -3458,13 +3455,23 @@ jobs:
       - name: Fetch tsf.h and SoundFont.sf2
         run: |
           set -euo pipefail
-          [ -f Source/tsf.h ] || curl -fsSL --retry 3 -o Source/tsf.h \
-            https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h
-          grep -q TSF_IMPLEMENTATION Source/tsf.h
+          if [ -f .cache/sf2/tsf.h ] && grep -q TSF_IMPLEMENTATION .cache/sf2/tsf.h; then
+            cp .cache/sf2/tsf.h Source/tsf.h
+          else
+            curl -fsSL --retry 3 -o Source/tsf.h \
+              https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h
+            grep -q TSF_IMPLEMENTATION Source/tsf.h
+            cp Source/tsf.h .cache/sf2/tsf.h
+          fi
 
-          [ -f assets/SoundFont.sf2 ] || curl -fsSL --retry 3 -o assets/SoundFont.sf2 \
-            https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/master/GeneralUser-GS.sf2
-          python3 -c "d=open('assets/SoundFont.sf2','rb').read(); assert d[:4]==b'RIFF' and d[8:12]==b'sfbk'"
+          if [ -f .cache/sf2/SoundFont.sf2 ] && python3 -c "d=open('.cache/sf2/SoundFont.sf2','rb').read(); assert d[:4]==b'RIFF' and d[8:12]==b'sfbk'"; then
+            cp .cache/sf2/SoundFont.sf2 assets/SoundFont.sf2
+          else
+            curl -fsSL --retry 3 -o assets/SoundFont.sf2 \
+              https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/master/GeneralUser-GS.sf2
+            python3 -c "d=open('assets/SoundFont.sf2','rb').read(); assert d[:4]==b'RIFF' and d[8:12]==b'sfbk'"
+            cp assets/SoundFont.sf2 .cache/sf2/SoundFont.sf2
+          fi
 
       - name: Verify all required files exist
         run: |
@@ -3509,6 +3516,12 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 1
+
+      - name: Cache CMake FetchContent (Linux)
+        uses: actions/cache@v4
+        with:
+          path: build-linux/_deps
+          key: cmake-linux-${{ runner.os }}-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
 
       - name: Install Linux dependencies
         run: |
@@ -3587,6 +3600,15 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Cache Gradle & Android CMake deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            build-android-arm64-v8a/_deps
+          key: android-cache-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
+
       - name: Restore prepared source tree
         uses: actions/download-artifact@v4
         with:
@@ -3610,7 +3632,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
-            cmake ninja-build g++ pkg-config zip \
+            cmake ninja-build g++ pkg-config zip gradle \
             libasound2-dev libjack-jackd2-dev \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
             libfreetype6-dev libfontconfig1-dev \
@@ -3759,6 +3781,22 @@ jobs:
               f.write(content)
           PYEOF
 
+          python3 - "$PWD/Builds/Android/app/build.gradle" <<'PYEOF'
+          import sys
+
+          gradle_path = sys.argv[1]
+          with open(gradle_path, "r", encoding="utf-8") as f:
+              text = f.read()
+
+          target = "ndk {"
+          abi_block = 'ndk {\n            abiFilters "arm64-v8a", "armeabi-v7a", "x86_64", "x86"'
+          if target in text and "abiFilters" not in text:
+              text = text.replace(target, abi_block, 1)
+
+          with open(gradle_path, "w", encoding="utf-8") as f:
+              f.write(text)
+          PYEOF
+
           cd Builds/Android
           cat > local.properties <<EOF
           sdk.dir=${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}
@@ -3787,7 +3825,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p apk-dist
-          APK_PATH=$(find Builds/Android -name "*.apk" | grep -v "unaligned" | head -n 1)
+          APK_PATH=$(find Builds/Android/app/build/outputs/apk -name "*debug*.apk" | grep -v "unaligned" | head -n 1)
           test -n "$APK_PATH"
           cp "$APK_PATH" "apk-dist/AILiveBand-debug.apk"
           zip -j "AILiveBand-android.zip" "apk-dist/AILiveBand-debug.apk"
