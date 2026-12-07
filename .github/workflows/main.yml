@@ -2568,16 +2568,16 @@ jobs:
 
           bool Scheduler::isPlanStale(const RawPlan& plan, int activeBar, double activeBeat) const {
               if (plan.bar < 0) return true;
-              if (plan.bar < activeBar - kLateBarGrace) return true;
-              if (plan.bar == activeBar && activeBeat > kLateBeatGrace) {
+              if (plan.bar < activeBar - (kLateBarGrace + 1)) return true;
+              if (plan.bar == activeBar && plan.numEvents > 0) {
                   bool hasUpcoming = false;
                   for (int i = 0; i < plan.numEvents; ++i) {
-                      if (plan.events[i].beat >= activeBeat - 0.05) {
+                      if (plan.events[i].beat >= activeBeat - 0.25) {
                           hasUpcoming = true;
                           break;
                       }
                   }
-                  if (!hasUpcoming && plan.numEvents > 0) return true;
+                  if (!hasUpcoming) return false;
               }
               return false;
           }
@@ -2620,9 +2620,10 @@ jobs:
                           synth.setInstrument(ch, m.preset);
                       }
                       serverVolumeTgt[ch] = m.mute ? 0.0f : std::max(0.0f, std::min(1.0f, m.volume));
-                      if (m.fade > 0.01f) {
-                          fadeRemainingBeats[ch] = m.fade;
-                          serverVolumeStep[ch] = (serverVolumeTgt[ch] - serverVolumeCur[ch]) / m.fade;
+                      if (m.fade > 0.001f) {
+                          const float safeFade = std::max(0.05f, m.fade);
+                          fadeRemainingBeats[ch] = safeFade;
+                          serverVolumeStep[ch] = (serverVolumeTgt[ch] - serverVolumeCur[ch]) / safeFade;
                       } else {
                           fadeRemainingBeats[ch] = 0.0f;
                           serverVolumeCur[ch] = serverVolumeTgt[ch];
