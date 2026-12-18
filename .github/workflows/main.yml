@@ -1,4 +1,4 @@
-name: Build AI Live Band (Raw Audio + Universal)
+Name: Build AI Live Band (Raw Audio + Universal)
 
 on:
   push:
@@ -257,14 +257,17 @@ jobs:
                       if (u.isNotEmpty())
                           return u;
                   }
+                 #ifdef AFRINODE_DEFAULT_SERVER_URL
+                  {
+                      juce::String built = juce::String(AFRINODE_DEFAULT_SERVER_URL).trim();
+                      if (built.isNotEmpty())
+                          return built;
+                  }
+                 #endif
                   juce::String stored = load().getValue("serverUrl", "").trim();
                   if (stored.isNotEmpty())
                       return stored;
-                 #ifdef AFRINODE_DEFAULT_SERVER_URL
-                  return juce::String(AFRINODE_DEFAULT_SERVER_URL).trim();
-                 #else
                   return juce::String("wss://ai-live-d5us.onrender.com/ws/session");
-                 #endif
               }
 
               static juce::String accessToken() {
@@ -273,14 +276,17 @@ jobs:
                       if (t.isNotEmpty())
                           return t;
                   }
+                 #ifdef AFRINODE_BUILD_TOKEN
+                  {
+                      juce::String built = juce::String(AFRINODE_BUILD_TOKEN).trim();
+                      if (built.isNotEmpty())
+                          return built;
+                  }
+                 #endif
                   juce::String stored = load().getValue("accessToken", "").trim();
                   if (stored.isNotEmpty())
                       return stored;
-                 #ifdef AFRINODE_BUILD_TOKEN
-                  return juce::String(AFRINODE_BUILD_TOKEN).trim();
-                 #else
                   return juce::String("ai-live-band-2024");
-                 #endif
               }
 
               static juce::String singerId() {
