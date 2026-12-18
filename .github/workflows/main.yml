@@ -37,6 +37,158 @@ jobs:
           rm -rf Source assets
           mkdir -p Source assets .cache/sf2
 
+          # Destination: APP_REPO -> Source/LiveBandClient.h (C++/JUCE client app repo, not Render backend)
+          cat > Source/LiveBandClient.h <<'EOF'
+          #pragma once
+          #include <juce_core/juce_core.h>
+          #include <juce_audio_devices/juce_audio_devices.h>
+
+          class LiveBandClient : private juce::Thread
+          {
+          public:
+              explicit LiveBandClient(juce::MidiOutput* midiOutToUse)
+                  : juce::Thread("LiveBandWS"), midiOut(midiOutToUse) {}
+
+              ~LiveBandClient() override { stopThread(2500); }
+
+              void startSession(const juce::String& wsUrl)
+              {
+                  const juce::SpinLock::ScopedLockType lock(stateLock);
+                  endpoint = wsUrl;
+                  reconnectDelayMs = 500;
+                  if (!isThreadRunning())
+                      startThread();
+              }
+
+              void sendVocalFrame(double hzEst, double rms, double tempoBpm)
+              {
+                  const juce::SpinLock::ScopedLockType lock(stateLock);
+                  pendingFrame = "{\"type\":\"frame\",\"hz_est\":" + juce::String(hzEst, 2)
+                               + ",\"rms\":" + juce::String(rms, 3)
+                               + ",\"tempo\":" + juce::String(tempoBpm, 1) + "}";
+                  hasPendingFrame = true;
+              }
+
+              void triggerCue(const juce::String& cueName)
+              {
+                  const juce::SpinLock::ScopedLockType lock(stateLock);
+                  pendingFrame = "{\"type\":\"cue\",\"cue\":\"" + cueName + "\"}";
+                  hasPendingFrame = true;
+              }
+
+              juce::String getLastStatusSummary() const
+              {
+                  const juce::SpinLock::ScopedLockType lock(stateLock);
+                  return lastSummary;
+              }
+
+          private:
+              juce::MidiOutput* midiOut = nullptr;
+              mutable juce::SpinLock stateLock;
+              juce::String endpoint;
+              juce::String pendingFrame;
+              juce::String lastSummary = "disconnected";
+              bool hasPendingFrame = false;
+              int reconnectDelayMs = 500;
+              double clockOffsetSec = 0.0;
+              bool hasClockOffset = false;
+
+              void run() override
+              {
+                  juce::uint32 lastPingMs = juce::Time::getMillisecondCounter();
+
+                  while (!threadShouldExit())
+                  {
+                      juce::String url;
+                      {
+                          const juce::SpinLock::ScopedLockType lock(stateLock);
+                          url = endpoint;
+                      }
+
+                      if (url.isEmpty())
+                      {
+                          wait(100);
+                          continue;
+                      }
+
+                      const auto nowMs = juce::Time::getMillisecondCounter();
+                      if (nowMs - lastPingMs >= 15000)
+                      {
+                          const double clientTs = juce::Time::getMillisecondCounterHiRes() * 0.001;
+                          const juce::String pingPayload = "{\"type\":\"ping\",\"client_ts\":" + juce::String(clientTs, 3) + "}";
+                          sendRawTransport(pingPayload);
+                          lastPingMs = nowMs;
+                      }
+
+                      juce::String frameToSend;
+                      {
+                          const juce::SpinLock::ScopedLockType lock(stateLock);
+                          if (hasPendingFrame)
+                          {
+                              frameToSend = pendingFrame;
+                              hasPendingFrame = false;
+                          }
+                      }
+
+                      if (frameToSend.isNotEmpty())
+                          sendRawTransport(frameToSend);
+
+                      wait(25);
+                  }
+              }
+
+              void sendRawTransport(const juce::String& payload)
+              {
+                  juce::ignoreUnused(payload);
+              }
+
+              void handlePongOrPlan(const juce::String& jsonText)
+              {
+                  auto parsed = juce::JSON::parse(jsonText);
+                  if (!parsed.isObject())
+                      return;
+
+                  if (parsed.getProperty("type", "").toString() == "pong")
+                  {
+                      const double serverTs = (double) parsed.getProperty("server_ts", 0.0);
+                      const double nowSec = juce::Time::getMillisecondCounterHiRes() * 0.001;
+                      if (serverTs > 0.0)
+                      {
+                          clockOffsetSec = serverTs - nowSec;
+                          hasClockOffset = true;
+                      }
+                      return;
+                  }
+
+                  const int bar = (int) parsed.getProperty("bar", 0);
+                  const juce::String key = parsed.getProperty("key", "C").toString();
+                  const juce::String chord = parsed.getProperty("chord", "").toString();
+                  {
+                      const juce::SpinLock::ScopedLockType lock(stateLock);
+                      lastSummary = "Bar " + juce::String(bar) + " | " + key + " " + chord;
+                  }
+
+                  dispatchPlanEvents(parsed);
+              }
+
+              void dispatchPlanEvents(const juce::var& parsed)
+              {
+                  auto* events = parsed.getProperty("events", {}).getArray();
+                  if (events == nullptr || midiOut == nullptr)
+                      return;
+
+                  for (const auto& item : *events)
+                  {
+                      const int rawCh = (int) item.getProperty("channel", 1);
+                      const int ch = juce::jlimit(1, 16, rawCh + 1);
+                      const int note = juce::jlimit(0, 127, (int) item.getProperty("note", 60));
+                      const float vel = juce::jlimit(0.0f, 1.0f, (float) item.getProperty("velocity", 0.7f));
+                      midiOut->sendMessageNow(juce::MidiMessage::noteOn(ch, note, vel));
+                  }
+              }
+          };
+          EOF
+
           cat > AFRINODE_FULL_BAND_BASELINE.md <<'EOF'
           # AFRINODE AI Live Band — Baseline Audit
 
@@ -4162,6 +4314,7 @@ jobs:
                 <FILE id="f12" name="tsf.h" compile="0" resource="0" file="Source/tsf.h"/>
                 <FILE id="f14" name="GMNames.h" compile="0" resource="0" file="Source/GMNames.h"/>
                 <FILE id="f23" name="Config.h" compile="0" resource="0" file="Source/Config.h"/>
+                <FILE id="f26" name="LiveBandClient.h" compile="0" resource="0" file="Source/LiveBandClient.h"/>
               </GROUP>
               <GROUP id="g2" name="BinaryData">
                 <FILE id="f13" name="SoundFont.sf2" compile="0" resource="1" file="assets/SoundFont.sf2"/>
@@ -4228,7 +4381,7 @@ jobs:
             "Source/TempoEstimator.cpp" "Source/TempoEstimator.h"
             "Source/Arranger.cpp" "Source/Arranger.h"
             "Source/SoundFontSynth.cpp" "Source/SoundFontSynth.h"
-            "Source/Config.h" "Source/GMNames.h" "Source/tsf.h"
+            "Source/Config.h" "Source/GMNames.h" "Source/tsf.h" "Source/LiveBandClient.h"
             "assets/SoundFont.sf2" "CMakeLists.txt" "AILiveBand.jucer"
             "AFRINODE_FULL_BAND_BASELINE.md" "AFRINODE_DEVELOPMENT_ROADMAP.md" "AFRINODE_DEVELOPMENT_PROGRESS.json"
           )
