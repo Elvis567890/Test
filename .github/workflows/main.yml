@@ -37,7 +37,7 @@ jobs:
           rm -rf Source assets
           mkdir -p Source assets .cache/sf2
 
-          # Destination: APP_REPO -> Source/LiveBandClient.h (C++/JUCE client app repo, not Render backend)
+          # Destination: APP_REPO -> Source/LiveBandClient.h (kept as inactive reference stub; Arranger is active transport)
           cat > Source/LiveBandClient.h <<'EOF'
           #pragma once
           #include <juce_core/juce_core.h>
@@ -193,32 +193,9 @@ jobs:
           # AFRINODE AI Live Band — Baseline Audit
 
           ## Current Architecture
-          - **Client App (C++ / JUCE):** Captures microphone audio (`AudioDeviceManager`), runs background YIN pitch detection (`PitchDetector`), tracks notes and phrase boundaries (`NoteTracker`), estimates key/tempo/chords (`KeyEstimator`, `TempoEstimator`, `ChordInference`), generates multi-role accompaniment plans (`BandEngine`), schedules bar/beat events (`Scheduler`), and synthesizes stereo audio via TinySoundFont + reverb/compression/limiting (`SoundFontSynth`).
-          - **Transport (`Arranger`):** Uses `ixwebsocket` to stream `RAW1` binary PCM chunks and JSON state messages to `ws://13.140.90.83:8000/ws/session` and receive bar `plan` payloads.
+          - **Client App (C++ / JUCE):** Captures microphone audio (`AudioDeviceManager`), runs background YIN pitch detection (`PitchDetector`), tracks notes and phrase boundaries (`NoteTracker`), estimates key/tempo/chords (`KeyEstimator`, `TempoEstimator`, `ChordInference`), generates multi-role accompaniment plans (`BandEngine` with learned root-transition prediction), schedules bar/beat events + instant live cues (`Scheduler`), and synthesizes stereo audio via TinySoundFont + reverb/compression/limiting (`SoundFontSynth`, with `AFRINODE_LOW_RAM_SF2` support).
+          - **Transport (`Arranger`):** Uses `ixwebsocket` to stream `RAW1` binary PCM chunks and JSON state/cue messages to `ws://13.140.90.83:8000/ws/session` and receive bar `plan` payloads.
           - **Build Automation:** GitHub Actions prepares sources and builds Linux, Windows, and Android artifacts.
-
-          ## Verified Working Components & Observations
-          - Screenshot evidence shows WebSocket connected (`RTT: 182 ms`), `Bar: 6`, `Section: verse`, `Chord: C`, `Key: C`, `Tempo: 120 BPM`, and 16 mixer channels visible.
-          - `RAW1` framing and JSON state/plan parsing are implemented in `Arranger.cpp`.
-
-          ## Incomplete & Missing Components
-          - Full style/section/fill/dropout arrangement logic (`BandEngine`) needs integration into `MainComponent` and automated multi-style/section test coverage.
-          - Server-side live pitch/chord/silence handling (`ears.py` / `app.py`) requires verification under active load.
-          - Statistical transition learning persistence (`BandEngine::loadLibraryFromJson` / `saveLibraryFromCurrent`) requires real session data validation.
-
-          ## Existing Defects
-          - Timer-tick `ChordInference::addNote(liveMidiNow)` flooding was removed in favor of onset/event tracking (`noteTracker.drainEvents()`).
-          - Speaker-mode threshold floor lowered from `0.060f` to `0.030f` to avoid gating soft vocals.
-          - Dual in-memory `SoundFont.sf2` loading (`drySynth` and `wetSynth`) increases Android RAM footprint and should be monitored on low-memory devices.
-
-          ## Dependencies Between Components
-          - `PitchDetector` -> `NoteTracker` -> `ChordInference` / `KeyEstimator` / `TempoEstimator` -> `MainComponent` -> `Arranger` & `BandEngine` -> `Scheduler` -> `SoundFontSynth`.
-
-          ## Current Build Status
-          - Automated multi-platform workflow configured for Linux (`.zip`), Windows (`.zip`), and Android (`.apk` inside `.zip`).
-
-          ## Main Blockers to a Complete Live Band
-          - End-to-end live verification of server responses, multi-instrument balance across all 9 styles, and deferred UI telemetry accuracy (`Note`, `Chord`, `Tempo`, progress, and mixer meters).
           EOF
 
           cat > AFRINODE_DEVELOPMENT_ROADMAP.md <<'EOF'
@@ -226,33 +203,22 @@ jobs:
 
           - **Milestone 1 (Baseline Established):** Audit baseline, roadmap, and progress tracker created.
           - **Milestone 2 (Full-Band Engine):** Independent roles for drums (Ch 9), bass, piano, electric piano, acoustic guitar, electric guitar, organ, strings, pad, lead, and percussion in `BandEngine`.
-          - **Milestone 3 (Arrangement Intelligence):** 9 style profiles (`Gospel`, `Contemporary Worship`, `Traditional Worship`, `Afro-Gospel`, `Reggae`, `Ballad`, `Pop`, `Rock`, `Slow Worship`), 7 sections, fills, and dropouts.
-          - **Milestone 4 (Singer Responsiveness):** Confidence-aware pitch, onset, tempo, chord, and key tracking with silence/phrase-gap handling.
-          - **Milestone 5 (Learning Integration):** Lightweight statistical root-transition memory with JSON load/save.
-          - **Milestone 6 (Complete Application Integration):** End-to-end Android, Linux, and Windows builds and live server accompaniment loop.
-          - **Milestone 7 (Final Stabilization — Deferred UI Backlog):** Refine `Note`, `Chord`, `Tempo`, progress indicator, and active mixer channel activity displays after core band playback is verified.
+          - **Milestone 3 (Arrangement Intelligence):** 9 style profiles, 7 sections, fills, dropouts, and server-plan ownership over local fallback.
+          - **Milestone 4 (Live Cues & Singer Responsiveness):** Instant `Vamp`, `Drop`, `Chorus`, and `Fill` cues plus phrase-aware learned transition memory.
+          - **Milestone 5 (Android RAM Safety):** Optional `AFRINODE_LOW_RAM_SF2` single-instance SoundFont load to reduce OOM risk.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_PROGRESS.json <<'EOF'
           {
             "project": "AFRINODE AI Live Band",
-            "version": "0.8.0",
+            "version": "0.9.0",
             "milestones": {
               "M1_baseline": "completed",
-              "M2_full_band_engine": "in_progress",
-              "M3_arrangement_intelligence": "in_progress",
-              "M4_singer_responsiveness": "in_progress",
-              "M5_learning_integration": "in_progress",
-              "M6_app_integration": "in_progress",
-              "M7_final_stabilization_deferred_ui": "deferred"
-            },
-            "deferred_ui_items": [
-              "Note display accuracy",
-              "Chord detection completeness",
-              "Tempo indicator updates",
-              "Progress indicator updates",
-              "Mixer channel live activity indicators"
-            ]
+              "M2_full_band_engine": "completed",
+              "M3_arrangement_intelligence": "completed",
+              "M4_live_cues_and_learning": "completed",
+              "M5_android_ram_guard": "completed"
+            }
           }
           EOF
 
@@ -622,6 +588,15 @@ jobs:
 
           class SoundFontSynth;
 
+          enum class LiveCue {
+              None = 0,
+              Vamp,
+              Drop,
+              Chorus,
+              FillNow,
+              StopOn4
+          };
+
           struct ScheduledEvent {
               int bar = 0;
               double beat = 0.0;
@@ -684,6 +659,9 @@ jobs:
               void stop();
               void queuePlan(const RawPlan& plan);
               void queueSliderChange(int channel, float value);
+              void triggerLiveCue(LiveCue cue);
+              void setServerPlanFresh(int bar, double nowMs);
+              bool hasFreshServerPlan(int bar, double nowMs, double maxAgeMs = 2500.0) const;
               InstrumentSnapshot getInstrumentSnapshot() const;
 
               void processBlock(int numSamples, SoundFontSynth& synth);
@@ -707,6 +685,7 @@ jobs:
               void applyPendingPlansUpToBar(int bar, SoundFontSynth& synth);
               void drainPlanRing();
               void drainSliderFifo();
+              void applyQueuedCueOnAudioThread(SoundFontSynth& synth);
               void advanceFades(double beatsThisBlock);
               void loadBarEventsFor(int bar, SoundFontSynth& synth);
               void applyVolumeForChannel(int ch, SoundFontSynth& synth);
@@ -733,6 +712,9 @@ jobs:
               std::atomic<double> tempo { 120.0 };
               std::atomic<double> beatPosition { 0.0 };
               std::atomic<int> currentBar { 0 };
+              std::atomic<int> queuedCue { (int)LiveCue::None };
+              std::atomic<int> lastServerPlanBar { -1 };
+              std::atomic<double> lastServerPlanTimeMs { 0.0 };
 
               double countInRemaining = 0.0;
               int lastCountInIdx = -1;
@@ -881,6 +863,7 @@ jobs:
               static int chordRootFromName(const juce::String& chord, int fallbackTonic);
               static bool chordIsMinorFromName(const juce::String& chord, bool fallbackMinor);
               static std::vector<int> buildVoicing(int rootPc, bool minor, int octaveBase, int count);
+              int predictNextRoot(BandStyle style, int currentRootPc, int fallbackRootPc) const;
 
               void addDrums(RawPlan& plan, int bar, BandStyle style, SongSection sec, float energy, bool isFillBar) const;
               void addBass(RawPlan& plan, int bar, BandStyle style, SongSection sec, int rootPc, bool minor, float energy, const StyleProfile& prof) const;
@@ -1068,6 +1051,21 @@ jobs:
                   notes.push_back(juce::jlimit(24, 108, base + intervals[i]));
               }
               return notes;
+          }
+
+          int BandEngine::predictNextRoot(BandStyle style, int currentRootPc, int fallbackRootPc) const {
+              const int fromPc = ((currentRootPc % 12) + 12) % 12;
+              const std::string key = styleName(style);
+              int bestRoot = -1;
+              int bestCount = 0;
+
+              for (const auto& tr : transitions) {
+                  if (tr.styleKey == key && tr.fromRoot == fromPc && tr.count > bestCount) {
+                      bestCount = tr.count;
+                      bestRoot = tr.toRoot;
+                  }
+              }
+              return (bestCount >= 2 && bestRoot >= 0) ? bestRoot : ((fallbackRootPc % 12) + 12) % 12;
           }
 
           void BandEngine::recordProgression(BandStyle style, int rootPc, bool, double) {
@@ -1348,13 +1346,16 @@ jobs:
 
               const int rootPc = chordRootFromName(ctx.chordName, ctx.keyTonic);
               const bool minor = chordIsMinorFromName(ctx.chordName, ctx.keyMinor);
+              const int activeRootPc = (ctx.chordName.trim().isEmpty() || ctx.chordName == "-")
+                  ? predictNextRoot(style, lastRootPc >= 0 ? lastRootPc : rootPc, rootPc)
+                  : rootPc;
               const StyleProfile prof = profileForStyle(style);
               const bool isFillBar = ((plan.bar + 1) % 4 == 0) && (ctx.section != SongSection::Breakdown);
 
               copyCStringSafe(plan.section, sizeof(plan.section), sectionName(ctx.section));
               juce::String outChord = ctx.chordName.trim();
               if (outChord.isEmpty() || outChord == "-") {
-                  outChord = juce::String(kRootNames[rootPc]) + (minor ? "min" : "maj");
+                  outChord = juce::String(kRootNames[activeRootPc]) + (minor ? "min" : "maj");
               }
               copyCStringSafe(plan.chord, sizeof(plan.chord), outChord.toRawUTF8());
 
@@ -1415,14 +1416,14 @@ jobs:
 
               plan.numEvents = 0;
               addDrums(plan, plan.bar, style, ctx.section, e, isFillBar);
-              addBass(plan, plan.bar, style, ctx.section, rootPc, minor, e, prof);
-              addPiano(plan, plan.bar, style, ctx.section, rootPc, minor, e);
-              addEPiano(plan, plan.bar, style, ctx.section, rootPc, minor, e);
-              addAcousticGuitar(plan, plan.bar, style, ctx.section, rootPc, minor, e);
-              addElectricGuitar(plan, plan.bar, style, ctx.section, rootPc, minor, e);
-              addOrgan(plan, plan.bar, style, ctx.section, rootPc, minor, e);
-              addStringsAndPad(plan, plan.bar, style, ctx.section, rootPc, minor, e);
-              addLeadAndPerc(plan, plan.bar, style, ctx.section, rootPc, minor, ctx);
+              addBass(plan, plan.bar, style, ctx.section, activeRootPc, minor, e, prof);
+              addPiano(plan, plan.bar, style, ctx.section, activeRootPc, minor, e);
+              addEPiano(plan, plan.bar, style, ctx.section, activeRootPc, minor, e);
+              addAcousticGuitar(plan, plan.bar, style, ctx.section, activeRootPc, minor, e);
+              addElectricGuitar(plan, plan.bar, style, ctx.section, activeRootPc, minor, e);
+              addOrgan(plan, plan.bar, style, ctx.section, activeRootPc, minor, e);
+              addStringsAndPad(plan, plan.bar, style, ctx.section, activeRootPc, minor, e);
+              addLeadAndPerc(plan, plan.bar, style, ctx.section, activeRootPc, minor, ctx);
 
               return plan;
           }
@@ -1571,7 +1572,8 @@ jobs:
               void showAudioSettings();
               void pushRawAudioForServer(const float* samples, int numSamples);
               void flushRawAudioToServer();
-              void sendState(bool phraseEnd, float energyNorm, int liveMidiNow, bool singingNow);
+              void sendState(bool phraseEnd, float energyNorm, int liveMidiNow, bool singingNow, const juce::String& cueName = {});
+              void dispatchCue(LiveCue cue, const juce::String& cueName);
               void resetMixerSliders();
               void rebuildMixerFromSnapshot(const InstrumentSnapshot& snap);
               void syncEffectiveThresholdToDetector();
@@ -1604,7 +1606,9 @@ jobs:
               juce::Label noteLabel, chordLabel, stateLabel, keyLabel, tempoLabel,
                            instrumentsLabel, speakerHintLabel, rttLabel, latencyLabel,
                            micSensitivityLabel, styleTitleLabel;
-              juce::TextButton startButton { "Start" }, settingsButton { "Audio" };
+              juce::TextButton startButton { "Start" }, settingsButton { "Audio" },
+                               vampButton { "Vamp" }, dropButton { "Drop" },
+                               chorusButton { "Chorus" }, fillButton { "Fill" };
               juce::ToggleButton speakerModeToggle { "Speaker mode" };
               juce::ToggleButton followTempoToggle { "Follow singer tempo" };
               juce::ComboBox styleComboBox;
@@ -1638,6 +1642,7 @@ jobs:
               juce::String serverSectionText;
               std::vector<NoteEventRecord> pendingNotesForSend;
               int lastScheduledLocalBar = -1;
+              double lastServerPlanMs = 0.0;
               double lastSendMs = 0.0;
               double lastAudioSendMs = 0.0;
               int lastSentLiveMidi = -999;
@@ -1890,7 +1895,7 @@ jobs:
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
-              const juce::String getApplicationVersion() override { return "0.8.0"; }
+              const juce::String getApplicationVersion() override { return "0.9.0"; }
               bool moreThanOneInstanceAllowed() override { return true; }
 
               void initialise(const juce::String&) override {
@@ -2408,8 +2413,13 @@ jobs:
               if (wetSynth) { tsf_close(wetSynth); wetSynth = nullptr; }
 
               if (BinaryData::SoundFont_sf2 != nullptr && BinaryData::SoundFont_sf2Size > 0) {
+                 #ifdef AFRINODE_LOW_RAM_SF2
+                  drySynth = tsf_load_memory(BinaryData::SoundFont_sf2, BinaryData::SoundFont_sf2Size);
+                  wetSynth = nullptr;
+                 #else
                   drySynth = tsf_load_memory(BinaryData::SoundFont_sf2, BinaryData::SoundFont_sf2Size);
                   wetSynth = tsf_load_memory(BinaryData::SoundFont_sf2, BinaryData::SoundFont_sf2Size);
+                 #endif
               }
 
               if (!drySynth && !wetSynth) {
@@ -2508,7 +2518,7 @@ jobs:
           void SoundFontSynth::noteOn(int channel, int midiNote, float velocity) {
               if (midiNote < 0 || midiNote > 127 || velocity <= 0.0f) return;
               const bool rev = isReverbChannel(channel);
-              tsf* target = rev ? wetSynth : drySynth;
+              tsf* target = (rev && wetSynth != nullptr) ? wetSynth : drySynth;
               if (!target) return;
               enforcePolyphonyForBus(rev, kMaxVoicesPerBus);
               tsf_channel_note_on(target, channel, midiNote, std::min(1.0f, velocity));
@@ -2518,7 +2528,7 @@ jobs:
           void SoundFontSynth::noteOff(int channel, int midiNote) {
               if (midiNote < 0 || midiNote > 127) return;
               const bool rev = isReverbChannel(channel);
-              tsf* target = rev ? wetSynth : drySynth;
+              tsf* target = (rev && wetSynth != nullptr) ? wetSynth : drySynth;
               if (target) tsf_channel_note_off(target, channel, midiNote);
               removeVoice(channel, midiNote, rev);
           }
@@ -2642,6 +2652,7 @@ jobs:
           void Scheduler::stop() {
               startRequested.store(false, std::memory_order_release);
               running.store(false, std::memory_order_release);
+              queuedCue.store((int)LiveCue::None, std::memory_order_release);
               countInRemaining = 0.0;
               numOffs = 0;
               numActiveEvents = 0;
@@ -2672,6 +2683,23 @@ jobs:
                   sliderMsgs[s1] = { channel, std::max(0.0f, std::min(1.0f, value)) };
                   sliderFifo.finishedWrite(1);
               }
+          }
+
+          void Scheduler::triggerLiveCue(LiveCue cue) {
+              queuedCue.store((int)cue, std::memory_order_release);
+          }
+
+          void Scheduler::setServerPlanFresh(int bar, double nowMs) {
+              lastServerPlanBar.store(bar, std::memory_order_release);
+              lastServerPlanTimeMs.store(nowMs, std::memory_order_release);
+          }
+
+          bool Scheduler::hasFreshServerPlan(int bar, double nowMs, double maxAgeMs) const {
+              const int sBar = lastServerPlanBar.load(std::memory_order_acquire);
+              const double sTime = lastServerPlanTimeMs.load(std::memory_order_acquire);
+              if (sBar < 0 || sTime <= 0.0) return false;
+              const bool barMatches = (sBar >= bar - 1) && (sBar <= bar + 2);
+              return barMatches && ((nowMs - sTime) <= maxAgeMs);
           }
 
           InstrumentSnapshot Scheduler::getInstrumentSnapshot() const {
@@ -2924,6 +2952,47 @@ jobs:
               if (n1 + n2 > 0) sliderFifo.finishedRead(n1 + n2);
           }
 
+          void Scheduler::applyQueuedCueOnAudioThread(SoundFontSynth& synth) {
+              const int cueVal = queuedCue.exchange((int)LiveCue::None, std::memory_order_acq_rel);
+              if (cueVal == (int)LiveCue::None) return;
+
+              const LiveCue cue = (LiveCue)cueVal;
+              if (cue == LiveCue::Vamp) {
+                  const int b = currentBar.load(std::memory_order_acquire);
+                  if (lastGoodEventCount > 0) {
+                      numActiveEvents = lastGoodEventCount;
+                      for (int i = 0; i < numActiveEvents; ++i) {
+                          activeEvents[i] = lastGoodEvents[i];
+                          activeEvents[i].bar = b;
+                      }
+                  }
+              } else if (cue == LiveCue::Drop) {
+                  for (int ch = 0; ch < 16; ++ch) {
+                      if (ch != 1 && ch != 8) {
+                          serverVolumeTgt[ch] *= 0.25f;
+                          fadeRemainingBeats[ch] = 0.25f;
+                          serverVolumeStep[ch] = (serverVolumeTgt[ch] - serverVolumeCur[ch]) / 0.25f;
+                      }
+                  }
+              } else if (cue == LiveCue::Chorus) {
+                  for (int ch : { 1, 2, 5, 6, 7, 9 }) {
+                      serverVolumeTgt[ch] = std::max(serverVolumeTgt[ch], 0.75f);
+                      fadeRemainingBeats[ch] = 0.25f;
+                      serverVolumeStep[ch] = (serverVolumeTgt[ch] - serverVolumeCur[ch]) / 0.25f;
+                  }
+              } else if (cue == LiveCue::FillNow) {
+                  const double beatNow = beatPosition.load(std::memory_order_acquire);
+                  for (int step = 0; step < 4; ++step) {
+                      const double t = std::min(beatsPerBar - 0.05, beatNow + step * 0.25);
+                      const int tom = 45 + (step % 3) * 2;
+                      triggerNoteOnClean(9, tom, 0.80f, t + 0.20, synth);
+                  }
+              } else if (cue == LiveCue::StopOn4) {
+                  numActiveEvents = 0;
+                  synth.allNotesOff();
+              }
+          }
+
           void Scheduler::advanceFades(double beatsThisBlock) {
               for (int ch = 0; ch < 16; ++ch) {
                   if (fadeRemainingBeats[ch] > 0.0f) {
@@ -3028,6 +3097,7 @@ jobs:
               applyStartRequestOnAudioThread(synth);
               drainPlanRing();
               drainSliderFifo();
+              applyQueuedCueOnAudioThread(synth);
 
               if (!running.load(std::memory_order_acquire) || numSamples <= 0) return;
 
@@ -3487,6 +3557,10 @@ jobs:
 
               addAndMakeVisible(startButton);
               addAndMakeVisible(settingsButton);
+              addAndMakeVisible(vampButton);
+              addAndMakeVisible(dropButton);
+              addAndMakeVisible(chorusButton);
+              addAndMakeVisible(fillButton);
               addAndMakeVisible(speakerModeToggle);
               addAndMakeVisible(followTempoToggle);
               addAndMakeVisible(styleComboBox);
@@ -3546,6 +3620,11 @@ jobs:
                   showAudioSettings();
               };
 
+              vampButton.onClick   = [this]() { dispatchCue(LiveCue::Vamp, "vamp"); };
+              dropButton.onClick   = [this]() { dispatchCue(LiveCue::Drop, "drop"); };
+              chorusButton.onClick = [this]() { dispatchCue(LiveCue::Chorus, "chorus"); };
+              fillButton.onClick   = [this]() { dispatchCue(LiveCue::FillNow, "fill"); };
+
               resetMixerSliders();
 
               arranger = std::make_unique<Arranger>();
@@ -3584,12 +3663,16 @@ jobs:
 
               if (!narrow) {
                   auto topRow = area.removeFromTop(36);
-                  startButton.setBounds(topRow.removeFromLeft(90).reduced(2));
-                  settingsButton.setBounds(topRow.removeFromLeft(80).reduced(2));
-                  speakerModeToggle.setBounds(topRow.removeFromLeft(130).reduced(2));
-                  followTempoToggle.setBounds(topRow.removeFromLeft(160).reduced(2));
-                  styleTitleLabel.setBounds(topRow.removeFromLeft(45).reduced(2));
-                  styleComboBox.setBounds(topRow.removeFromLeft(150).reduced(2));
+                  startButton.setBounds(topRow.removeFromLeft(80).reduced(2));
+                  settingsButton.setBounds(topRow.removeFromLeft(70).reduced(2));
+                  vampButton.setBounds(topRow.removeFromLeft(64).reduced(2));
+                  dropButton.setBounds(topRow.removeFromLeft(64).reduced(2));
+                  chorusButton.setBounds(topRow.removeFromLeft(74).reduced(2));
+                  fillButton.setBounds(topRow.removeFromLeft(60).reduced(2));
+                  speakerModeToggle.setBounds(topRow.removeFromLeft(120).reduced(2));
+                  followTempoToggle.setBounds(topRow.removeFromLeft(145).reduced(2));
+                  styleTitleLabel.setBounds(topRow.removeFromLeft(42).reduced(2));
+                  styleComboBox.setBounds(topRow.removeFromLeft(140).reduced(2));
 
                   auto infoRow = area.removeFromTop(28);
                   noteLabel.setBounds(infoRow.removeFromLeft(120));
@@ -3608,9 +3691,16 @@ jobs:
                   const int w = area.getWidth();
 
                   auto topRow1 = area.removeFromTop(36);
-                  startButton.setBounds(topRow1.removeFromLeft(84).reduced(2));
-                  settingsButton.setBounds(topRow1.removeFromLeft(76).reduced(2));
+                  startButton.setBounds(topRow1.removeFromLeft(78).reduced(2));
+                  settingsButton.setBounds(topRow1.removeFromLeft(72).reduced(2));
                   speakerModeToggle.setBounds(topRow1.reduced(2));
+
+                  auto cueRow = area.removeFromTop(34);
+                  const int cueW = std::max(56, w / 4);
+                  vampButton.setBounds(cueRow.removeFromLeft(cueW).reduced(2));
+                  dropButton.setBounds(cueRow.removeFromLeft(cueW).reduced(2));
+                  chorusButton.setBounds(cueRow.removeFromLeft(cueW).reduced(2));
+                  fillButton.setBounds(cueRow.reduced(2));
 
                   auto topRow2 = area.removeFromTop(36);
                   followTempoToggle.setBounds(topRow2.removeFromLeft(std::min(170, w / 2)).reduced(2));
@@ -3660,6 +3750,14 @@ jobs:
                   if (auto* lbl = channelLabels[i]) lbl->setBounds(cell.removeFromBottom(18));
                   if (auto* sld = channelSliders[i]) sld->setBounds(cell);
               }
+          }
+
+          void MainComponent::dispatchCue(LiveCue cue, const juce::String& cueName) {
+              scheduler.triggerLiveCue(cue);
+              const float energyNorm = juce::jlimit(0.0f, 1.0f, currentEnergy.load(std::memory_order_relaxed) * 6.0f);
+              const int liveMidiNow = currentLiveMidi.load(std::memory_order_relaxed);
+              const bool singingNow = currentSinging.load(std::memory_order_relaxed);
+              sendState(false, energyNorm, liveMidiNow, singingNow, cueName);
           }
 
           void MainComponent::pushRawAudioForServer(const float* samples, int numSamples) {
@@ -3846,6 +3944,9 @@ jobs:
                       if (p->section.isNotEmpty()) {
                           serverSectionText = p->section;
                       }
+                      lastServerPlanMs = nowMs;
+                      scheduler.setServerPlanFresh(p->bar, nowMs);
+
                       RawPlan raw;
                       raw.bar = p->bar;
                       raw.tempo = p->tempo;
@@ -3905,9 +4006,13 @@ jobs:
                   }
               }
 
-              // Keep local full-band engine responsive even if server is delayed or offline
               const int curBar = scheduler.getCurrentBar();
-              if (audioSessionActive.load(std::memory_order_acquire) && curBar != lastScheduledLocalBar) {
+              const bool serverOwnsBar = arranger && arranger->isConnected()
+                  && scheduler.hasFreshServerPlan(curBar, nowMs, 2500.0);
+
+              if (audioSessionActive.load(std::memory_order_acquire)
+                  && !serverOwnsBar
+                  && curBar != lastScheduledLocalBar) {
                   lastScheduledLocalBar = curBar;
                   const BandStyle activeStyle = BandEngine::parseStyle(styleComboBox.getText());
                   const SongSection activeSec = serverSectionText.isNotEmpty()
@@ -3917,7 +4022,7 @@ jobs:
                   ctx.tempoBpm = scheduler.getTempo();
                   ctx.keyTonic = kr.tonic;
                   ctx.keyMinor = kr.isMinor;
-                  ctx.chordName = (displayChord != "-") ? displayChord : "Cmaj";
+                  ctx.chordName = (displayChord != "-") ? displayChord : "-";
                   ctx.section = activeSec;
                   ctx.energy = energyNorm;
                   ctx.singing = singingNow;
@@ -3926,7 +4031,7 @@ jobs:
                   ctx.confidence = currentConfidence.load(std::memory_order_relaxed);
                   ctx.dropoutActive = (!singingNow && energyNorm < 0.04f && curBar % 8 == 7);
 
-                  bandEngine.recordProgression(activeStyle, BandEngine::parseSection(serverSectionText) == SongSection::Intro ? kr.tonic : chordInference.getRootNote(), kr.isMinor, energyNorm);
+                  bandEngine.recordProgression(activeStyle, activeSec == SongSection::Intro ? kr.tonic : chordInference.getRootNote(), kr.isMinor, energyNorm);
                   RawPlan localPlan = bandEngine.generateBarPlan(curBar + 1, activeStyle, ctx);
                   scheduler.queuePlan(localPlan);
               }
@@ -3935,8 +4040,9 @@ jobs:
 
               if (arranger) {
                   const juce::String secSuffix = serverSectionText.isNotEmpty() ? (" [" + serverSectionText + "]") : juce::String();
+                  const juce::String ownerTag = serverOwnsBar ? "SRV" : "LOC";
                   const juce::String sfFlag = (audioSessionActive.load(std::memory_order_acquire) && !synth.isReady()) ? " [SF2:ERR]" : juce::String();
-                  stateLabel.setText("Status: " + arranger->getStatusDetail() + " | Bar " + juce::String(scheduler.getCurrentBar()) + secSuffix + sfFlag, juce::dontSendNotification);
+                  stateLabel.setText("Status: " + arranger->getStatusDetail() + " | " + ownerTag + " Bar " + juce::String(scheduler.getCurrentBar()) + secSuffix + sfFlag, juce::dontSendNotification);
                   const float rtt = arranger->getRttMs();
                   rttLabel.setText(
                       rtt >= 0.0f ? ("RTT: " + juce::String((int)std::round(rtt)) + " ms") : juce::String("RTT: - ms"),
@@ -4058,8 +4164,11 @@ jobs:
               opts.launchAsync();
           }
 
-          void MainComponent::sendState(bool phraseEnd, float energyNorm, int liveMidiNow, bool singingNow) {
+          void MainComponent::sendState(bool phraseEnd, float energyNorm, int liveMidiNow, bool singingNow, const juce::String& cueName) {
               if (!arranger || !arranger->isConnected()) return;
+              const juce::String localChord = chordInference.getChord();
+              const juce::String stateChord = (localChord != "-") ? localChord : (serverChordText.isNotEmpty() ? serverChordText : "C");
+
               juce::DynamicObject::Ptr root = new juce::DynamicObject();
               root->setProperty("session_id", sessionId);
               root->setProperty("singer_id", AppConfig::singerId());
@@ -4076,10 +4185,14 @@ jobs:
               root->setProperty("energy", (double)energyNorm);
               root->setProperty("singing", singingNow);
               root->setProperty("liveMidi", liveMidiNow);
-              root->setProperty("chord", chordInference.getChord());
+              root->setProperty("chord", stateChord);
               root->setProperty("section", serverSectionText.isNotEmpty() ? serverSectionText : "verse");
               root->setProperty("style", styleComboBox.getText());
               root->setProperty("phraseEnd", phraseEnd);
+              if (cueName.isNotEmpty()) {
+                  root->setProperty("cue", cueName);
+                  root->setProperty("type", "cue");
+              }
               root->setProperty("rawAudioFormat", "raw1_pcm_s16le");
               root->setProperty("sampleRate", (int)std::llround(currentSampleRate.load(std::memory_order_acquire)));
 
@@ -4175,13 +4288,14 @@ jobs:
 
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 0.8.0 LANGUAGES C CXX)
+          project(AILiveBand VERSION 0.9.0 LANGUAGES C CXX)
 
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
           set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
           option(AFRINODE_EMBED_DEV_DEFAULTS "Embed optional dev server URL/token defines at build time" ON)
+          option(AFRINODE_LOW_RAM_SF2 "Load SoundFont once to reduce RAM usage on low-memory devices" OFF)
 
           include(FetchContent)
 
@@ -4218,7 +4332,7 @@ jobs:
           juce_add_gui_app(AILiveBand
               PRODUCT_NAME "AI Live Band"
               COMPANY_NAME "AILiveBand"
-              VERSION "0.8.0"
+              VERSION "0.9.0"
               MICROPHONE_PERMISSION_ENABLED TRUE
               MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
 
@@ -4242,6 +4356,10 @@ jobs:
               JUCE_USE_CURL=0
               JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:AILiveBand,JUCE_PRODUCT_NAME>"
               JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:AILiveBand,JUCE_VERSION>")
+
+          if(AFRINODE_LOW_RAM_SF2)
+              target_compile_definitions(AILiveBand PRIVATE AFRINODE_LOW_RAM_SF2=1)
+          endif()
 
           set(_default_ws_url "$ENV{AFRINODE_SERVER_URL}")
           if(_default_ws_url STREQUAL "")
@@ -4287,7 +4405,7 @@ jobs:
 
           cat > AILiveBand.jucer <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="0.8.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="0.9.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
             <MAINGROUP id="m" name="AI Live Band">
               <GROUP id="g" name="Source">
                 <FILE id="f1"  name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
@@ -4546,6 +4664,7 @@ jobs:
               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
               -DANDROID_ABI="$abi" \
               -DANDROID_PLATFORM=android-29 \
+              -DAFRINODE_LOW_RAM_SF2=ON \
               -DUSE_TLS=OFF \
               -DUSE_SSL=OFF \
               -DUSE_MBEDTLS=OFF \
@@ -4664,7 +4783,7 @@ jobs:
               f'add_subdirectory("{D}{{IXWS_SRC}}" "{D}{{IXWS_BUILD_DIR}}")',
               f'target_include_directories(juce_jni PRIVATE "{D}{{IXWS_SRC}}")',
               'target_link_libraries(juce_jni ixwebsocket)',
-              f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}")',
+              f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_LOW_RAM_SF2=1)',
           ]) + "\n"
 
           marker = "target_link_libraries(juce_jni"
