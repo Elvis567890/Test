@@ -22,6 +22,7 @@ on:
 
 env:
   JUCE_TAG: 8.0.4
+  OPENSSL_VERSION: 3.3.2
   AFRINODE_SERVER_URL: ${{ github.event.inputs.server_url || 'wss://ai-live-d5us.onrender.com/ws/session' }}
   AFRINODE_ACCESS_TOKEN: ${{ github.event.inputs.access_token || 'ai-live-band-2024' }}
   AFRINODE_ENABLE_TLS: ${{ github.event.inputs.enable_tls || 'true' }}
@@ -4634,21 +4635,22 @@ jobs:
   build-android:
     needs: prepare-sources
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Cache Gradle & Android CMake deps
+      - name: Cache Gradle, Android OpenSSL & Android CMake deps
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
+            android-openssl
             build-android-arm64-v8a/_deps
-          key: android-cache-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v2-${{ env.OPENSSL_VERSION }}-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
 
       - name: Restore prepared source tree
         uses: actions/download-artifact@v4
@@ -4673,28 +4675,89 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
-            cmake ninja-build g++ pkg-config zip gradle \
+            cmake ninja-build g++ pkg-config zip gradle perl make \
             libasound2-dev libjack-jackd2-dev \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
             libfreetype6-dev libfontconfig1-dev \
             libgl1-mesa-dev libcurl4-openssl-dev libssl-dev
+
+      - name: Build static Android OpenSSL per ABI (when TLS enabled)
+        run: |
+          set -euo pipefail
+          if [ "${AFRINODE_ENABLE_TLS}" != "true" ]; then
+            echo "TLS disabled; skipping Android OpenSSL build."
+            exit 0
+          fi
+
+          NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          TOOLCHAIN_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export ANDROID_NDK_ROOT="$NDK_DIR"
+          export PATH="$TOOLCHAIN_BIN:$PATH"
+
+          TARBALL="$RUNNER_TEMP/openssl-${OPENSSL_VERSION}.tar.gz"
+          SRC_ROOT="$RUNNER_TEMP/openssl-src"
+          mkdir -p "$SRC_ROOT" android-openssl
+
+          curl -fsSL --retry 3 -o "$TARBALL" \
+            "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            PREFIX="$PWD/android-openssl/$abi"
+            if [ -f "$PREFIX/lib/libcrypto.a" ] && [ -f "$PREFIX/lib/libssl.a" ]; then
+              echo "Cached OpenSSL ready for $abi"
+              continue
+            fi
+
+            case "$abi" in
+              arm64-v8a)   target="android-arm64" ;;
+              armeabi-v7a) target="android-arm" ;;
+              x86_64)      target="android-x86_64" ;;
+              x86)         target="android-x86" ;;
+            esac
+
+            BUILD_DIR="$SRC_ROOT/$abi"
+            rm -rf "$BUILD_DIR" "$PREFIX"
+            mkdir -p "$BUILD_DIR" "$PREFIX"
+            tar -xzf "$TARBALL" -C "$BUILD_DIR" --strip-components=1
+
+            (
+              cd "$BUILD_DIR"
+              ./Configure "$target" no-shared no-tests no-ui-console -D__ANDROID_API__=29 --prefix="$PREFIX"
+              make -j"$(nproc)" build_libs
+              make install_dev
+            )
+            rm -rf "$BUILD_DIR"
+          done
 
       - name: Configure and build universal Android ABIs (CMake)
         run: |
           set -euo pipefail
           NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
           TOOLCHAIN="$NDK_DIR/build/cmake/android.toolchain.cmake"
-          TLS_FLAG="ON"
-          if [ "${AFRINODE_ENABLE_TLS}" != "true" ]; then TLS_FLAG="OFF"; fi
 
           for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            SSL_DIR="$PWD/android-openssl/$abi"
+            TLS_FLAG="OFF"
+            SSL_ARGS=()
+            if [ "${AFRINODE_ENABLE_TLS}" = "true" ] && [ -f "$SSL_DIR/lib/libcrypto.a" ] && [ -f "$SSL_DIR/lib/libssl.a" ]; then
+              TLS_FLAG="ON"
+              SSL_ARGS=(
+                -DOPENSSL_ROOT_DIR="$SSL_DIR"
+                -DOPENSSL_CRYPTO_LIBRARY="$SSL_DIR/lib/libcrypto.a"
+                -DOPENSSL_SSL_LIBRARY="$SSL_DIR/lib/libssl.a"
+                -DOPENSSL_INCLUDE_DIR="$SSL_DIR/include"
+                -DOPENSSL_USE_STATIC_LIBS=TRUE
+              )
+            fi
+
             cmake -B "build-android-$abi" -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
               -DANDROID_ABI="$abi" \
               -DANDROID_PLATFORM=android-29 \
               -DAFRINODE_LOW_RAM_SF2=ON \
               -DAFRINODE_ENABLE_TLS="${TLS_FLAG}" \
-              -DCMAKE_BUILD_TYPE=Release
+              -DCMAKE_BUILD_TYPE=Release \
+              "${SSL_ARGS[@]}"
             cmake --build "build-android-$abi" --config Release -j"$(nproc)"
           done
 
@@ -4787,16 +4850,17 @@ jobs:
 
           grep -q "RECORD_AUDIO" Builds/Android/app/src/main/AndroidManifest.xml
 
-          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$IXWS_SRC" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" "$AFRINODE_ENABLE_TLS" <<'PYEOF'
+          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$PWD/android-openssl" "$IXWS_SRC" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" "$AFRINODE_ENABLE_TLS" <<'PYEOF'
           import os
           import sys
 
-          cmake_path, ixws_src, ws_url, ws_token, enable_tls = (
+          cmake_path, ssl_root, ixws_src, ws_url, ws_token, enable_tls = (
               sys.argv[1],
               os.path.abspath(sys.argv[2]).replace("\\", "/"),
-              sys.argv[3],
+              os.path.abspath(sys.argv[3]).replace("\\", "/"),
               sys.argv[4],
-              sys.argv[5].lower() == "true",
+              sys.argv[5],
+              sys.argv[6].lower() == "true",
           )
           with open(cmake_path, "r", encoding="utf-8") as f:
               content = f.read()
@@ -4806,7 +4870,7 @@ jobs:
               D = "$"
               tls_val = "ON" if enable_tls else "OFF"
               inc_dir = f"{ixws_src}/ixwebsocket" if os.path.isdir(f"{ixws_src}/ixwebsocket") else ixws_src
-              snippet = "\n".join([
+              snippet_lines = [
                   marker_guard,
                   f'set(IXWS_SRC "{ixws_src}")',
                   f'set(IXWS_BUILD_DIR "{D}{{CMAKE_CURRENT_BINARY_DIR}}/ixws_build")',
@@ -4817,11 +4881,25 @@ jobs:
                   'set(USE_TEST OFF CACHE BOOL "" FORCE)',
                   'set(USE_WS OFF CACHE BOOL "" FORCE)',
                   'set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)',
+              ]
+              if enable_tls:
+                  snippet_lines.extend([
+                      f'set(_ABI_SSL_DIR "{ssl_root}/{D}{{ANDROID_ABI}}")',
+                      'if(EXISTS "${_ABI_SSL_DIR}/lib/libcrypto.a" AND EXISTS "${_ABI_SSL_DIR}/lib/libssl.a")',
+                      '  set(OPENSSL_ROOT_DIR "${_ABI_SSL_DIR}" CACHE PATH "" FORCE)',
+                      '  set(OPENSSL_CRYPTO_LIBRARY "${_ABI_SSL_DIR}/lib/libcrypto.a" CACHE FILEPATH "" FORCE)',
+                      '  set(OPENSSL_SSL_LIBRARY "${_ABI_SSL_DIR}/lib/libssl.a" CACHE FILEPATH "" FORCE)',
+                      '  set(OPENSSL_INCLUDE_DIR "${_ABI_SSL_DIR}/include" CACHE PATH "" FORCE)',
+                      '  set(OPENSSL_USE_STATIC_LIBS TRUE CACHE BOOL "" FORCE)',
+                      'endif()',
+                  ])
+              snippet_lines.extend([
                   f'add_subdirectory("{D}{{IXWS_SRC}}" "{D}{{IXWS_BUILD_DIR}}")',
                   f'target_include_directories(juce_jni PRIVATE "{D}{{IXWS_SRC}}" "{inc_dir}")',
                   'target_link_libraries(juce_jni PRIVATE ixwebsocket)',
                   f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_LOW_RAM_SF2=1)',
-              ]) + "\n"
+              ])
+              snippet = "\n".join(snippet_lines) + "\n"
 
               target_marker = "target_link_libraries(juce_jni"
               idx = content.find(target_marker)
