@@ -6,11 +6,25 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      server_url:
+        description: "WebSocket session URL (ws:// or wss://)"
+        required: false
+        default: "wss://ai-live-d5us.onrender.com/ws/session"
+      access_token:
+        description: "Access token"
+        required: false
+        default: "ai-live-band-2024"
+      enable_tls:
+        description: "Enable TLS in IXWebSocket for wss:// endpoints (true/false)"
+        required: false
+        default: "true"
 
 env:
   JUCE_TAG: 8.0.4
-  AFRINODE_SERVER_URL: ws://13.140.90.83:8000/ws/session
-  AFRINODE_ACCESS_TOKEN: ai-live-band-2024
+  AFRINODE_SERVER_URL: ${{ github.event.inputs.server_url || 'wss://ai-live-d5us.onrender.com/ws/session' }}
+  AFRINODE_ACCESS_TOKEN: ${{ github.event.inputs.access_token || 'ai-live-band-2024' }}
+  AFRINODE_ENABLE_TLS: ${{ github.event.inputs.enable_tls || 'true' }}
 
 jobs:
   prepare-sources:
@@ -27,9 +41,18 @@ jobs:
       - name: Cache fetched SF2 and TSF header
         uses: actions/cache@v4
         with:
-          path: |
-            .cache/sf2
+          path: .cache/sf2
           key: sf2-cache-v1
+
+      - name: Backup existing repo files if present
+        run: |
+          set -euo pipefail
+          mkdir -p .backup
+          for p in Source assets CMakeLists.txt AILiveBand.jucer; do
+            if [ -e "$p" ]; then
+              tar -rf ".backup/repo_backup.tar" "$p" 2>/dev/null || true
+            fi
+          done
 
       - name: Write application headers, sources, and baseline docs
         run: |
@@ -37,7 +60,6 @@ jobs:
           rm -rf Source assets
           mkdir -p Source assets .cache/sf2
 
-          # Destination: APP_REPO -> Source/LiveBandClient.h (kept as inactive reference stub; Arranger is active transport)
           cat > Source/LiveBandClient.h <<'EOF'
           #pragma once
           #include <juce_core/juce_core.h>
@@ -193,9 +215,9 @@ jobs:
           # AFRINODE AI Live Band — Baseline Audit
 
           ## Current Architecture
-          - **Client App (C++ / JUCE):** Captures microphone audio (`AudioDeviceManager`), runs background YIN pitch detection (`PitchDetector`), tracks notes and phrase boundaries (`NoteTracker`), estimates key/tempo/chords (`KeyEstimator`, `TempoEstimator`, `ChordInference`), generates multi-role accompaniment plans (`BandEngine` with learned root-transition prediction), schedules bar/beat events + instant live cues (`Scheduler`), and synthesizes stereo audio via TinySoundFont + reverb/compression/limiting (`SoundFontSynth`, with `AFRINODE_LOW_RAM_SF2` support).
-          - **Transport (`Arranger`):** Uses `ixwebsocket` to stream `RAW1` binary PCM chunks and JSON state/cue messages to `ws://13.140.90.83:8000/ws/session` and receive bar `plan` payloads.
-          - **Build Automation:** GitHub Actions prepares sources and builds Linux, Windows, and Android artifacts.
+          - **Client App (C++ / JUCE):** Captures microphone audio (`AudioDeviceManager`), runs background YIN pitch detection (`PitchDetector`), tracks notes and phrase boundaries (`NoteTracker`), estimates key/tempo/chords (`KeyEstimator`, `TempoEstimator`, `ChordInference`), generates multi-role accompaniment plans (`BandEngine`), schedules bar/beat events + instant live cues (`Scheduler`), and synthesizes stereo audio via TinySoundFont + reverb/compression/limiting (`SoundFontSynth`, with `AFRINODE_LOW_RAM_SF2` support).
+          - **Transport (`Arranger`):** Uses `ixwebsocket` to stream `RAW1` binary PCM chunks and JSON state/cue messages to the configured WebSocket session endpoint and receive bar `plan` payloads.
+          - **Build Automation:** GitHub Actions collects sources, builds Linux, Windows, and universal Android artifacts, and aggregates them into a single bundle.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_ROADMAP.md <<'EOF'
@@ -241,7 +263,7 @@ jobs:
                  #ifdef AFRINODE_DEFAULT_SERVER_URL
                   return juce::String(AFRINODE_DEFAULT_SERVER_URL).trim();
                  #else
-                  return juce::String("ws://13.140.90.83:8000/ws/session");
+                  return juce::String("wss://ai-live-d5us.onrender.com/ws/session");
                  #endif
               }
 
@@ -1648,7 +1670,6 @@ jobs:
               int lastSentLiveMidi = -999;
               bool lastSentSinging = false;
               float lastSentEnergy = -1.0f;
-              int64_t nextPingMs = 0;
 
               juce::Component::SafePointer<MainComponent> safeThis { this };
           };
@@ -3507,23 +3528,8 @@ jobs:
           #include <cstring>
           #include <vector>
 
-          namespace {
-          void copyCStringSafe(char* dst, size_t dstSize, const char* src) {
-              if (!dst || dstSize == 0) return;
-              if (!src) {
-                  dst[0] = '\0';
-                  return;
-              }
-              const size_t len = std::strlen(src);
-              const size_t n = (len < dstSize - 1) ? len : (dstSize - 1);
-              std::memcpy(dst, src, n);
-              dst[n] = '\0';
-          }
-          } // namespace
-
           MainComponent::MainComponent()
               : micLevelMeter(micLevelNormalized) {
-              (void)nextPingMs;
               rawAudioRing.fill(0.0f);
               pcmScratch.reserve(kRawAudioRingSamples);
               sessionId = "sess_" + juce::Uuid().toString().substring(0, 12);
@@ -3951,8 +3957,8 @@ jobs:
                       raw.bar = p->bar;
                       raw.tempo = p->tempo;
                       raw.planSig = p->signature;
-                      copyCStringSafe(raw.section, sizeof(raw.section), p->section.toRawUTF8());
-                      copyCStringSafe(raw.chord, sizeof(raw.chord), p->chord.toRawUTF8());
+                      std::snprintf(raw.section, sizeof(raw.section), "%s", p->section.toRawUTF8());
+                      std::snprintf(raw.chord, sizeof(raw.chord), "%s", p->chord.toRawUTF8());
 
                       raw.numEvents = std::min((int)p->events.size(), kMaxEventsPerBar);
                       for (int i = 0; i < raw.numEvents; ++i) {
@@ -4296,6 +4302,7 @@ jobs:
 
           option(AFRINODE_EMBED_DEV_DEFAULTS "Embed optional dev server URL/token defines at build time" ON)
           option(AFRINODE_LOW_RAM_SF2 "Load SoundFont once to reduce RAM usage on low-memory devices" OFF)
+          option(AFRINODE_ENABLE_TLS "Enable TLS in IXWebSocket" ON)
 
           include(FetchContent)
 
@@ -4309,11 +4316,12 @@ jobs:
               FetchContent_MakeAvailable(juce)
           endif()
 
-          if(WIN32 OR ANDROID)
+          if(AFRINODE_ENABLE_TLS)
+              set(USE_TLS ON CACHE BOOL "" FORCE)
+              set(USE_SSL ON CACHE BOOL "" FORCE)
+          else()
               set(USE_TLS OFF CACHE BOOL "" FORCE)
               set(USE_SSL OFF CACHE BOOL "" FORCE)
-          else()
-              set(USE_TLS ON CACHE BOOL "" FORCE)
           endif()
 
           set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
@@ -4363,7 +4371,7 @@ jobs:
 
           set(_default_ws_url "$ENV{AFRINODE_SERVER_URL}")
           if(_default_ws_url STREQUAL "")
-              set(_default_ws_url "ws://13.140.90.83:8000/ws/session")
+              set(_default_ws_url "wss://ai-live-d5us.onrender.com/ws/session")
           endif()
 
           set(_default_ws_token "$ENV{AFRINODE_ACCESS_TOKEN}")
@@ -4515,12 +4523,15 @@ jobs:
             AFRINODE_FULL_BAND_BASELINE.md AFRINODE_DEVELOPMENT_ROADMAP.md AFRINODE_DEVELOPMENT_PROGRESS.json
           HASH=$(sha256sum prepared-tree.tar.gz | awk '{print $1}')
           echo "tree_hash=$HASH" >> "$GITHUB_OUTPUT"
+          echo "SHA256: $HASH" > prepared-tree.sha256
 
       - name: Upload prepared source tree
         uses: actions/upload-artifact@v4
         with:
           name: prepared-source-tree
-          path: prepared-tree.tar.gz
+          path: |
+            prepared-tree.tar.gz
+            prepared-tree.sha256
 
   build-linux:
     needs: prepare-sources
@@ -4559,7 +4570,9 @@ jobs:
       - name: Configure and build (Linux)
         run: |
           set -euo pipefail
-          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          TLS_FLAG="ON"
+          if [ "${AFRINODE_ENABLE_TLS}" != "true" ]; then TLS_FLAG="OFF"; fi
+          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DAFRINODE_ENABLE_TLS="${TLS_FLAG}"
           cmake --build build-linux --config Release -j"$(nproc)"
           mkdir -p dist/linux
           cp -r build-linux/AILiveBand_artefacts/Release/* dist/linux/
@@ -4581,6 +4594,12 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Cache CMake FetchContent (Windows)
+        uses: actions/cache@v4
+        with:
+          path: build-win/_deps
+          key: cmake-win-${{ runner.os }}-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
+
       - name: Restore prepared source tree
         uses: actions/download-artifact@v4
         with:
@@ -4593,7 +4612,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DUSE_MBEDTLS=OFF
+          $tls = if ($env:AFRINODE_ENABLE_TLS -eq "true") { "ON" } else { "OFF" }
+          cmake -B build-win -A x64 -DAFRINODE_ENABLE_TLS=$tls
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
           Copy-Item -Recurse -Force build-win/AILiveBand_artefacts/Release/* dist-win/
@@ -4658,6 +4678,8 @@ jobs:
           set -euo pipefail
           NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
           TOOLCHAIN="$NDK_DIR/build/cmake/android.toolchain.cmake"
+          TLS_FLAG="ON"
+          if [ "${AFRINODE_ENABLE_TLS}" != "true" ]; then TLS_FLAG="OFF"; fi
 
           for abi in arm64-v8a armeabi-v7a x86_64 x86; do
             cmake -B "build-android-$abi" -G Ninja \
@@ -4665,9 +4687,7 @@ jobs:
               -DANDROID_ABI="$abi" \
               -DANDROID_PLATFORM=android-29 \
               -DAFRINODE_LOW_RAM_SF2=ON \
-              -DUSE_TLS=OFF \
-              -DUSE_SSL=OFF \
-              -DUSE_MBEDTLS=OFF \
+              -DAFRINODE_ENABLE_TLS="${TLS_FLAG}" \
               -DCMAKE_BUILD_TYPE=Release
             cmake --build "build-android-$abi" --config Release -j"$(nproc)"
           done
@@ -4761,40 +4781,51 @@ jobs:
 
           grep -q "RECORD_AUDIO" Builds/Android/app/src/main/AndroidManifest.xml
 
-          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$IXWS_SRC" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" <<'PYEOF'
+          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$IXWS_SRC" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" "$AFRINODE_ENABLE_TLS" <<'PYEOF'
           import os
           import sys
 
-          cmake_path, ixws_src, ws_url, ws_token = sys.argv[1], os.path.abspath(sys.argv[2]).replace("\\", "/"), sys.argv[3], sys.argv[4]
+          cmake_path, ixws_src, ws_url, ws_token, enable_tls = (
+              sys.argv[1],
+              os.path.abspath(sys.argv[2]).replace("\\", "/"),
+              sys.argv[3],
+              sys.argv[4],
+              sys.argv[5].lower() == "true",
+          )
           with open(cmake_path, "r", encoding="utf-8") as f:
               content = f.read()
 
-          D = "$"
-          snippet = "\n".join([
-              f'set(IXWS_SRC "{ixws_src}")',
-              f'set(IXWS_BUILD_DIR "{D}{{CMAKE_CURRENT_BINARY_DIR}}/ixws_build")',
-              'set(USE_TLS OFF CACHE BOOL "" FORCE)',
-              'set(USE_SSL OFF CACHE BOOL "" FORCE)',
-              'set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)',
-              'set(USE_ZLIB OFF CACHE BOOL "" FORCE)',
-              'set(USE_TEST OFF CACHE BOOL "" FORCE)',
-              'set(USE_WS OFF CACHE BOOL "" FORCE)',
-              'set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)',
-              f'add_subdirectory("{D}{{IXWS_SRC}}" "{D}{{IXWS_BUILD_DIR}}")',
-              f'target_include_directories(juce_jni PRIVATE "{D}{{IXWS_SRC}}")',
-              'target_link_libraries(juce_jni ixwebsocket)',
-              f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_LOW_RAM_SF2=1)',
-          ]) + "\n"
+          marker_guard = "# AFRINODE_IXWS_PATCHED"
+          if marker_guard not in content:
+              D = "$"
+              tls_val = "ON" if enable_tls else "OFF"
+              inc_dir = f"{ixws_src}/ixwebsocket" if os.path.isdir(f"{ixws_src}/ixwebsocket") else ixws_src
+              snippet = "\n".join([
+                  marker_guard,
+                  f'set(IXWS_SRC "{ixws_src}")',
+                  f'set(IXWS_BUILD_DIR "{D}{{CMAKE_CURRENT_BINARY_DIR}}/ixws_build")',
+                  f'set(USE_TLS {tls_val} CACHE BOOL "" FORCE)',
+                  f'set(USE_SSL {tls_val} CACHE BOOL "" FORCE)',
+                  'set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)',
+                  'set(USE_ZLIB OFF CACHE BOOL "" FORCE)',
+                  'set(USE_TEST OFF CACHE BOOL "" FORCE)',
+                  'set(USE_WS OFF CACHE BOOL "" FORCE)',
+                  'set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)',
+                  f'add_subdirectory("{D}{{IXWS_SRC}}" "{D}{{IXWS_BUILD_DIR}}")',
+                  f'target_include_directories(juce_jni PRIVATE "{D}{{IXWS_SRC}}" "{inc_dir}")',
+                  'target_link_libraries(juce_jni PRIVATE ixwebsocket)',
+                  f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_LOW_RAM_SF2=1)',
+              ]) + "\n"
 
-          marker = "target_link_libraries(juce_jni"
-          idx = content.find(marker)
-          if idx != -1:
-              content = content[:idx] + snippet + "\n" + content[idx:]
-          else:
-              content = content + "\n" + snippet
+              target_marker = "target_link_libraries(juce_jni"
+              idx = content.find(target_marker)
+              if idx != -1:
+                  content = content[:idx] + snippet + "\n" + content[idx:]
+              else:
+                  content = content + "\n" + snippet
 
-          with open(cmake_path, "w", encoding="utf-8") as f:
-              f.write(content)
+              with open(cmake_path, "w", encoding="utf-8") as f:
+                  f.write(content)
           PYEOF
 
           python3 - "$PWD/Builds/Android/app/build.gradle" <<'PYEOF'
@@ -4837,17 +4868,59 @@ jobs:
           export GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx4g\ -XX:MaxMetaspaceSize=1g"
           ./gradlew assembleDebug --no-daemon --stacktrace
 
-      - name: Package APK into ready-to-install zip
+      - name: Package APK and ABI .so libraries into ready-to-install zip
         run: |
           set -euo pipefail
-          mkdir -p apk-dist
+          mkdir -p apk-dist/libs
           APK_PATH=$(find Builds/Android/app/build/outputs/apk -name "*debug*.apk" | grep -v "unaligned" | head -n 1)
           test -n "$APK_PATH"
           cp "$APK_PATH" "apk-dist/AILiveBand-debug.apk"
-          zip -j "AILiveBand-android.zip" "apk-dist/AILiveBand-debug.apk"
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            SO_PATH=$(find "build-android-$abi" -name "libAILiveBand.so" | head -n 1 || true)
+            if [ -n "$SO_PATH" ]; then
+              mkdir -p "apk-dist/libs/$abi"
+              cp "$SO_PATH" "apk-dist/libs/$abi/libAILiveBand.so"
+            fi
+          done
+          (cd apk-dist && zip -r "../AILiveBand-android.zip" .)
 
       - name: Upload Android zip artifact
         uses: actions/upload-artifact@v4
         with:
           name: AILiveBand-android-apk
           path: AILiveBand-android.zip
+
+  collect-all:
+    needs: [ prepare-sources, build-linux, build-windows, build-android ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: collected
+
+      - name: Assemble unified release bundle and manifest
+        run: |
+          set -euo pipefail
+          mkdir -p release-bundle
+          cp -r collected/* release-bundle/
+          cat > release-bundle/MANIFEST.json <<EOF
+          {
+            "project": "AFRINODE AI Live Band",
+            "version": "0.9.0",
+            "juce_tag": "${JUCE_TAG}",
+            "server_url": "${AFRINODE_SERVER_URL}",
+            "tls_enabled": "${AFRINODE_ENABLE_TLS}",
+            "tree_hash": "${{ needs.prepare-sources.outputs.tree_hash }}",
+            "run_id": "${{ github.run_id }}",
+            "sha": "${{ github.sha }}"
+          }
+          EOF
+          (cd release-bundle && sha256sum $(find . -type f ! -name SHA256SUMS | sort) > SHA256SUMS)
+          tar -czf AILiveBand-all-artifacts.tar.gz -C release-bundle .
+
+      - name: Upload unified bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: AILiveBand-all-artifacts
+          path: AILiveBand-all-artifacts.tar.gz
