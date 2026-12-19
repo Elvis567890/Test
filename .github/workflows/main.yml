@@ -405,6 +405,7 @@ jobs:
           public:
               static AndroidWsBridge& instance();
               void init(JavaVM* vm, WsCallbacks callbacks);
+              void initFromJniEnv(JNIEnv* env, WsCallbacks callbacks);
               bool connect(const std::string& wssUrl);
               bool sendText(const std::string& text);
               bool sendBinary(const uint8_t* data, size_t size);
@@ -480,6 +481,15 @@ jobs:
               midSendBinary = env->GetStaticMethodID(bridgeClass, "sendBinary", "([B)Z");
               midDisconnect = env->GetStaticMethodID(bridgeClass, "disconnect", "()V");
               if (attached) jvm->DetachCurrentThread();
+          }
+
+          void AndroidWsBridge::initFromJniEnv(JNIEnv* env, WsCallbacks cb) {
+              JavaVM* vm = nullptr;
+              if (env && env->GetJavaVM(&vm) == JNI_OK && vm != nullptr) {
+                  init(vm, std::move(cb));
+              } else {
+                  callbacks = std::move(cb);
+              }
           }
 
           bool AndroidWsBridge::connect(const std::string& wssUrl) {
@@ -665,9 +675,6 @@ jobs:
           cat > Source/Main.cpp <<'EOF'
           #include <JuceHeader.h>
           #include "MainComponent.h"
-          #if JUCE_ANDROID
-          #include "../android_bridge/cpp/AndroidWsBridge.h"
-          #endif
 
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
@@ -676,10 +683,6 @@ jobs:
               bool moreThanOneInstanceAllowed() override { return true; }
 
               void initialise(const juce::String&) override {
-                 #if JUCE_ANDROID
-                  if (auto* vm = juce::getJavaVM())
-                      ai_live::AndroidWsBridge::instance().init(vm, {});
-                 #endif
                   mainWindow = std::make_unique<MainWindow>(getApplicationName());
               }
 
@@ -1541,8 +1544,7 @@ jobs:
                   const juce::ScopedLock sl(statusLock);
                   statusDetail = "ws error: " + juce::String(reason);
               };
-              JavaVM* vm = juce::getJavaVM();
-              ai_live::AndroidWsBridge::instance().init(vm, std::move(cb));
+              ai_live::AndroidWsBridge::instance().initFromJniEnv(juce::getAndroidJNI(), std::move(cb));
               if (!ai_live::AndroidWsBridge::instance().connect(dial.toStdString())) {
                   connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
                   const juce::ScopedLock sl(statusLock);
