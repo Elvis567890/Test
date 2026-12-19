@@ -24,6 +24,32 @@ env:
   AFRINODE_ACCESS_TOKEN: ai-live-band-2024
 
 jobs:
+  check-render-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake and check Render /health
+        run: |
+          set -euo pipefail
+          BASE_URL="${AFRINODE_SERVER_URL%/ws/session}"
+          BASE_URL="${BASE_URL/wss:\/\//https://}"
+          BASE_URL="${BASE_URL/ws:\/\//http://}"
+          echo "Checking backend health: $BASE_URL/health"
+          ok=0
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -sS -m 20 -o /tmp/health.json -w "%{http_code}" "$BASE_URL/health" || echo "000")
+            echo "Attempt $i -> HTTP $code"
+            if [ "$code" = "200" ]; then
+              cat /tmp/health.json
+              echo ""
+              ok=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$ok" -eq 0 ]; then
+            echo "::warning::Render /health did not return 200 within probe window (may still be cold-starting or sleeping)."
+          fi
+
   prepare-sources:
     runs-on: ubuntu-latest
     outputs:
@@ -297,6 +323,7 @@ jobs:
           package com.ailive.band
 
           import android.os.SystemClock
+          import android.util.Log
           import okhttp3.OkHttpClient
           import okhttp3.Request
           import okhttp3.Response
@@ -307,6 +334,7 @@ jobs:
           import java.util.concurrent.atomic.AtomicLong
 
           object OkHttpWsBridge {
+              private const val TAG = "AiLiveWsBridge"
               private val running = AtomicBoolean(false)
               private val lastSendMs = AtomicLong(0L)
 
@@ -315,11 +343,19 @@ jobs:
 
               private val client: OkHttpClient by lazy {
                   OkHttpClient.Builder()
-                      .connectTimeout(15, TimeUnit.SECONDS)
+                      .connectTimeout(25, TimeUnit.SECONDS)
                       .readTimeout(0, TimeUnit.MILLISECONDS)
                       .pingInterval(15, TimeUnit.SECONDS)
                       .retryOnConnectionFailure(true)
                       .build()
+              }
+
+              @JvmStatic
+              fun isReady(): Boolean = true
+
+              @JvmStatic
+              fun initBridge() {
+                  Log.i(TAG, "OkHttpWsBridge initialized")
               }
 
               @JvmStatic
@@ -351,7 +387,9 @@ jobs:
 
                       override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                           running.set(false)
-                          nativeOnWsError(t.message ?: response?.message ?: "wss connection failed")
+                          val code = response?.code ?: 0
+                          val msg = t.message ?: response?.message ?: "wss connection failed"
+                          nativeOnWsError(if (code > 0) "HTTP $code: $msg" else msg)
                       }
                   })
               }
@@ -408,6 +446,8 @@ jobs:
               void initFromJniEnv(JNIEnv* env, WsCallbacks callbacks);
               void setCallbacks(WsCallbacks callbacks);
               void ensureJvmFromEnv(JNIEnv* env);
+              bool isBridgeReady() const;
+              std::string diagnostics() const;
               bool connect(const std::string& wssUrl);
               bool sendText(const std::string& text);
               bool sendBinary(const uint8_t* data, size_t size);
@@ -422,6 +462,8 @@ jobs:
               void resolveMethodsLocked(JNIEnv* env);
 
               JavaVM* jvm = nullptr;
+              jobject appClassLoader = nullptr;
+              jmethodID midLoadClass = nullptr;
               jclass bridgeClass = nullptr;
               jmethodID midConnect = nullptr;
               jmethodID midSendText = nullptr;
@@ -437,6 +479,7 @@ jobs:
           #include "AndroidWsBridge.h"
           #include <android/log.h>
 
+          #define WS_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AiLiveWsBridge", __VA_ARGS__)
           #define WS_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AiLiveWsBridge", __VA_ARGS__)
 
           namespace ai_live {
@@ -449,6 +492,20 @@ jobs:
               if (chars) env->ReleaseStringUTFChars(s, chars);
               return out;
           }
+
+          bool attachEnv(JavaVM* vm, JNIEnv*& env, bool& attached) {
+              attached = false;
+              if (!vm) return false;
+              if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
+                  return env != nullptr;
+              }
+              if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+                  env = nullptr;
+                  return false;
+              }
+              attached = true;
+              return env != nullptr;
+          }
           } // namespace
 
           AndroidWsBridge& AndroidWsBridge::instance() {
@@ -458,37 +515,46 @@ jobs:
 
           void AndroidWsBridge::resolveMethodsLocked(JNIEnv* env) {
               if (!env) return;
+
               if (!bridgeClass) {
-                  jclass localCls = env->FindClass("com/ailive/band/OkHttpWsBridge");
-                  if (!localCls) {
-                      env->ExceptionClear();
-                      return;
+                  jclass localCls = nullptr;
+                  if (appClassLoader && midLoadClass) {
+                      jstring name = env->NewStringUTF("com.ailive.band.OkHttpWsBridge");
+                      jobject loaded = env->CallObjectMethod(appClassLoader, midLoadClass, name);
+                      env->DeleteLocalRef(name);
+                      if (env->ExceptionCheck()) {
+                          env->ExceptionClear();
+                      } else if (loaded) {
+                          localCls = reinterpret_cast<jclass>(loaded);
+                      }
                   }
-                  bridgeClass = reinterpret_cast<jclass>(env->NewGlobalRef(localCls));
-                  env->DeleteLocalRef(localCls);
+                  if (!localCls) {
+                      localCls = env->FindClass("com/ailive/band/OkHttpWsBridge");
+                      if (!localCls) {
+                          env->ExceptionClear();
+                      }
+                  }
+                  if (localCls) {
+                      bridgeClass = reinterpret_cast<jclass>(env->NewGlobalRef(localCls));
+                      env->DeleteLocalRef(localCls);
+                  }
               }
+
               if (bridgeClass) {
-                  midConnect = env->GetStaticMethodID(bridgeClass, "connect", "(Ljava/lang/String;)V");
-                  midSendText = env->GetStaticMethodID(bridgeClass, "sendText", "(Ljava/lang/String;)Z");
-                  midSendBinary = env->GetStaticMethodID(bridgeClass, "sendBinary", "([B)Z");
-                  midDisconnect = env->GetStaticMethodID(bridgeClass, "disconnect", "()V");
+                  if (!midConnect) midConnect = env->GetStaticMethodID(bridgeClass, "connect", "(Ljava/lang/String;)V");
+                  if (!midSendText) midSendText = env->GetStaticMethodID(bridgeClass, "sendText", "(Ljava/lang/String;)Z");
+                  if (!midSendBinary) midSendBinary = env->GetStaticMethodID(bridgeClass, "sendBinary", "([B)Z");
+                  if (!midDisconnect) midDisconnect = env->GetStaticMethodID(bridgeClass, "disconnect", "()V");
+                  if (env->ExceptionCheck()) env->ExceptionClear();
               }
           }
 
           void AndroidWsBridge::init(JavaVM* vm, WsCallbacks cb) {
               if (vm != nullptr) jvm = vm;
               callbacks = std::move(cb);
-              if (!jvm) return;
               JNIEnv* env = nullptr;
               bool attached = false;
-              if (jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-                  if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
-                  attached = true;
-              }
-              if (!env) {
-                  if (attached) jvm->DetachCurrentThread();
-                  return;
-              }
+              if (!attachEnv(jvm, env, attached)) return;
               resolveMethodsLocked(env);
               if (attached) jvm->DetachCurrentThread();
           }
@@ -496,7 +562,8 @@ jobs:
           void AndroidWsBridge::initFromJniEnv(JNIEnv* env, WsCallbacks cb) {
               JavaVM* vm = nullptr;
               if (env && env->GetJavaVM(&vm) == JNI_OK && vm != nullptr) {
-                  init(vm, std::move(cb));
+                  ensureJvmFromEnv(env);
+                  callbacks = std::move(cb);
               } else {
                   callbacks = std::move(cb);
               }
@@ -511,36 +578,69 @@ jobs:
               JavaVM* vm = nullptr;
               if (env->GetJavaVM(&vm) == JNI_OK && vm != nullptr) {
                   if (jvm == nullptr) jvm = vm;
-                  resolveMethodsLocked(env);
               }
+              if (!appClassLoader) {
+                  jclass localCls = env->FindClass("com/ailive/band/OkHttpWsBridge");
+                  if (localCls) {
+                      jclass clsClass = env->FindClass("java/lang/Class");
+                      jmethodID getCl = clsClass ? env->GetMethodID(clsClass, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
+                      jobject cl = getCl ? env->CallObjectMethod(localCls, getCl) : nullptr;
+                      if (cl) {
+                          appClassLoader = env->NewGlobalRef(cl);
+                          jclass clClass = env->FindClass("java/lang/ClassLoader");
+                          if (clClass) {
+                              midLoadClass = env->GetMethodID(clClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+                          }
+                          env->DeleteLocalRef(cl);
+                      }
+                      env->DeleteLocalRef(localCls);
+                  } else {
+                      env->ExceptionClear();
+                  }
+              }
+              resolveMethodsLocked(env);
+          }
+
+          bool AndroidWsBridge::isBridgeReady() const {
+              return jvm != nullptr && bridgeClass != nullptr && midConnect != nullptr;
+          }
+
+          std::string AndroidWsBridge::diagnostics() const {
+              std::string out = "vm=";
+              out += (jvm ? "ok" : "null");
+              out += ",cls=";
+              out += (bridgeClass ? "ok" : "null");
+              out += ",mid=";
+              out += (midConnect ? "ok" : "null");
+              return out;
           }
 
           bool AndroidWsBridge::connect(const std::string& wssUrl) {
-              if (!jvm || !bridgeClass || !midConnect) return false;
-              JNIEnv* env = nullptr; bool attached = false;
-              if (jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-                  if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
-                  attached = true;
-              }
-              if (!env) {
+              JNIEnv* env = nullptr;
+              bool attached = false;
+              if (!attachEnv(jvm, env, attached)) return false;
+              resolveMethodsLocked(env);
+              if (!bridgeClass || !midConnect) {
                   if (attached) jvm->DetachCurrentThread();
                   return false;
               }
               jstring jUrl = env->NewStringUTF(wssUrl.c_str());
               env->CallStaticVoidMethod(bridgeClass, midConnect, jUrl);
               env->DeleteLocalRef(jUrl);
+              if (env->ExceptionCheck()) {
+                  env->ExceptionClear();
+                  if (attached) jvm->DetachCurrentThread();
+                  return false;
+              }
               if (attached) jvm->DetachCurrentThread();
               return true;
           }
 
           bool AndroidWsBridge::sendText(const std::string& text) {
-              if (!jvm || !bridgeClass || !midSendText) return false;
-              JNIEnv* env = nullptr; bool attached = false;
-              if (jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-                  if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
-                  attached = true;
-              }
-              if (!env) {
+              JNIEnv* env = nullptr;
+              bool attached = false;
+              if (!attachEnv(jvm, env, attached)) return false;
+              if (!bridgeClass || !midSendText) {
                   if (attached) jvm->DetachCurrentThread();
                   return false;
               }
@@ -552,13 +652,10 @@ jobs:
           }
 
           bool AndroidWsBridge::sendBinary(const uint8_t* data, size_t size) {
-              if (!jvm || !bridgeClass || !midSendBinary || !data || size == 0) return false;
-              JNIEnv* env = nullptr; bool attached = false;
-              if (jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-                  if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
-                  attached = true;
-              }
-              if (!env) {
+              JNIEnv* env = nullptr;
+              bool attached = false;
+              if (!attachEnv(jvm, env, attached)) return false;
+              if (!bridgeClass || !midSendBinary || !data || size == 0) {
                   if (attached) jvm->DetachCurrentThread();
                   return false;
               }
@@ -571,13 +668,10 @@ jobs:
           }
 
           void AndroidWsBridge::disconnect() {
-              if (!jvm || !bridgeClass || !midDisconnect) return;
-              JNIEnv* env = nullptr; bool attached = false;
-              if (jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-                  if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
-                  attached = true;
-              }
-              if (!env) {
+              JNIEnv* env = nullptr;
+              bool attached = false;
+              if (!attachEnv(jvm, env, attached)) return;
+              if (!bridgeClass || !midDisconnect) {
                   if (attached) jvm->DetachCurrentThread();
                   return;
               }
@@ -593,6 +687,16 @@ jobs:
           } // namespace ai_live
 
           extern "C" {
+
+          JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+              JNIEnv* env = nullptr;
+              if (vm && vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
+                  ai_live::AndroidWsBridge::instance().init(vm, {});
+                  ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(env);
+                  WS_LOGI("JNI_OnLoad bridge diag: %s", ai_live::AndroidWsBridge::instance().diagnostics().c_str());
+              }
+              return JNI_VERSION_1_6;
+          }
 
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv*, jclass);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsMessage(JNIEnv*, jclass, jstring, jint);
@@ -1559,11 +1663,11 @@ jobs:
                   if (rtt >= 0) rttMs.store((float)rtt, std::memory_order_relaxed);
                   handleMessage(text);
               };
-              cb.onClosed = [this](int, const std::string&) {
+              cb.onClosed = [this](int code, const std::string& reason) {
                   connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
                   rttMs.store(-1.0f);
                   const juce::ScopedLock sl(statusLock);
-                  statusDetail = "closed";
+                  statusDetail = "closed (" + juce::String(code) + " " + juce::String(reason) + ")";
               };
               cb.onError = [this](const std::string& reason) {
                   connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
@@ -1575,7 +1679,7 @@ jobs:
               if (!ai_live::AndroidWsBridge::instance().connect(dial.toStdString())) {
                   connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
                   const juce::ScopedLock sl(statusLock);
-                  statusDetail = "ws error: bridge unavailable";
+                  statusDetail = "ws error: bridge unavailable (" + juce::String(ai_live::AndroidWsBridge::instance().diagnostics()) + ")";
               }
              #else
               webSocket = std::make_unique<ix::WebSocket>();
@@ -1848,7 +1952,7 @@ jobs:
           void MainComponent::timerCallback() {
               double nowMs = juce::Time::getMillisecondCounterHiRes();
               micLevelNormalized = juce::jlimit(0.0, 1.0, (double)currentEnergy.load() * 6.0);
-              if (arranger && audioSessionActive.load() && arranger->getConnectionState() == Arranger::ConnectionState::Disconnected && (nowMs - lastReconnectAttemptMs) >= 3500.0) {
+              if (arranger && arranger->getConnectionState() == Arranger::ConnectionState::Disconnected && (nowMs - lastReconnectAttemptMs) >= 3500.0) {
                   lastReconnectAttemptMs = nowMs; arranger->start();
               }
               if (arranger && arranger->isConnected() && (nowMs - lastAudioSendMs) >= 100.0) {
@@ -2197,7 +2301,7 @@ jobs:
           path: prepared-tree.tar.gz
 
   build-linux:
-    needs: prepare-sources
+    needs: [prepare-sources, check-render-backend]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -2225,7 +2329,7 @@ jobs:
         with: { name: AILiveBand-linux, path: artifacts-linux.zip }
 
   build-windows:
-    needs: prepare-sources
+    needs: [prepare-sources, check-render-backend]
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -2251,7 +2355,7 @@ jobs:
         with: { name: AILiveBand-windows, path: artifacts-windows.zip }
 
   build-android:
-    needs: prepare-sources
+    needs: [prepare-sources, check-render-backend]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -2263,7 +2367,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v7-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v8-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2344,6 +2448,13 @@ jobs:
           cp "$PWD/android_bridge/java/com/ailive/band/OkHttpWsBridge.kt" "$APP_SRC_JAVA/OkHttpWsBridge.kt"
           cp "$PWD/android_bridge/cpp/AndroidWsBridge.h" "$APP_SRC_CPP/AndroidWsBridge.h"
           cp "$PWD/android_bridge/cpp/AndroidWsBridge.cpp" "$APP_SRC_CPP/AndroidWsBridge.cpp"
+
+          cat > "$PWD/Builds/Android/app/proguard-rules.pro" <<'EOF'
+          -keep class com.ailive.band.OkHttpWsBridge { *; }
+          -keepclassmembers class com.ailive.band.OkHttpWsBridge {
+              @JvmStatic public *;
+          }
+          EOF
 
           python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$APP_SRC_CPP" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" <<'PYEOF'
           import os, sys
