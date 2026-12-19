@@ -545,6 +545,11 @@ jobs:
 
           extern "C" {
 
+          JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv*, jclass);
+          JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsMessage(JNIEnv*, jclass, jstring, jint);
+          JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsClosed(JNIEnv*, jclass, jint, jstring);
+          JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsError(JNIEnv*, jclass, jstring);
+
           JNIEXPORT void JNICALL
           Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv*, jclass) {
               ai_live::AndroidWsBridge::instance().dispatchOpen();
@@ -556,7 +561,7 @@ jobs:
           }
 
           JNIEXPORT void JNICALL
-          Java_com_ailive_band_OkHttpWsBridge_nativeOnWsClosed(JNIEnv*, jclass, jint code, jstring reason) {
+          Java_com_ailive_band_OkHttpWsBridge_nativeOnWsClosed(JNIEnv* env, jclass, jint code, jstring reason) {
               ai_live::AndroidWsBridge::instance().dispatchClosed(code, ai_live::jstringToStd(env, reason));
           }
 
@@ -695,6 +700,7 @@ jobs:
           START_JUCE_APPLICATION(AILiveBandApplication)
 
           #if JUCE_ANDROID
+          extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*);
           extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
               ai_live::AndroidWsBridge::instance().init(vm, {});
               return JNI_VERSION_1_6;
@@ -1940,6 +1946,7 @@ jobs:
 
           if(NOT MSVC)
               set_source_files_properties(Source/SoundFontSynth.cpp PROPERTIES COMPILE_OPTIONS "-w")
+              set_source_files_properties(android_bridge/cpp/AndroidWsBridge.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-prototypes")
           endif()
 
           if(ANDROID)
