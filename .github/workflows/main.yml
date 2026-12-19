@@ -571,6 +571,11 @@ jobs:
 
           extern "C" {
 
+          JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+              ai_live::AndroidWsBridge::instance().init(vm, {});
+              return JNI_VERSION_1_6;
+          }
+
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv*, jclass);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsMessage(JNIEnv*, jclass, jstring, jint);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsClosed(JNIEnv*, jclass, jint, jstring);
@@ -1544,7 +1549,7 @@ jobs:
                   const juce::ScopedLock sl(statusLock);
                   statusDetail = "ws error: " + juce::String(reason);
               };
-              ai_live::AndroidWsBridge::instance().initFromJniEnv(juce::getAndroidJNI(), std::move(cb));
+              ai_live::AndroidWsBridge::instance().initFromJniEnv(juce::getEnv(), std::move(cb));
               if (!ai_live::AndroidWsBridge::instance().connect(dial.toStdString())) {
                   connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
                   const juce::ScopedLock sl(statusLock);
