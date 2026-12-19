@@ -477,6 +477,7 @@ jobs:
 
           cat > android_bridge/cpp/AndroidWsBridge.cpp <<'EOF'
           #include "AndroidWsBridge.h"
+          #include <JuceHeader.h>
           #include <android/log.h>
 
           #define WS_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AiLiveWsBridge", __VA_ARGS__)
@@ -552,21 +553,17 @@ jobs:
           void AndroidWsBridge::init(JavaVM* vm, WsCallbacks cb) {
               if (vm != nullptr) jvm = vm;
               callbacks = std::move(cb);
+              if (!jvm) jvm = juce::getJVM();
               JNIEnv* env = nullptr;
               bool attached = false;
               if (!attachEnv(jvm, env, attached)) return;
-              resolveMethodsLocked(env);
+              ensureJvmFromEnv(env);
               if (attached) jvm->DetachCurrentThread();
           }
 
           void AndroidWsBridge::initFromJniEnv(JNIEnv* env, WsCallbacks cb) {
-              JavaVM* vm = nullptr;
-              if (env && env->GetJavaVM(&vm) == JNI_OK && vm != nullptr) {
-                  ensureJvmFromEnv(env);
-                  callbacks = std::move(cb);
-              } else {
-                  callbacks = std::move(cb);
-              }
+              callbacks = std::move(cb);
+              ensureJvmFromEnv(env);
           }
 
           void AndroidWsBridge::setCallbacks(WsCallbacks cb) {
@@ -574,31 +571,40 @@ jobs:
           }
 
           void AndroidWsBridge::ensureJvmFromEnv(JNIEnv* env) {
-              if (!env) return;
-              JavaVM* vm = nullptr;
-              if (env->GetJavaVM(&vm) == JNI_OK && vm != nullptr) {
-                  if (jvm == nullptr) jvm = vm;
-              }
-              if (!appClassLoader) {
-                  jclass localCls = env->FindClass("com/ailive/band/OkHttpWsBridge");
-                  if (localCls) {
-                      jclass clsClass = env->FindClass("java/lang/Class");
-                      jmethodID getCl = clsClass ? env->GetMethodID(clsClass, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
-                      jobject cl = getCl ? env->CallObjectMethod(localCls, getCl) : nullptr;
-                      if (cl) {
-                          appClassLoader = env->NewGlobalRef(cl);
-                          jclass clClass = env->FindClass("java/lang/ClassLoader");
-                          if (clClass) {
-                              midLoadClass = env->GetMethodID(clClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+              if (!jvm) jvm = juce::getJVM();
+              if (env) {
+                  JavaVM* vm = nullptr;
+                  if (env->GetJavaVM(&vm) == JNI_OK && vm != nullptr && jvm == nullptr) {
+                      jvm = vm;
+                  }
+                  if (!appClassLoader) {
+                      jobject appCtx = juce::android::getAppContext();
+                      if (appCtx) {
+                          jclass ctxCls = env->GetObjectClass(appCtx);
+                          jmethodID getCl = ctxCls ? env->GetMethodID(ctxCls, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
+                          jobject cl = getCl ? env->CallObjectMethod(appCtx, getCl) : nullptr;
+                          if (cl) {
+                              appClassLoader = env->NewGlobalRef(cl);
+                              jclass clClass = env->FindClass("java/lang/ClassLoader");
+                              if (clClass) {
+                                  midLoadClass = env->GetMethodID(clClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+                                  env->DeleteLocalRef(clClass);
+                              }
+                              env->DeleteLocalRef(cl);
                           }
-                          env->DeleteLocalRef(cl);
+                          if (ctxCls) env->DeleteLocalRef(ctxCls);
+                          if (env->ExceptionCheck()) env->ExceptionClear();
                       }
-                      env->DeleteLocalRef(localCls);
-                  } else {
-                      env->ExceptionClear();
+                  }
+                  resolveMethodsLocked(env);
+              } else if (jvm) {
+                  JNIEnv* attachedEnv = nullptr;
+                  bool attached = false;
+                  if (attachEnv(jvm, attachedEnv, attached)) {
+                      resolveMethodsLocked(attachedEnv);
+                      if (attached) jvm->DetachCurrentThread();
                   }
               }
-              resolveMethodsLocked(env);
           }
 
           bool AndroidWsBridge::isBridgeReady() const {
@@ -608,6 +614,8 @@ jobs:
           std::string AndroidWsBridge::diagnostics() const {
               std::string out = "vm=";
               out += (jvm ? "ok" : "null");
+              out += ",cl=";
+              out += (appClassLoader ? "ok" : "null");
               out += ",cls=";
               out += (bridgeClass ? "ok" : "null");
               out += ",mid=";
@@ -616,11 +624,13 @@ jobs:
           }
 
           bool AndroidWsBridge::connect(const std::string& wssUrl) {
+              ensureJvmFromEnv(nullptr);
               JNIEnv* env = nullptr;
               bool attached = false;
               if (!attachEnv(jvm, env, attached)) return false;
               resolveMethodsLocked(env);
               if (!bridgeClass || !midConnect) {
+                  WS_LOGE("connect failed: %s", diagnostics().c_str());
                   if (attached) jvm->DetachCurrentThread();
                   return false;
               }
@@ -687,16 +697,6 @@ jobs:
           } // namespace ai_live
 
           extern "C" {
-
-          JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
-              JNIEnv* env = nullptr;
-              if (vm && vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
-                  ai_live::AndroidWsBridge::instance().init(vm, {});
-                  ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(env);
-                  WS_LOGI("JNI_OnLoad bridge diag: %s", ai_live::AndroidWsBridge::instance().diagnostics().c_str());
-              }
-              return JNI_VERSION_1_6;
-          }
 
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv*, jclass);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsMessage(JNIEnv*, jclass, jstring, jint);
@@ -1651,6 +1651,7 @@ jobs:
                   : baseUrl;
 
              #if JUCE_ANDROID
+              ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(nullptr);
               ai_live::WsCallbacks cb;
               cb.onOpen = [this]() {
                   connectionState.store(ConnectionState::Connected, std::memory_order_release);
@@ -2367,7 +2368,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v8-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v9-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
