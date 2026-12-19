@@ -10,7 +10,7 @@ on:
       server_url:
         description: "Default WebSocket URL embedded at build time"
         required: false
-        default: "ws://127.0.0.1:8000/ws/session"
+        default: "wss://ai-live-d5us.onrender.com/ws/session"
         type: string
       access_token:
         description: "Default access token embedded at build time"
@@ -20,7 +20,7 @@ on:
 
 env:
   JUCE_TAG: 8.0.4
-  AFRINODE_SERVER_URL: ws://127.0.0.1:8000/ws/session
+  AFRINODE_SERVER_URL: wss://ai-live-d5us.onrender.com/ws/session
   AFRINODE_ACCESS_TOKEN: ai-live-band-2024
 
 jobs:
@@ -334,7 +334,7 @@ jobs:
           cat > AFRINODE_FULL_BAND_BASELINE.md <<'EOF'
           # AFRINODE AI Live Band — Baseline Audit
           - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth.
-          - Transport (Arranger): ixwebsocket RAW1 PCM + JSON state/cue streaming to local/configured WS endpoint.
+          - Transport (Arranger): ixwebsocket RAW1 PCM + JSON state/cue streaming to configured WS endpoint.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_ROADMAP.md <<'EOF'
@@ -1668,7 +1668,7 @@ jobs:
           endif()
           set(_default_ws_url "$ENV{AFRINODE_SERVER_URL}")
           if(_default_ws_url STREQUAL "")
-              set(_default_ws_url "ws://127.0.0.1:8000/ws/session")
+              set(_default_ws_url "wss://ai-live-d5us.onrender.com/ws/session")
           endif()
           set(_default_ws_token "$ENV{AFRINODE_ACCESS_TOKEN}")
           if(_default_ws_token STREQUAL "")
@@ -1948,27 +1948,29 @@ jobs:
           import os, sys
           cmake_path, ixws_src, ws_url, ws_token = sys.argv[1], os.path.abspath(sys.argv[2]).replace("\\", "/"), sys.argv[3], sys.argv[4]
           content = open(cmake_path, "r", encoding="utf-8").read()
-          D = "$"
-          snippet = "\n".join([
-              f'set(IXWS_SRC "{ixws_src}")',
-              f'set(IXWS_BUILD_DIR "{D}{{CMAKE_CURRENT_BINARY_DIR}}/ixws_build")',
-              'set(USE_TLS OFF CACHE BOOL "" FORCE)',
-              'set(USE_SSL OFF CACHE BOOL "" FORCE)',
-              'set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE)',
-              'set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)',
-              'set(USE_ZLIB OFF CACHE BOOL "" FORCE)',
-              'set(USE_TEST OFF CACHE BOOL "" FORCE)',
-              'set(USE_WS OFF CACHE BOOL "" FORCE)',
-              'set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)',
-              f'add_subdirectory("{D}{{IXWS_SRC}}" "{D}{{IXWS_BUILD_DIR}}")',
-              f'target_include_directories(juce_jni PRIVATE "{D}{{IXWS_SRC}}")',
-              'target_link_libraries(juce_jni ixwebsocket)',
-              f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_LOW_RAM_SF2=1)',
-          ]) + "\n"
-          marker = "target_link_libraries(juce_jni"
-          idx = content.find(marker)
-          content = (content[:idx] + snippet + "\n" + content[idx:]) if idx != -1 else (content + "\n" + snippet)
-          open(cmake_path, "w", encoding="utf-8").write(content)
+          if "AFRINODE_IXWS_INJECTED" not in content:
+              D = "$"
+              snippet = "\n".join([
+                  "# AFRINODE_IXWS_INJECTED",
+                  f'set(IXWS_SRC "{ixws_src}")',
+                  f'set(IXWS_BUILD_DIR "{D}{{CMAKE_CURRENT_BINARY_DIR}}/ixws_build")',
+                  'set(USE_TLS OFF CACHE BOOL "" FORCE)',
+                  'set(USE_SSL OFF CACHE BOOL "" FORCE)',
+                  'set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE)',
+                  'set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)',
+                  'set(USE_ZLIB OFF CACHE BOOL "" FORCE)',
+                  'set(USE_TEST OFF CACHE BOOL "" FORCE)',
+                  'set(USE_WS OFF CACHE BOOL "" FORCE)',
+                  'set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)',
+                  f'add_subdirectory("{D}{{IXWS_SRC}}" "{D}{{IXWS_BUILD_DIR}}")',
+                  f'target_include_directories(juce_jni PRIVATE "{D}{{IXWS_SRC}}")',
+                  'target_link_libraries(juce_jni ixwebsocket)',
+                  f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_LOW_RAM_SF2=1)',
+              ]) + "\n"
+              marker = "target_link_libraries(juce_jni"
+              idx = content.find(marker)
+              content = (content[:idx] + snippet + "\n" + content[idx:]) if idx != -1 else (content + "\n" + snippet)
+              open(cmake_path, "w", encoding="utf-8").write(content)
           PYEOF
 
           python3 - "$PWD/Builds/Android/app/build.gradle" <<'PYEOF'
