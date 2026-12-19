@@ -1936,8 +1936,15 @@ jobs:
               find_library(log-lib log)
               target_link_libraries(AILiveBand PRIVATE ${log-lib})
           else()
-              set(USE_TLS ON CACHE BOOL "" FORCE)
-              set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+              if(WIN32)
+                  set(USE_TLS OFF CACHE BOOL "" FORCE)
+                  set(USE_SSL OFF CACHE BOOL "" FORCE)
+                  set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE)
+                  set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+              else()
+                  set(USE_TLS ON CACHE BOOL "" FORCE)
+                  set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+              endif()
               set(USE_ZLIB OFF CACHE BOOL "" FORCE)
               set(USE_TEST OFF CACHE BOOL "" FORCE)
               set(USE_WS OFF CACHE BOOL "" FORCE)
@@ -2166,10 +2173,14 @@ jobs:
       - shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -B build-win -A x64 -DUSE_TLS=ON -DUSE_SSL=ON -DUSE_MBEDTLS=OFF
+          cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DIXWEBSOCKET_USE_TLS=OFF -DUSE_MBEDTLS=OFF
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
+          $artDir = "build-win/AILiveBand_artefacts/Release"
+          if (-not (Test-Path $artDir)) {
+            throw "Release artefacts directory not found: $artDir"
+          }
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
-          Copy-Item -Recurse -Force build-win/AILiveBand_artefacts/Release/* dist-win/
+          Copy-Item -Recurse -Force "$artDir/*" dist-win/
           Compress-Archive -Path dist-win/* -DestinationPath artifacts-windows.zip -Force
       - uses: actions/upload-artifact@v4
         with: { name: AILiveBand-windows, path: artifacts-windows.zip }
@@ -2270,7 +2281,6 @@ jobs:
           cmake_path, bridge_cpp_dir, ws_url, ws_token = sys.argv[1], os.path.abspath(sys.argv[2]).replace("\\", "/"), sys.argv[3], sys.argv[4]
           content = open(cmake_path, "r", encoding="utf-8").read()
           if "AFRINODE_OKHTTP_BRIDGE_INJECTED" not in content:
-              D = "$"
               snippet = "\n".join([
                   "# AFRINODE_OKHTTP_BRIDGE_INJECTED",
                   f'target_sources(juce_jni PRIVATE "{bridge_cpp_dir}/AndroidWsBridge.cpp")',
