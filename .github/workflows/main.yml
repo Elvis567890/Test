@@ -84,44 +84,16 @@ jobs:
 
           NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
           STYLE_PRESETS: Dict[str, Dict[str, int]] = {
-              "Gospel": {
-                  "drums": 0, "bass": 34, "piano": 0, "epiano": 4, "ac_guitar": 25,
-                  "el_guitar": 27, "organ": 16, "strings": 48, "pad": 89, "lead": 66, "perc": 114,
-              },
-              "Contemporary Worship": {
-                  "drums": 0, "bass": 33, "piano": 0, "epiano": 5, "ac_guitar": 25,
-                  "el_guitar": 28, "organ": 18, "strings": 48, "pad": 91, "lead": 73, "perc": 112,
-              },
-              "Traditional Worship": {
-                  "drums": 0, "bass": 32, "piano": 0, "epiano": 4, "ac_guitar": 24,
-                  "el_guitar": 27, "organ": 19, "strings": 49, "pad": 88, "lead": 71, "perc": 47,
-              },
-              "Afro-Gospel": {
-                  "drums": 0, "bass": 33, "piano": 0, "epiano": 4, "ac_guitar": 25,
-                  "el_guitar": 27, "organ": 16, "strings": 48, "pad": 89, "lead": 65, "perc": 114,
-              },
-              "Reggae": {
-                  "drums": 0, "bass": 33, "piano": 0, "epiano": 4, "ac_guitar": 24,
-                  "el_guitar": 27, "organ": 17, "strings": 48, "pad": 94, "lead": 72, "perc": 112,
-              },
-              "Ballad": {
-                  "drums": 0, "bass": 32, "piano": 0, "epiano": 4, "ac_guitar": 24,
-                  "el_guitar": 27, "organ": 18, "strings": 48, "pad": 89, "lead": 73, "perc": 47,
-              },
-              "Pop": {
-                  "drums": 0, "bass": 38, "piano": 0, "epiano": 5, "ac_guitar": 25,
-                  "el_guitar": 27, "organ": 16, "strings": 48, "pad": 90, "lead": 81, "perc": 112,
-              },
-              "Rock": {
-                  "drums": 0, "bass": 34, "piano": 1, "epiano": 4, "ac_guitar": 25,
-                  "el_guitar": 29, "organ": 18, "strings": 48, "pad": 91, "lead": 30, "perc": 47,
-              },
-              "Slow Worship": {
-                  "drums": 0, "bass": 32, "piano": 0, "epiano": 5, "ac_guitar": 24,
-                  "el_guitar": 27, "organ": 19, "strings": 48, "pad": 91, "lead": 73, "perc": 47,
-              },
+              "Gospel": {"drums": 0, "bass": 34, "piano": 0, "epiano": 4, "ac_guitar": 25, "el_guitar": 27, "organ": 16, "strings": 48, "pad": 89, "lead": 66, "perc": 114},
+              "Contemporary Worship": {"drums": 0, "bass": 33, "piano": 0, "epiano": 5, "ac_guitar": 25, "el_guitar": 28, "organ": 18, "strings": 48, "pad": 91, "lead": 73, "perc": 112},
+              "Traditional Worship": {"drums": 0, "bass": 32, "piano": 0, "epiano": 4, "ac_guitar": 24, "el_guitar": 27, "organ": 19, "strings": 49, "pad": 88, "lead": 71, "perc": 47},
+              "Afro-Gospel": {"drums": 0, "bass": 33, "piano": 0, "epiano": 4, "ac_guitar": 25, "el_guitar": 27, "organ": 16, "strings": 48, "pad": 89, "lead": 65, "perc": 114},
+              "Reggae": {"drums": 0, "bass": 33, "piano": 0, "epiano": 4, "ac_guitar": 24, "el_guitar": 27, "organ": 17, "strings": 48, "pad": 94, "lead": 72, "perc": 112},
+              "Ballad": {"drums": 0, "bass": 32, "piano": 0, "epiano": 4, "ac_guitar": 24, "el_guitar": 27, "organ": 18, "strings": 48, "pad": 89, "lead": 73, "perc": 47},
+              "Pop": {"drums": 0, "bass": 38, "piano": 0, "epiano": 5, "ac_guitar": 25, "el_guitar": 27, "organ": 16, "strings": 48, "pad": 90, "lead": 81, "perc": 112},
+              "Rock": {"drums": 0, "bass": 34, "piano": 1, "epiano": 4, "ac_guitar": 25, "el_guitar": 29, "organ": 18, "strings": 48, "pad": 91, "lead": 30, "perc": 47},
+              "Slow Worship": {"drums": 0, "bass": 32, "piano": 0, "epiano": 5, "ac_guitar": 24, "el_guitar": 27, "organ": 19, "strings": 48, "pad": 91, "lead": 73, "perc": 47},
           }
-
 
           class PatternMemory:
               def __init__(self, path: Path) -> None:
@@ -138,7 +110,7 @@ jobs:
               def match(self, tempo: float, energy: float, root_guess: int) -> Optional[Dict[str, Any]]:
                   if not self.records:
                       return None
-                  best: Optional[Dict[str, Any]] = None
+                  best = None
                   best_dist = float("inf")
                   for rec in self.records:
                       t = float(rec.get("tempo_bpm", tempo))
@@ -151,26 +123,17 @@ jobs:
                           best = rec
                   return best
 
-              def record_live_bar(
-                  self, bar: int, tempo: float, energy: float, section: str, root_guess: int, onset_density: float
-              ) -> None:
+              def record_live_bar(self, bar: int, tempo: float, energy: float, section: str, root_guess: int, onset_density: float) -> None:
                   self.records.append({
-                      "bar": bar,
-                      "tempo_bpm": tempo,
-                      "energy": energy,
-                      "section_guess": section,
-                      "root_guess": root_guess % 12,
-                      "onset_density": onset_density,
-                      "drum_activity": min(1.0, energy * 1.1),
-                      "harmonic_activity": min(1.0, 0.4 + energy * 0.6),
+                      "bar": bar, "tempo_bpm": tempo, "energy": energy, "section_guess": section,
+                      "root_guess": root_guess % 12, "onset_density": onset_density,
+                      "drum_activity": min(1.0, energy * 1.1), "harmonic_activity": min(1.0, 0.4 + energy * 0.6),
                   })
                   if len(self.records) > 5000:
                       self.records = self.records[-5000:]
 
-
           memory = PatternMemory(PATTERNS_PATH)
           app = FastAPI(title="AFRINODE Live Band Backend", version="1.0.0")
-
 
           def parse_root_pc(chord: str, fallback: int = 0) -> int:
               c = (chord or "").strip()
@@ -178,7 +141,6 @@ jobs:
                   return fallback % 12
               root_str = c[:2] if len(c) > 1 and c[1] == "#" else c[:1]
               return NOTE_NAMES.index(root_str) if root_str in NOTE_NAMES else fallback % 12
-
 
           def build_plan(state: Dict[str, Any], cue: Optional[str] = None) -> Dict[str, Any]:
               bar = max(0, int(state.get("bar", 0))) + 1
@@ -191,11 +153,9 @@ jobs:
               phrase_end = bool(state.get("phraseEnd", False))
 
               if cue == "drop":
-                  section = "breakdown"
-                  energy = min(energy, 0.25)
+                  section, energy = "breakdown", min(energy, 0.25)
               elif cue == "chorus":
-                  section = "chorus"
-                  energy = max(energy, 0.82)
+                  section, energy = "chorus", max(energy, 0.82)
               elif cue == "vamp":
                   section = "bridge"
               elif cue == "fill":
@@ -232,12 +192,10 @@ jobs:
 
               events.append({"bar": bar, "beat": 0.0, "channel": 1, "note": bass_root, "velocity": min(0.95, 0.6 + 0.3 * energy), "duration": 1.4})
               events.append({"bar": bar, "beat": 2.0, "channel": 1, "note": bass_fifth if section == "chorus" else bass_root, "velocity": min(0.9, 0.55 + 0.3 * energy), "duration": 1.4})
-
               for n in voicing:
                   events.append({"bar": bar, "beat": 0.0, "channel": 2, "note": n, "velocity": 0.55 + 0.25 * energy, "duration": 1.6})
                   events.append({"bar": bar, "beat": 2.0, "channel": 2, "note": n, "velocity": 0.50 + 0.25 * energy, "duration": 1.6})
                   events.append({"bar": bar, "beat": 0.0, "channel": 8, "note": n, "velocity": 0.30 + 0.20 * energy, "duration": 3.8})
-
               if not singing and (phrase_end or section == "intro"):
                   events.append({"bar": bar, "beat": 0.0, "channel": 10, "note": base_chord + 7, "velocity": 0.52, "duration": 1.2})
 
@@ -254,7 +212,6 @@ jobs:
                   "10": {"preset": presets["lead"], "volume": 0.55 if (not singing and phrase_end) else 0.05, "pan": 0.15, "mute": False, "fade": 0.2},
                   "11": {"preset": presets["perc"], "volume": 0.45 if style == "Afro-Gospel" else 0.0, "pan": 0.55, "mute": False, "fade": 0.2},
               }
-
               return {
                   "type": "plan",
                   "bar": bar,
@@ -265,11 +222,9 @@ jobs:
                   "mixer": mixer,
               }
 
-
           @app.get("/health")
           async def health() -> JSONResponse:
               return JSONResponse({"ok": True, "patterns_loaded": len(memory.records), "ts": time.time()})
-
 
           @app.websocket("/ws/session")
           async def ws_session(ws: WebSocket) -> None:
@@ -277,19 +232,14 @@ jobs:
               if APP_TOKEN and token != APP_TOKEN:
                   await ws.close(code=4401, reason="unauthorized")
                   return
-
               await ws.accept()
               latest_state: Dict[str, Any] = {"bar": 0, "tempo": 120.0, "chord": "C", "section": "verse", "energy": 0.45}
-              last_pcm_rms = 0.0
-              last_pcm_sr = 48000
-              pcm_chunks = 0
-
+              last_pcm_rms, last_pcm_sr, pcm_chunks = 0.0, 48000, 0
               try:
                   while True:
                       msg = await ws.receive()
                       if msg.get("type") == "websocket.disconnect":
                           break
-
                       if msg.get("bytes") is not None:
                           raw = msg["bytes"]
                           if len(raw) >= 16 and raw[:4] == b"RAW1":
@@ -302,26 +252,23 @@ jobs:
                                   latest_state["bar"] = max(int(latest_state.get("bar", 0)), int(bar_u32))
                                   latest_state["energy"] = max(float(latest_state.get("energy", 0.0)), min(1.0, last_pcm_rms * 6.0))
                           continue
-
                       text = msg.get("text")
                       if not text:
                           continue
-
                       payload = json.loads(text)
                       if payload.get("type") == "ping":
                           await ws.send_text(json.dumps({"type": "pong", "server_ts": time.time()}))
                           continue
-
                       latest_state.update(payload)
                       cue = payload.get("cue") if payload.get("type") == "cue" else None
                       root_pc = parse_root_pc(str(latest_state.get("chord", "C")), int(latest_state.get("keyTonic", 0)))
                       memory.record_live_bar(
-                          bar=int(latest_state.get("bar", 0)),
-                          tempo=float(latest_state.get("tempo", 120.0)),
-                          energy=float(latest_state.get("energy", 0.45)),
-                          section=str(latest_state.get("section", "verse")),
-                          root_guess=root_pc,
-                          onset_density=min(1.0, float(pcm_chunks % 10) / 10.0),
+                          int(latest_state.get("bar", 0)),
+                          float(latest_state.get("tempo", 120.0)),
+                          float(latest_state.get("energy", 0.45)),
+                          str(latest_state.get("section", "verse")),
+                          root_pc,
+                          min(1.0, float(pcm_chunks % 10) / 10.0),
                       )
                       plan = build_plan(latest_state, cue=cue)
                       plan["telemetry"] = {"pcm_chunks": pcm_chunks, "pcm_rms": round(last_pcm_rms, 4), "sample_rate": last_pcm_sr}
@@ -346,7 +293,7 @@ jobs:
           {"project":"AFRINODE AI Live Band","version":"1.0.0","status":"ready"}
           EOF
 
-          cat > Source/Config.h <<EOF
+          cat > Source/Config.h <<'EOF'
           #pragma once
           #include <JuceHeader.h>
           #include <cstdlib>
@@ -365,7 +312,7 @@ jobs:
                  #ifdef AFRINODE_DEFAULT_SERVER_URL
                   return juce::String(AFRINODE_DEFAULT_SERVER_URL).trim();
                  #else
-                  return juce::String("${AFRINODE_SERVER_URL}");
+                  return juce::String("wss://ai-live-d5us.onrender.com/ws/session");
                  #endif
               }
 
@@ -381,7 +328,7 @@ jobs:
                  #ifdef AFRINODE_BUILD_TOKEN
                   return juce::String(AFRINODE_BUILD_TOKEN).trim();
                  #else
-                  return juce::String("${AFRINODE_ACCESS_TOKEN}");
+                  return juce::String("ai-live-band-2024");
                  #endif
               }
 
@@ -1635,52 +1582,104 @@ jobs:
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
           project(AILiveBand VERSION 1.0.0 LANGUAGES C CXX)
+
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
           set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+
           option(AFRINODE_EMBED_DEV_DEFAULTS "Embed dev WS defaults" ON)
           option(AFRINODE_LOW_RAM_SF2 "Single SF2 instance" OFF)
+
           include(FetchContent)
           if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
               add_subdirectory(JUCE)
           else()
-              FetchContent_Declare(juce GIT_REPOSITORY https://github.com/juce-framework/JUCE.git GIT_TAG $ENV{JUCE_TAG} GIT_SHALLOW TRUE)
+              FetchContent_Declare(
+                  juce
+                  GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+                  GIT_TAG $ENV{JUCE_TAG}
+                  GIT_SHALLOW TRUE
+              )
               FetchContent_MakeAvailable(juce)
           endif()
+
           if(ANDROID OR WIN32)
-              set(USE_TLS OFF CACHE BOOL "" FORCE) set(USE_SSL OFF CACHE BOOL "" FORCE) set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE)
+              set(USE_TLS OFF CACHE BOOL "" FORCE)
+              set(USE_SSL OFF CACHE BOOL "" FORCE)
+              set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE)
           else()
               set(USE_TLS ON CACHE BOOL "" FORCE)
           endif()
-          set(USE_MBEDTLS OFF CACHE BOOL "" FORCE) set(USE_ZLIB OFF CACHE BOOL "" FORCE) set(USE_TEST OFF CACHE BOOL "" FORCE) set(USE_WS OFF CACHE BOOL "" FORCE) set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-          FetchContent_Declare(ixwebsocket GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git GIT_TAG v11.4.4)
+
+          set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+          set(USE_TEST OFF CACHE BOOL "" FORCE)
+          set(USE_WS OFF CACHE BOOL "" FORCE)
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+          FetchContent_Declare(
+              ixwebsocket
+              GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+              GIT_TAG v11.4.4
+          )
           FetchContent_MakeAvailable(ixwebsocket)
+
           juce_add_binary_data(BinaryData SOURCES assets/SoundFont.sf2)
-          juce_add_gui_app(AILiveBand PRODUCT_NAME "AI Live Band" COMPANY_NAME "AILiveBand" VERSION "1.0.0" MICROPHONE_PERMISSION_ENABLED TRUE MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
+          juce_add_gui_app(
+              AILiveBand
+              PRODUCT_NAME "AI Live Band"
+              COMPANY_NAME "AILiveBand"
+              VERSION "1.0.0"
+              MICROPHONE_PERMISSION_ENABLED TRUE
+              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
+          )
           juce_generate_juce_header(AILiveBand)
+
           target_sources(AILiveBand PRIVATE
               Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp
               Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp
-              Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp)
+              Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp
+          )
           target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
           if(AFRINODE_LOW_RAM_SF2)
               target_compile_definitions(AILiveBand PRIVATE AFRINODE_LOW_RAM_SF2=1)
           endif()
+
           set(_default_ws_url "$ENV{AFRINODE_SERVER_URL}")
           if(_default_ws_url STREQUAL "")
               set(_default_ws_url "wss://ai-live-d5us.onrender.com/ws/session")
           endif()
+
           set(_default_ws_token "$ENV{AFRINODE_ACCESS_TOKEN}")
           if(_default_ws_token STREQUAL "")
               set(_default_ws_token "ai-live-band-2024")
           endif()
+
           if(AFRINODE_EMBED_DEV_DEFAULTS)
-              target_compile_definitions(AILiveBand PRIVATE AFRINODE_DEFAULT_SERVER_URL="${_default_ws_url}" AFRINODE_BUILD_TOKEN="${_default_ws_token}")
+              target_compile_definitions(
+                  AILiveBand PRIVATE
+                  AFRINODE_DEFAULT_SERVER_URL="${_default_ws_url}"
+                  AFRINODE_BUILD_TOKEN="${_default_ws_token}"
+              )
           endif()
+
           if(WIN32)
               target_compile_definitions(AILiveBand PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
           endif()
-          target_link_libraries(AILiveBand PRIVATE BinaryData juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp juce::juce_gui_extra juce::juce_events ixwebsocket PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+
+          target_link_libraries(
+              AILiveBand PRIVATE
+              BinaryData
+              juce::juce_audio_utils
+              juce::juce_audio_devices
+              juce::juce_dsp
+              juce::juce_gui_extra
+              juce::juce_events
+              ixwebsocket
+              PUBLIC
+              juce::juce_recommended_config_flags
+              juce::juce_recommended_warning_flags
+          )
           EOF
 
           cat > AILiveBand.jucer <<'EOF'
