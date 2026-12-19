@@ -22,6 +22,16 @@ on:
         required: false
         default: "true"
         type: string
+      engine_mode:
+        description: "Default engine mode (byo_mrt3 | paid_relay | local_fallback)"
+        required: false
+        default: "byo_mrt3"
+        type: string
+      byo_mrt3_url:
+        description: "Optional default BYO Magenta RealTime 3 worker endpoint"
+        required: false
+        default: ""
+        type: string
 
 env:
   JUCE_TAG: 8.0.4
@@ -29,6 +39,8 @@ env:
   AFRINODE_SERVER_URL: wss://ai-live-d5us.onrender.com/ws/session
   AFRINODE_ACCESS_TOKEN: ai-live-band-2024
   AFRINODE_SEND_RAW_AUDIO: "true"
+  AFRINODE_ENGINE_MODE: byo_mrt3
+  AFRINODE_BYO_MRT3_URL: ""
 
 jobs:
   check-render-backend:
@@ -75,12 +87,14 @@ jobs:
             .cache/sf2
           key: sf2-cache-v1
 
-      - name: Resolve build-time endpoint and RAW1 defaults
+      - name: Resolve build-time endpoint, RAW1, and engine adapter defaults
         run: |
           set -euo pipefail
           URL="${{ inputs.server_url }}"
           TOK="${{ inputs.access_token }}"
           RAW_AUDIO="${{ inputs.send_raw_audio }}"
+          MODE="${{ inputs.engine_mode }}"
+          BYO_URL="${{ inputs.byo_mrt3_url }}"
           if [ -n "$URL" ]; then
             echo "AFRINODE_SERVER_URL=$URL" >> "$GITHUB_ENV"
           fi
@@ -93,8 +107,14 @@ jobs:
               *) echo "AFRINODE_SEND_RAW_AUDIO=true" >> "$GITHUB_ENV" ;;
             esac
           fi
+          if [ -n "$MODE" ]; then
+            echo "AFRINODE_ENGINE_MODE=$MODE" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$BYO_URL" ]; then
+            echo "AFRINODE_BYO_MRT3_URL=$BYO_URL" >> "$GITHUB_ENV"
+          fi
 
-      - name: Write full application sources, server, and baseline docs
+      - name: Write full application sources, server, session/metering layer, and baseline docs
         run: |
           set -euo pipefail
           rm -rf Source assets server android_bridge
@@ -104,6 +124,7 @@ jobs:
           fastapi>=0.115.0
           uvicorn[standard]>=0.30.0
           numpy>=1.26.0
+          pydantic>=2.7.0
           EOF
 
           cat > server/app.py <<'EOF'
@@ -112,12 +133,15 @@ jobs:
           import os
           import struct
           import time
+          import uuid
+          from enum import Enum
           from pathlib import Path
           from typing import Any, Dict, List, Optional
 
           import numpy as np
-          from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+          from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
           from fastapi.responses import JSONResponse
+          from pydantic import BaseModel
 
           APP_TOKEN = os.getenv("AFRINODE_ACCESS_TOKEN", "ai-live-band-2024")
           PATTERNS_PATH = Path(os.getenv("LIVE_PATTERNS_JSON", "learned_live_patterns.json"))
@@ -134,6 +158,51 @@ jobs:
               "Rock": {"drums": 0, "bass": 34, "piano": 1, "epiano": 4, "ac_guitar": 25, "el_guitar": 29, "organ": 18, "strings": 48, "pad": 91, "lead": 30, "perc": 47},
               "Slow Worship": {"drums": 0, "bass": 32, "piano": 0, "epiano": 5, "ac_guitar": 24, "el_guitar": 27, "organ": 19, "strings": 48, "pad": 91, "lead": 73, "perc": 47},
           }
+
+          class SessionState(str, Enum):
+              IDLE = "IDLE"
+              AUTHED = "AUTHED"
+              STREAMING = "STREAMING"
+              PAUSED_ON_DROP = "PAUSED_ON_DROP"
+              SETTLED = "SETTLED"
+
+          class SessionRecord(BaseModel):
+              session_id: str
+              user_id: str
+              engine_mode: str = "byo_mrt3"
+              worker_url: Optional[str] = None
+              state: SessionState = SessionState.IDLE
+              remaining_seconds: int = 3600
+              billed_seconds: int = 0
+              active_started_at: Optional[float] = None
+              last_heartbeat_at: Optional[float] = None
+              created_at: float
+
+          class AuthRequest(BaseModel):
+              user_id: str = "demo_user"
+              engine_mode: str = "byo_mrt3"
+              worker_url: Optional[str] = None
+
+          class AuthResponse(BaseModel):
+              session_id: str
+              state: SessionState
+              remaining_seconds: int
+              engine_mode: str
+              worker_url: Optional[str] = None
+
+          USERS_BALANCE_SEC: Dict[str, int] = {"demo_user": 3600}
+          SESSIONS: Dict[str, SessionRecord] = {}
+
+          def _accrue_active_time(rec: SessionRecord, now: float) -> None:
+              if rec.state == SessionState.STREAMING and rec.active_started_at is not None:
+                  elapsed = int(max(0.0, now - rec.active_started_at))
+                  if rec.engine_mode == "paid_relay":
+                      charge = min(elapsed, rec.remaining_seconds)
+                      rec.billed_seconds += charge
+                      rec.remaining_seconds -= charge
+                  else:
+                      rec.billed_seconds += elapsed
+                  rec.active_started_at = now
 
           class PatternMemory:
               def __init__(self, path: Path) -> None:
@@ -173,7 +242,7 @@ jobs:
                       self.records = self.records[-5000:]
 
           memory = PatternMemory(PATTERNS_PATH)
-          app = FastAPI(title="AFRINODE Live Band Backend", version="1.0.2")
+          app = FastAPI(title="AFRINODE Live Band Backend", version="1.1.0")
 
           def parse_root_pc(chord: str, fallback: int = 0) -> int:
               c = (chord or "").strip()
@@ -264,7 +333,55 @@ jobs:
 
           @app.get("/health")
           async def health() -> JSONResponse:
-              return JSONResponse({"ok": True, "patterns_loaded": len(memory.records), "ts": time.time()})
+              return JSONResponse({
+                  "ok": True,
+                  "patterns_loaded": len(memory.records),
+                  "active_sessions": len(SESSIONS),
+                  "ts": time.time(),
+              })
+
+          @app.post("/session/auth", response_model=AuthResponse)
+          async def auth_session(req: AuthRequest) -> AuthResponse:
+              balance = USERS_BALANCE_SEC.get(req.user_id, 3600)
+              if req.engine_mode == "paid_relay" and balance <= 0:
+                  raise HTTPException(status_code=402, detail="Insufficient minutes")
+              sid = str(uuid.uuid4())
+              now = time.time()
+              rec = SessionRecord(
+                  session_id=sid,
+                  user_id=req.user_id,
+                  engine_mode=req.engine_mode,
+                  worker_url=req.worker_url,
+                  state=SessionState.AUTHED,
+                  remaining_seconds=balance,
+                  created_at=now,
+              )
+              SESSIONS[sid] = rec
+              return AuthResponse(
+                  session_id=sid,
+                  state=rec.state,
+                  remaining_seconds=rec.remaining_seconds,
+                  engine_mode=rec.engine_mode,
+                  worker_url=rec.worker_url,
+              )
+
+          @app.post("/session/{session_id}/settle")
+          async def settle_session(session_id: str) -> JSONResponse:
+              rec = SESSIONS.get(session_id)
+              if not rec:
+                  raise HTTPException(status_code=404, detail="Session not found")
+              now = time.time()
+              _accrue_active_time(rec, now)
+              rec.state = SessionState.SETTLED
+              rec.active_started_at = None
+              if rec.engine_mode == "paid_relay":
+                  USERS_BALANCE_SEC[rec.user_id] = max(0, rec.remaining_seconds)
+              return JSONResponse({
+                  "session_id": rec.session_id,
+                  "state": rec.state,
+                  "billed_seconds": rec.billed_seconds,
+                  "remaining_seconds": rec.remaining_seconds,
+              })
 
           @app.websocket("/ws/session")
           async def ws_session(ws: WebSocket) -> None:
@@ -273,6 +390,23 @@ jobs:
                   await ws.close(code=4401, reason="unauthorized")
                   return
               await ws.accept()
+              session_id = ws.query_params.get("session_id") or str(uuid.uuid4())
+              user_id = ws.query_params.get("user_id") or "demo_user"
+              engine_mode = ws.query_params.get("engine_mode") or "byo_mrt3"
+              worker_url = ws.query_params.get("worker_url") or None
+              rec = SESSIONS.get(session_id)
+              if not rec:
+                  now = time.time()
+                  rec = SessionRecord(
+                      session_id=session_id,
+                      user_id=user_id,
+                      engine_mode=engine_mode,
+                      worker_url=worker_url,
+                      state=SessionState.AUTHED,
+                      remaining_seconds=USERS_BALANCE_SEC.get(user_id, 3600),
+                      created_at=now,
+                  )
+                  SESSIONS[session_id] = rec
               latest_state: Dict[str, Any] = {"bar": 0, "tempo": 120.0, "chord": "C", "section": "verse", "energy": 0.45}
               last_pcm_rms, last_pcm_sr, pcm_chunks = 0.0, 48000, 0
               try:
@@ -280,6 +414,7 @@ jobs:
                       msg = await ws.receive()
                       if msg.get("type") == "websocket.disconnect":
                           break
+                      now = time.time()
                       if msg.get("bytes") is not None:
                           raw = msg["bytes"]
                           if len(raw) >= 16 and raw[:4] == b"RAW1":
@@ -291,14 +426,65 @@ jobs:
                                   pcm_chunks += 1
                                   latest_state["bar"] = max(int(latest_state.get("bar", 0)), int(bar_u32))
                                   latest_state["energy"] = max(float(latest_state.get("energy", 0.0)), min(1.0, last_pcm_rms * 6.0))
+                                  if rec.state != SessionState.STREAMING:
+                                      rec.state = SessionState.STREAMING
+                                      rec.active_started_at = now
                           continue
                       text = msg.get("text")
                       if not text:
                           continue
                       payload = json.loads(text)
-                      if payload.get("type") == "ping":
-                          await ws.send_text(json.dumps({"type": "pong", "server_ts": time.time()}))
+                      ptype = payload.get("type")
+                      action = payload.get("action")
+                      if ptype == "ping" or action == "heartbeat":
+                          _accrue_active_time(rec, now)
+                          rec.last_heartbeat_at = now
+                          if rec.engine_mode == "paid_relay" and rec.remaining_seconds <= 0:
+                              rec.state = SessionState.PAUSED_ON_DROP
+                              rec.active_started_at = None
+                              await ws.send_text(json.dumps({
+                                  "type": "quota_exhausted",
+                                  "state": rec.state,
+                                  "fallback": "local_fallback",
+                                  "remaining_seconds": 0,
+                              }))
+                          else:
+                              await ws.send_text(json.dumps({
+                                  "type": "pong",
+                                  "session_id": rec.session_id,
+                                  "state": rec.state,
+                                  "remaining_seconds": rec.remaining_seconds,
+                                  "billed_seconds": rec.billed_seconds,
+                                  "server_ts": now,
+                              }))
                           continue
+                      if action == "start_stream":
+                          rec.state = SessionState.STREAMING
+                          rec.active_started_at = now
+                          rec.last_heartbeat_at = now
+                          continue
+                      if action == "pause":
+                          _accrue_active_time(rec, now)
+                          rec.state = SessionState.PAUSED_ON_DROP
+                          rec.active_started_at = None
+                          continue
+                      if action == "settle":
+                          _accrue_active_time(rec, now)
+                          rec.state = SessionState.SETTLED
+                          rec.active_started_at = None
+                          if rec.engine_mode == "paid_relay":
+                              USERS_BALANCE_SEC[rec.user_id] = max(0, rec.remaining_seconds)
+                          await ws.send_text(json.dumps({
+                              "type": "settled",
+                              "session_id": rec.session_id,
+                              "state": rec.state,
+                              "billed_seconds": rec.billed_seconds,
+                              "remaining_seconds": rec.remaining_seconds,
+                          }))
+                          break
+                      if rec.state != SessionState.STREAMING:
+                          rec.state = SessionState.STREAMING
+                          rec.active_started_at = now
                       latest_state.update(payload)
                       cue = payload.get("cue") if payload.get("type") == "cue" else None
                       root_pc = parse_root_pc(str(latest_state.get("chord", "C")), int(latest_state.get("keyTonic", 0)))
@@ -311,26 +497,202 @@ jobs:
                           min(1.0, float(pcm_chunks % 10) / 10.0),
                       )
                       plan = build_plan(latest_state, cue=cue)
+                      plan["session_id"] = rec.session_id
+                      plan["session_state"] = rec.state
+                      plan["remaining_seconds"] = rec.remaining_seconds
                       plan["telemetry"] = {"pcm_chunks": pcm_chunks, "pcm_rms": round(last_pcm_rms, 4), "sample_rate": last_pcm_sr}
                       await ws.send_text(json.dumps(plan))
                       await asyncio.sleep(0)
               except WebSocketDisconnect:
                   pass
+              finally:
+                  _accrue_active_time(rec, time.time())
+                  if rec.state != SessionState.SETTLED:
+                      rec.state = SessionState.PAUSED_ON_DROP
+                      rec.active_started_at = None
           EOF
 
           cat > AFRINODE_FULL_BAND_BASELINE.md <<'EOF'
           # AFRINODE AI Live Band — Baseline Audit
-          - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth.
+          - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth, LiveBandSessionController.
           - Transport (Arranger): OkHttp WSS bridge on Android (system TLS), ixwebsocket on desktop/Linux.
+          - Engine Routing: BYO MRT3 (external A2A), Paid Cloud Relay (metered), Local Fallback (SoundFontSynth + LOC).
           EOF
 
           cat > AFRINODE_DEVELOPMENT_ROADMAP.md <<'EOF'
           # AFRINODE AI Live Band — Development Roadmap
-          - M1..M5 completed. Self-contained FastAPI/Uvicorn backend included under server/.
+          - M1..M6 completed. Swappable engine adapter + session/metering state machine wired in server/app.py and LiveBandSessionController.h.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_PROGRESS.json <<'EOF'
-          {"project":"AFRINODE AI Live Band","version":"1.0.2","status":"ready"}
+          {"project":"AFRINODE AI Live Band","version":"1.1.0","status":"ready"}
+          EOF
+
+          cat > Source/LiveBandSessionController.h <<'EOF'
+          #pragma once
+          #include <JuceHeader.h>
+          #include <atomic>
+          #include <functional>
+
+          enum class EngineMode
+          {
+              ByoMrt3,
+              PaidCloudRelay,
+              LocalFallback
+          };
+
+          enum class SessionState
+          {
+              Idle,
+              Authed,
+              Streaming,
+              PausedOnDrop,
+              Settled
+          };
+
+          struct EngineAdapter
+          {
+              virtual ~EngineAdapter() = default;
+              virtual bool connect(const juce::String& endpoint) = 0;
+              virtual void disconnect() = 0;
+              virtual void pushMicFrame(const float* pcm, int numSamples, double sampleRate) = 0;
+              virtual bool pullAccompanimentFrame(float* outL, float* outR, int numSamples) = 0;
+          };
+
+          class LiveBandSessionController : private juce::Timer
+          {
+          public:
+              std::function<void(SessionState, EngineMode, int remainingSec)> onStatusChanged;
+
+              LiveBandSessionController() { startTimer(1000); }
+              ~LiveBandSessionController() override { stopTimer(); settleSession(); }
+
+              void configure(EngineMode mode,
+                             const juce::String& controlBaseUrl,
+                             const juce::String& userId,
+                             const juce::String& workerUrl = {})
+              {
+                  activeMode = mode;
+                  relayBaseUrl = controlBaseUrl;
+                  currentUserId = userId;
+                  byoWorkerUrl = workerUrl;
+              }
+
+              bool startSession(EngineAdapter* primary, EngineAdapter* fallback)
+              {
+                  primaryEngine = primary;
+                  fallbackEngine = fallback;
+                  backoffSeconds = 1;
+                  retryCountdown = 0;
+                  usingFallback.store(false);
+                  state.store(SessionState::Authed);
+                  notify();
+
+                  if (activeMode == EngineMode::LocalFallback || primaryEngine == nullptr)
+                  {
+                      switchToFallback();
+                      return true;
+                  }
+
+                  const auto targetUrl = (activeMode == EngineMode::ByoMrt3) ? byoWorkerUrl : relayBaseUrl;
+                  if (targetUrl.isEmpty() || !primaryEngine->connect(targetUrl))
+                  {
+                      handleNetworkDrop();
+                      return false;
+                  }
+
+                  state.store(SessionState::Streaming);
+                  notify();
+                  return true;
+              }
+
+              void handleNetworkDrop()
+              {
+                  if (state.load() == SessionState::Settled)
+                      return;
+                  state.store(SessionState::PausedOnDrop);
+                  switchToFallback();
+                  retryCountdown = backoffSeconds;
+                  backoffSeconds = juce::jmin(backoffSeconds * 2, 16);
+                  notify();
+              }
+
+              void settleSession()
+              {
+                  if (primaryEngine != nullptr)
+                      primaryEngine->disconnect();
+                  state.store(SessionState::Settled);
+                  usingFallback.store(true);
+                  notify();
+              }
+
+              void processAudioBlock(const float* micIn, float* outL, float* outR,
+                                     int numSamples, double sampleRate) noexcept
+              {
+                  auto* engine = usingFallback.load() ? fallbackEngine : primaryEngine;
+                  if (engine != nullptr)
+                  {
+                      engine->pushMicFrame(micIn, numSamples, sampleRate);
+                      if (engine->pullAccompanimentFrame(outL, outR, numSamples))
+                          return;
+                  }
+                  juce::FloatVectorOperations::clear(outL, numSamples);
+                  juce::FloatVectorOperations::clear(outR, numSamples);
+              }
+
+              void setRemainingSeconds(int sec) noexcept { remainingSeconds.store(sec); }
+              SessionState getState() const noexcept { return state.load(); }
+              bool isUsingFallback() const noexcept { return usingFallback.load(); }
+
+          private:
+              void timerCallback() override
+              {
+                  if (state.load() == SessionState::PausedOnDrop && primaryEngine != nullptr)
+                  {
+                      if (retryCountdown > 0) { --retryCountdown; return; }
+                      const auto targetUrl = (activeMode == EngineMode::ByoMrt3) ? byoWorkerUrl : relayBaseUrl;
+                      if (targetUrl.isNotEmpty() && primaryEngine->connect(targetUrl))
+                      {
+                          usingFallback.store(false);
+                          backoffSeconds = 1;
+                          state.store(SessionState::Streaming);
+                          notify();
+                      }
+                      else
+                      {
+                          retryCountdown = backoffSeconds;
+                          backoffSeconds = juce::jmin(backoffSeconds * 2, 16);
+                      }
+                  }
+              }
+
+              void switchToFallback()
+              {
+                  usingFallback.store(true);
+                  if (fallbackEngine != nullptr)
+                      fallbackEngine->connect("local://soundfont");
+              }
+
+              void notify()
+              {
+                  if (onStatusChanged)
+                      onStatusChanged(state.load(),
+                                      usingFallback.load() ? EngineMode::LocalFallback : activeMode,
+                                      remainingSeconds.load());
+              }
+
+              EngineMode activeMode = EngineMode::ByoMrt3;
+              juce::String relayBaseUrl = "https://ai-live-d5us.onrender.com";
+              juce::String currentUserId;
+              juce::String byoWorkerUrl;
+              EngineAdapter* primaryEngine = nullptr;
+              EngineAdapter* fallbackEngine = nullptr;
+              std::atomic<SessionState> state { SessionState::Idle };
+              std::atomic<bool> usingFallback { true };
+              std::atomic<int> remainingSeconds { 3600 };
+              int backoffSeconds = 1;
+              int retryCountdown = 0;
+          };
           EOF
 
           cat > android_bridge/java/com/ailive/band/OkHttpWsBridge.kt <<'EOF'
@@ -389,8 +751,7 @@ jobs:
                   return cur
               }
 
-              @JvmStatic
-              fun isReady(): Boolean = true
+              @JvmStatic fun isReady(): Boolean = true
 
               @JvmStatic
               @JvmOverloads
@@ -399,11 +760,8 @@ jobs:
                       val cl = context?.applicationContext?.classLoader ?: OkHttpWsBridge::class.java.classLoader
                       appClassLoader = cl
                       System.loadLibrary("juce_jni")
-                      if (cl != null) {
-                          nativeSetClassLoader(cl)
-                      }
+                      if (cl != null) nativeSetClassLoader(cl)
                       nativeInitBridge()
-                      Log.i(TAG, "OkHttpWsBridge initialized (cl=${cl != null})")
                   } catch (t: Throwable) {
                       Log.e(TAG, "initBridge failed", t)
                   }
@@ -422,7 +780,6 @@ jobs:
                           lastSendMs.set(SystemClock.elapsedRealtime())
                           nativeOnWsOpen()
                       }
-
                       override fun onMessage(webSocket: WebSocket, text: String) {
                           if (webSocket !== socket) return
                           val now = SystemClock.elapsedRealtime()
@@ -430,19 +787,13 @@ jobs:
                           val rtt = if (sent > 0L) (now - sent).coerceAtMost(9999L).toInt() else -1
                           nativeOnWsMessage(text, rtt)
                       }
-
                       override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                           val safeCode = sanitizeCloseCode(code)
                           val safeReason = reason.take(120).ifBlank { "closing" }
                           if (closingGuard.compareAndSet(false, true)) {
-                              try {
-                                  webSocket.close(safeCode, safeReason)
-                              } catch (_: IllegalArgumentException) {
-                                  webSocket.cancel()
-                              }
+                              try { webSocket.close(safeCode, safeReason) } catch (_: IllegalArgumentException) { webSocket.cancel() }
                           }
                       }
-
                       override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                           val safeCode = sanitizeCloseCode(code)
                           val safeReason = reason.ifBlank { "closed" }
@@ -451,7 +802,6 @@ jobs:
                           if (socket === webSocket) socket = null
                           nativeOnWsClosed(safeCode, safeReason)
                       }
-
                       override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                           closingGuard.set(true)
                           running.set(false)
@@ -488,15 +838,8 @@ jobs:
                   socket = null
                   running.set(false)
                   if (!closingGuard.compareAndSet(false, true)) return
-                  if (useCancel) {
-                      ws.cancel()
-                      return
-                  }
-                  try {
-                      ws.close(1000, "client_disconnect")
-                  } catch (_: IllegalArgumentException) {
-                      ws.cancel()
-                  }
+                  if (useCancel) { ws.cancel(); return }
+                  try { ws.close(1000, "client_disconnect") } catch (_: IllegalArgumentException) { ws.cancel() }
               }
 
               @JvmStatic external fun nativeSetClassLoader(classLoader: ClassLoader)
@@ -538,15 +881,12 @@ jobs:
               bool sendText(const std::string& text);
               bool sendBinary(const uint8_t* data, size_t size);
               void disconnect();
-
               void dispatchOpen();
               void dispatchMessage(const std::string& jsonText, int rttMs);
               void dispatchClosed(int code, const std::string& reason);
               void dispatchError(const std::string& reason);
-
           private:
               void resolveMethodsLocked(JNIEnv* env);
-
               JavaVM* jvm = nullptr;
               jobject appClassLoader = nullptr;
               jmethodID midLoadClass = nullptr;
@@ -569,7 +909,6 @@ jobs:
           #define WS_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AiLiveWsBridge", __VA_ARGS__)
 
           namespace ai_live {
-
           namespace {
           std::string jstringToStd(JNIEnv* env, jstring s) {
               if (!env || !s) return {};
@@ -578,54 +917,32 @@ jobs:
               if (chars) env->ReleaseStringUTFChars(s, chars);
               return out;
           }
-
           bool attachEnv(JavaVM* vm, JNIEnv*& env, bool& attached) {
               attached = false;
               if (!vm) return false;
-              if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
-                  return env != nullptr;
-              }
-              if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
-                  env = nullptr;
-                  return false;
-              }
+              if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) return env != nullptr;
+              if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) { env = nullptr; return false; }
               attached = true;
               return env != nullptr;
           }
           } // namespace
 
-          AndroidWsBridge& AndroidWsBridge::instance() {
-              static AndroidWsBridge inst;
-              return inst;
-          }
+          AndroidWsBridge& AndroidWsBridge::instance() { static AndroidWsBridge inst; return inst; }
 
           void AndroidWsBridge::resolveMethodsLocked(JNIEnv* env) {
               if (!env) return;
-
               if (!bridgeClass) {
                   jclass localCls = nullptr;
                   if (appClassLoader && midLoadClass) {
                       jstring name = env->NewStringUTF("com.ailive.band.OkHttpWsBridge");
                       jobject loaded = env->CallObjectMethod(appClassLoader, midLoadClass, name);
                       env->DeleteLocalRef(name);
-                      if (env->ExceptionCheck()) {
-                          env->ExceptionClear();
-                      } else if (loaded) {
-                          localCls = reinterpret_cast<jclass>(loaded);
-                      }
+                      if (env->ExceptionCheck()) env->ExceptionClear();
+                      else if (loaded) localCls = reinterpret_cast<jclass>(loaded);
                   }
-                  if (!localCls) {
-                      localCls = env->FindClass("com/ailive/band/OkHttpWsBridge");
-                      if (!localCls) {
-                          env->ExceptionClear();
-                      }
-                  }
-                  if (localCls) {
-                      bridgeClass = reinterpret_cast<jclass>(env->NewGlobalRef(localCls));
-                      env->DeleteLocalRef(localCls);
-                  }
+                  if (!localCls) { localCls = env->FindClass("com/ailive/band/OkHttpWsBridge"); if (!localCls) env->ExceptionClear(); }
+                  if (localCls) { bridgeClass = reinterpret_cast<jclass>(env->NewGlobalRef(localCls)); env->DeleteLocalRef(localCls); }
               }
-
               if (bridgeClass) {
                   if (!midConnect) midConnect = env->GetStaticMethodID(bridgeClass, "connect", "(Ljava/lang/String;)V");
                   if (!midSendText) midSendText = env->GetStaticMethodID(bridgeClass, "sendText", "(Ljava/lang/String;)Z");
@@ -636,45 +953,27 @@ jobs:
           }
 
           void AndroidWsBridge::init(JavaVM* vm, WsCallbacks cb) {
-              if (vm != nullptr) jvm = vm;
-              if (cb.onOpen || cb.onMessage || cb.onClosed || cb.onError) {
-                  callbacks = std::move(cb);
-              }
+              if (vm) jvm = vm;
+              if (cb.onOpen || cb.onMessage || cb.onClosed || cb.onError) callbacks = std::move(cb);
               if (!jvm) return;
-              JNIEnv* env = nullptr;
-              bool attached = false;
+              JNIEnv* env = nullptr; bool attached = false;
               if (!attachEnv(jvm, env, attached)) return;
               ensureJvmFromEnv(env);
               if (attached) jvm->DetachCurrentThread();
           }
 
-          void AndroidWsBridge::initFromJniEnv(JNIEnv* env, WsCallbacks cb) {
-              callbacks = std::move(cb);
-              ensureJvmFromEnv(env);
-          }
-
-          void AndroidWsBridge::setCallbacks(WsCallbacks cb) {
-              callbacks = std::move(cb);
-          }
+          void AndroidWsBridge::initFromJniEnv(JNIEnv* env, WsCallbacks cb) { callbacks = std::move(cb); ensureJvmFromEnv(env); }
+          void AndroidWsBridge::setCallbacks(WsCallbacks cb) { callbacks = std::move(cb); }
 
           void AndroidWsBridge::setClassLoader(JNIEnv* env, jobject classLoader) {
               if (!env) return;
               JavaVM* vm = nullptr;
-              if (env->GetJavaVM(&vm) == JNI_OK && vm != nullptr && jvm == nullptr) {
-                  jvm = vm;
-              }
-              if (appClassLoader) {
-                  env->DeleteGlobalRef(appClassLoader);
-                  appClassLoader = nullptr;
-                  midLoadClass = nullptr;
-              }
+              if (env->GetJavaVM(&vm) == JNI_OK && vm && !jvm) jvm = vm;
+              if (appClassLoader) { env->DeleteGlobalRef(appClassLoader); appClassLoader = nullptr; midLoadClass = nullptr; }
               if (classLoader) {
                   appClassLoader = env->NewGlobalRef(classLoader);
                   jclass clClass = env->FindClass("java/lang/ClassLoader");
-                  if (clClass) {
-                      midLoadClass = env->GetMethodID(clClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-                      env->DeleteLocalRef(clClass);
-                  }
+                  if (clClass) { midLoadClass = env->GetMethodID(clClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"); env->DeleteLocalRef(clClass); }
                   if (env->ExceptionCheck()) env->ExceptionClear();
               }
               resolveMethodsLocked(env);
@@ -683,9 +982,7 @@ jobs:
           void AndroidWsBridge::ensureJvmFromEnv(JNIEnv* env) {
               if (env) {
                   JavaVM* vm = nullptr;
-                  if (env->GetJavaVM(&vm) == JNI_OK && vm != nullptr && jvm == nullptr) {
-                      jvm = vm;
-                  }
+                  if (env->GetJavaVM(&vm) == JNI_OK && vm && !jvm) jvm = vm;
                   if (!appClassLoader) {
                       jclass bridgeCls = env->FindClass("com/ailive/band/OkHttpWsBridge");
                       if (bridgeCls) {
@@ -695,10 +992,7 @@ jobs:
                           if (cl) {
                               appClassLoader = env->NewGlobalRef(cl);
                               jclass clClass = env->FindClass("java/lang/ClassLoader");
-                              if (clClass) {
-                                  midLoadClass = env->GetMethodID(clClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-                                  env->DeleteLocalRef(clClass);
-                              }
+                              if (clClass) { midLoadClass = env->GetMethodID(clClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"); env->DeleteLocalRef(clClass); }
                               env->DeleteLocalRef(cl);
                           }
                           if (clsClass) env->DeleteLocalRef(clsClass);
@@ -708,62 +1002,35 @@ jobs:
                   }
                   resolveMethodsLocked(env);
               } else if (jvm) {
-                  JNIEnv* attachedEnv = nullptr;
-                  bool attached = false;
-                  if (attachEnv(jvm, attachedEnv, attached)) {
-                      resolveMethodsLocked(attachedEnv);
-                      if (attached) jvm->DetachCurrentThread();
-                  }
+                  JNIEnv* attachedEnv = nullptr; bool attached = false;
+                  if (attachEnv(jvm, attachedEnv, attached)) { resolveMethodsLocked(attachedEnv); if (attached) jvm->DetachCurrentThread(); }
               }
           }
 
-          bool AndroidWsBridge::isBridgeReady() const {
-              return jvm != nullptr && bridgeClass != nullptr && midConnect != nullptr;
-          }
-
+          bool AndroidWsBridge::isBridgeReady() const { return jvm != nullptr && bridgeClass != nullptr && midConnect != nullptr; }
           std::string AndroidWsBridge::diagnostics() const {
-              std::string out = "vm=";
-              out += (jvm ? "ok" : "null");
-              out += ",cl=";
-              out += (appClassLoader ? "ok" : "null");
-              out += ",cls=";
-              out += (bridgeClass ? "ok" : "null");
-              out += ",mid=";
-              out += (midConnect ? "ok" : "null");
-              return out;
+              return std::string("vm=") + (jvm ? "ok" : "null") + ",cl=" + (appClassLoader ? "ok" : "null") +
+                     ",cls=" + (bridgeClass ? "ok" : "null") + ",mid=" + (midConnect ? "ok" : "null");
           }
 
           bool AndroidWsBridge::connect(const std::string& wssUrl) {
               ensureJvmFromEnv(nullptr);
-              JNIEnv* env = nullptr;
-              bool attached = false;
+              JNIEnv* env = nullptr; bool attached = false;
               if (!attachEnv(jvm, env, attached)) return false;
               resolveMethodsLocked(env);
-              if (!bridgeClass || !midConnect) {
-                  WS_LOGE("connect failed: %s", diagnostics().c_str());
-                  if (attached) jvm->DetachCurrentThread();
-                  return false;
-              }
+              if (!bridgeClass || !midConnect) { WS_LOGE("connect failed: %s", diagnostics().c_str()); if (attached) jvm->DetachCurrentThread(); return false; }
               jstring jUrl = env->NewStringUTF(wssUrl.c_str());
               env->CallStaticVoidMethod(bridgeClass, midConnect, jUrl);
               env->DeleteLocalRef(jUrl);
-              if (env->ExceptionCheck()) {
-                  env->ExceptionClear();
-                  if (attached) jvm->DetachCurrentThread();
-                  return false;
-              }
+              if (env->ExceptionCheck()) { env->ExceptionClear(); if (attached) jvm->DetachCurrentThread(); return false; }
               if (attached) jvm->DetachCurrentThread();
               return true;
           }
 
           bool AndroidWsBridge::sendText(const std::string& text) {
-              JNIEnv* env = nullptr;
-              bool attached = false;
+              JNIEnv* env = nullptr; bool attached = false;
               if (!attachEnv(jvm, env, attached)) return false;
-              if (!bridgeClass || !midSendText) {
-                  if (attached) jvm->DetachCurrentThread();
-                  return false;
-              }
+              if (!bridgeClass || !midSendText) { if (attached) jvm->DetachCurrentThread(); return false; }
               jstring jText = env->NewStringUTF(text.c_str());
               jboolean ok = env->CallStaticBooleanMethod(bridgeClass, midSendText, jText);
               env->DeleteLocalRef(jText);
@@ -772,13 +1039,9 @@ jobs:
           }
 
           bool AndroidWsBridge::sendBinary(const uint8_t* data, size_t size) {
-              JNIEnv* env = nullptr;
-              bool attached = false;
+              JNIEnv* env = nullptr; bool attached = false;
               if (!attachEnv(jvm, env, attached)) return false;
-              if (!bridgeClass || !midSendBinary || !data || size == 0) {
-                  if (attached) jvm->DetachCurrentThread();
-                  return false;
-              }
+              if (!bridgeClass || !midSendBinary || !data || size == 0) { if (attached) jvm->DetachCurrentThread(); return false; }
               jbyteArray arr = env->NewByteArray((jsize)size);
               env->SetByteArrayRegion(arr, 0, (jsize)size, reinterpret_cast<const jbyte*>(data));
               jboolean ok = env->CallStaticBooleanMethod(bridgeClass, midSendBinary, arr);
@@ -788,13 +1051,9 @@ jobs:
           }
 
           void AndroidWsBridge::disconnect() {
-              JNIEnv* env = nullptr;
-              bool attached = false;
+              JNIEnv* env = nullptr; bool attached = false;
               if (!attachEnv(jvm, env, attached)) return;
-              if (!bridgeClass || !midDisconnect) {
-                  if (attached) jvm->DetachCurrentThread();
-                  return;
-              }
+              if (!bridgeClass || !midDisconnect) { if (attached) jvm->DetachCurrentThread(); return; }
               env->CallStaticVoidMethod(bridgeClass, midDisconnect);
               if (attached) jvm->DetachCurrentThread();
           }
@@ -810,7 +1069,6 @@ jobs:
           } // namespace ai_live
 
           extern "C" {
-
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeSetClassLoader(JNIEnv*, jclass, jobject);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeInitBridge(JNIEnv*, jclass);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv*, jclass);
@@ -818,42 +1076,28 @@ jobs:
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsClosed(JNIEnv*, jclass, jint, jstring);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsError(JNIEnv*, jclass, jstring);
 
-          JNIEXPORT void JNICALL
-          Java_com_ailive_band_OkHttpWsBridge_nativeSetClassLoader(JNIEnv* env, jclass, jobject classLoader) {
+          JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeSetClassLoader(JNIEnv* env, jclass, jobject classLoader) {
               ai_live::AndroidWsBridge::instance().setClassLoader(env, classLoader);
-              WS_LOGI("nativeSetClassLoader: %s", ai_live::AndroidWsBridge::instance().diagnostics().c_str());
           }
-
-          JNIEXPORT void JNICALL
-          Java_com_ailive_band_OkHttpWsBridge_nativeInitBridge(JNIEnv* env, jclass) {
+          JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeInitBridge(JNIEnv* env, jclass) {
               ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(env);
-              WS_LOGI("nativeInitBridge: %s", ai_live::AndroidWsBridge::instance().diagnostics().c_str());
           }
-
-          JNIEXPORT void JNICALL
-          Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv* env, jclass) {
+          JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv* env, jclass) {
               ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(env);
               ai_live::AndroidWsBridge::instance().dispatchOpen();
           }
-
-          JNIEXPORT void JNICALL
-          Java_com_ailive_band_OkHttpWsBridge_nativeOnWsMessage(JNIEnv* env, jclass, jstring jsonText, jint rttMs) {
+          JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsMessage(JNIEnv* env, jclass, jstring jsonText, jint rttMs) {
               ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(env);
               ai_live::AndroidWsBridge::instance().dispatchMessage(ai_live::jstringToStd(env, jsonText), rttMs);
           }
-
-          JNIEXPORT void JNICALL
-          Java_com_ailive_band_OkHttpWsBridge_nativeOnWsClosed(JNIEnv* env, jclass, jint code, jstring reason) {
+          JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsClosed(JNIEnv* env, jclass, jint code, jstring reason) {
               ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(env);
               ai_live::AndroidWsBridge::instance().dispatchClosed(code, ai_live::jstringToStd(env, reason));
           }
-
-          JNIEXPORT void JNICALL
-          Java_com_ailive_band_OkHttpWsBridge_nativeOnWsError(JNIEnv* env, jclass, jstring reason) {
+          JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsError(JNIEnv* env, jclass, jstring reason) {
               ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(env);
               ai_live::AndroidWsBridge::instance().dispatchError(ai_live::jstringToStd(env, reason));
           }
-
           }
           EOF
 
@@ -889,6 +1133,34 @@ jobs:
                   return juce::String(AFRINODE_BUILD_TOKEN).trim();
                  #else
                   return juce::String("ai-live-band-2024");
+                 #endif
+              }
+
+              static juce::String engineMode() {
+                  if (const char* envMode = std::getenv("AFRINODE_ENGINE_MODE")) {
+                      juce::String m = juce::String::fromUTF8(envMode).trim();
+                      if (m.isNotEmpty()) return m;
+                  }
+                  juce::String stored = load().getValue("engineMode", "").trim();
+                  if (stored.isNotEmpty()) return stored;
+                 #ifdef AFRINODE_DEFAULT_ENGINE_MODE
+                  return juce::String(AFRINODE_DEFAULT_ENGINE_MODE).trim();
+                 #else
+                  return juce::String("byo_mrt3");
+                 #endif
+              }
+
+              static juce::String byoMrt3Url() {
+                  if (const char* envUrl = std::getenv("AFRINODE_BYO_MRT3_URL")) {
+                      juce::String u = juce::String::fromUTF8(envUrl).trim();
+                      if (u.isNotEmpty()) return u;
+                  }
+                  juce::String stored = load().getValue("byoMrt3Url", "").trim();
+                  if (stored.isNotEmpty()) return stored;
+                 #ifdef AFRINODE_DEFAULT_BYO_MRT3_URL
+                  return juce::String(AFRINODE_DEFAULT_BYO_MRT3_URL).trim();
+                 #else
+                  return juce::String("");
                  #endif
               }
 
@@ -950,13 +1222,9 @@ jobs:
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
-              const juce::String getApplicationVersion() override { return "1.0.2"; }
+              const juce::String getApplicationVersion() override { return "1.1.0"; }
               bool moreThanOneInstanceAllowed() override { return true; }
-
-              void initialise(const juce::String&) override {
-                  mainWindow = std::make_unique<MainWindow>(getApplicationName());
-              }
-
+              void initialise(const juce::String&) override { mainWindow = std::make_unique<MainWindow>(getApplicationName()); }
               void shutdown() override { mainWindow = nullptr; }
               void systemRequestedQuit() override { quit(); }
               void anotherInstanceStarted(const juce::String&) override {}
@@ -975,17 +1243,12 @@ jobs:
                      #endif
                       setVisible(true);
                   }
-
                   void resized() override {
                       juce::DocumentWindow::resized();
                       if (auto* c = getContentComponent()) c->setBounds(getLocalBounds());
                   }
-
-                  void closeButtonPressed() override {
-                      juce::JUCEApplication::getInstance()->systemRequestedQuit();
-                  }
+                  void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
               };
-
           private:
               std::unique_ptr<MainWindow> mainWindow;
           };
@@ -1002,16 +1265,8 @@ jobs:
 
           class PitchDetector : private juce::Thread {
           public:
-              struct Frame {
-                  float frequency = 0.0f;
-                  float confidence = 0.0f;
-                  float rms = 0.0f;
-                  int midi = -1;
-                  bool voiced = false;
-              };
-
-              PitchDetector();
-              ~PitchDetector() override;
+              struct Frame { float frequency = 0.0f; float confidence = 0.0f; float rms = 0.0f; int midi = -1; bool voiced = false; };
+              PitchDetector(); ~PitchDetector() override;
               void prepare(double sampleRate);
               void feed(const float* samples, int numSamples);
               void setVoicedThreshold(float rmsThreshold);
@@ -1019,28 +1274,21 @@ jobs:
               static juce::String freqToNote(float freq);
               static int freqToMidi(float freq);
               static float midiToFreq(int midi);
-
           private:
               void run() override;
-              static constexpr int64_t kRingSize = 16384;
-              static constexpr int64_t kWindow   = 1024;
-              static constexpr int64_t kHop      = 256;
+              static constexpr int64_t kRingSize = 16384, kWindow = 1024, kHop = 256;
               std::array<float, (size_t)kRingSize> ring{};
-              std::atomic<int64_t> writePos { 0 };
-              std::atomic<int64_t> lastAnalyzed { 0 };
-              std::atomic<float>   voicedThreshold { 0.015f };
-              double inputSr = 44100.0;
+              std::atomic<int64_t> writePos { 0 }, lastAnalyzed { 0 };
+              std::atomic<float> voicedThreshold { 0.015f };
+              double inputSr = 44100.0, analysisSr = 14700.0;
               int decimFactor = 3;
-              double analysisSr = 14700.0;
               std::atomic<float> outFreq { 0.0f }, outConf { 0.0f }, outRms { 0.0f };
               std::atomic<int> outMidi { -1 };
               std::atomic<bool> outVoiced { false };
               std::array<float, (size_t)kWindow> buf{};
               std::array<float, (size_t)(kWindow / 2)> yin{}, cmnd{};
-              std::array<float, 8> pitchHist{};
-              int pitchHistCount = 0;
-              std::array<int, 8> midiHist{};
-              int midiHistCount = 0;
+              std::array<float, 8> pitchHist{}; int pitchHistCount = 0;
+              std::array<int, 8> midiHist{}; int midiHistCount = 0;
           };
           EOF
 
@@ -1063,9 +1311,7 @@ jobs:
               const int count = std::min(n, 8);
               int best = -1, bestC = 0;
               for (int i = 0; i < count; ++i) {
-                  int c = vals[(size_t)i];
-                  if (c < 0) continue;
-                  int cnt = 0;
+                  int c = vals[(size_t)i]; if (c < 0) continue; int cnt = 0;
                   for (int j = 0; j < count; ++j) if (vals[(size_t)j] == c) ++cnt;
                   if (cnt > bestC) { bestC = cnt; best = c; }
               }
@@ -1074,68 +1320,42 @@ jobs:
           } // namespace
 
           PitchDetector::PitchDetector() : juce::Thread("PitchDetectorThread") {
-              ring.fill(0.0f); buf.fill(0.0f); yin.fill(0.0f); cmnd.fill(0.0f);
-              pitchHist.fill(0.0f); midiHist.fill(-1);
+              ring.fill(0.0f); buf.fill(0.0f); yin.fill(0.0f); cmnd.fill(0.0f); pitchHist.fill(0.0f); midiHist.fill(-1);
           }
           PitchDetector::~PitchDetector() { stopThread(2000); }
-
           void PitchDetector::prepare(double sampleRate) {
               stopThread(2000);
               inputSr = (sampleRate > 1000.0) ? sampleRate : 44100.0;
               decimFactor = std::max(1, (int)std::llround(inputSr / 14700.0));
               analysisSr = inputSr / (double)decimFactor;
-              ring.fill(0.0f);
-              writePos.store(0, std::memory_order_release);
-              lastAnalyzed.store(0, std::memory_order_release);
-              pitchHistCount = 0; midiHistCount = 0;
-              outVoiced.store(false, std::memory_order_release);
+              ring.fill(0.0f); writePos.store(0); lastAnalyzed.store(0); pitchHistCount = 0; midiHistCount = 0; outVoiced.store(false);
               startThread(juce::Thread::Priority::normal);
           }
-
           void PitchDetector::feed(const float* samples, int numSamples) {
               if (!samples || numSamples <= 0) return;
               int64_t pos = writePos.load(std::memory_order_relaxed);
               for (int i = 0; i < numSamples; i += decimFactor) {
                   float acc = 0.0f; int cnt = 0;
                   for (int k = 0; k < decimFactor && (i + k) < numSamples; ++k) { acc += samples[i + k]; ++cnt; }
-                  ring[(size_t)(pos % kRingSize)] = cnt > 0 ? acc / (float)cnt : 0.0f;
-                  ++pos;
+                  ring[(size_t)(pos % kRingSize)] = cnt > 0 ? acc / (float)cnt : 0.0f; ++pos;
               }
-              writePos.store(pos, std::memory_order_release);
-              notify();
+              writePos.store(pos, std::memory_order_release); notify();
           }
-
-          void PitchDetector::setVoicedThreshold(float rmsThreshold) {
-              voicedThreshold.store(std::max(0.0001f, rmsThreshold), std::memory_order_relaxed);
-          }
-
+          void PitchDetector::setVoicedThreshold(float rmsThreshold) { voicedThreshold.store(std::max(0.0001f, rmsThreshold)); }
           PitchDetector::Frame PitchDetector::latestFrame() const {
-              Frame f;
-              f.voiced = outVoiced.load(std::memory_order_acquire);
-              f.frequency = outFreq.load(std::memory_order_relaxed);
-              f.confidence = outConf.load(std::memory_order_relaxed);
-              f.rms = outRms.load(std::memory_order_relaxed);
-              f.midi = outMidi.load(std::memory_order_relaxed);
-              return f;
+              Frame f; f.voiced = outVoiced.load(); f.frequency = outFreq.load(); f.confidence = outConf.load(); f.rms = outRms.load(); f.midi = outMidi.load(); return f;
           }
-
           juce::String PitchDetector::freqToNote(float freq) {
               if (freq <= 20.0f || !std::isfinite(freq)) return "-";
-              int m = freqToMidi(freq);
-              if (m < 0 || m > 127) return "-";
+              int m = freqToMidi(freq); if (m < 0 || m > 127) return "-";
               return juce::String(kNoteNames[m % 12]) + juce::String((m / 12) - 1);
           }
-
           int PitchDetector::freqToMidi(float freq) {
               if (freq <= 1.0f || !std::isfinite(freq)) return -1;
               int m = (int)std::llround(69.0 + 12.0 * std::log2((double)freq / 440.0));
               return (m >= 0 && m <= 127) ? m : -1;
           }
-
-          float PitchDetector::midiToFreq(int midi) {
-              return (midi < 0 || midi > 127) ? 0.0f : (float)(440.0 * std::pow(2.0, ((double)midi - 69.0) / 12.0));
-          }
-
+          float PitchDetector::midiToFreq(int midi) { return (midi < 0 || midi > 127) ? 0.0f : (float)(440.0 * std::pow(2.0, ((double)midi - 69.0) / 12.0)); }
           void PitchDetector::run() {
               constexpr int64_t halfWin = kWindow / 2;
               while (!threadShouldExit()) {
@@ -1145,34 +1365,19 @@ jobs:
                   bool did = false;
                   while (!threadShouldExit() && (latestWrite - analyzed) >= kHop && latestWrite >= kWindow) {
                       double sumSq = 0.0;
-                      for (int64_t i = 0; i < kWindow; ++i) {
-                          float v = ring[(size_t)((analyzed + i) % kRingSize)];
-                          buf[(size_t)i] = v;
-                          sumSq += (double)v * v;
-                      }
+                      for (int64_t i = 0; i < kWindow; ++i) { float v = ring[(size_t)((analyzed + i) % kRingSize)]; buf[(size_t)i] = v; sumSq += (double)v * v; }
                       float rms = (float)std::sqrt(sumSq / (double)kWindow);
-                      if (rms < voicedThreshold.load(std::memory_order_relaxed)) {
-                          pitchHistCount = 0; midiHistCount = 0;
-                          outFreq.store(0.0f); outConf.store(0.0f); outRms.store(rms); outMidi.store(-1);
-                          outVoiced.store(false, std::memory_order_release);
+                      if (rms < voicedThreshold.load()) {
+                          pitchHistCount = 0; midiHistCount = 0; outFreq.store(0.0f); outConf.store(0.0f); outRms.store(rms); outMidi.store(-1); outVoiced.store(false);
                       } else {
                           int minTau = std::max(2, (int)std::floor(analysisSr / 1400.0));
                           int maxTau = std::min((int)halfWin - 1, (int)std::ceil(analysisSr / 65.0));
-                          double runSum = 0.0;
-                          int bestTau = -1; float bestCmnd = 1.0f;
-                          cmnd[0] = 1.0f;
+                          double runSum = 0.0; int bestTau = -1; float bestCmnd = 1.0f; cmnd[0] = 1.0f;
                           for (int tau = 1; tau < (int)halfWin; ++tau) {
                               double d = 0.0;
-                              for (int64_t j = 0; j < halfWin; ++j) {
-                                  double delta = (double)buf[(size_t)j] - (double)buf[(size_t)(j + tau)];
-                                  d += delta * delta;
-                              }
-                              runSum += d;
-                              cmnd[(size_t)tau] = runSum > 1e-12 ? (float)(d * tau / runSum) : 1.0f;
-                              if (tau >= minTau && tau <= maxTau && cmnd[(size_t)tau] < bestCmnd) {
-                                  bestCmnd = cmnd[(size_t)tau];
-                                  if (bestTau < 0 && bestCmnd < 0.16f) bestTau = tau;
-                              }
+                              for (int64_t j = 0; j < halfWin; ++j) { double delta = (double)buf[(size_t)j] - (double)buf[(size_t)(j + tau)]; d += delta * delta; }
+                              runSum += d; cmnd[(size_t)tau] = runSum > 1e-12 ? (float)(d * tau / runSum) : 1.0f;
+                              if (tau >= minTau && tau <= maxTau && cmnd[(size_t)tau] < bestCmnd) { bestCmnd = cmnd[(size_t)tau]; if (bestTau < 0 && bestCmnd < 0.16f) bestTau = tau; }
                           }
                           if (bestTau > 0 && bestCmnd < 0.45f) {
                               float rawFreq = (float)(analysisSr / (double)bestTau);
@@ -1183,19 +1388,11 @@ jobs:
                                   if (midiHistCount < 8) midiHist[(size_t)midiHistCount++] = rawMidi;
                                   else { for (int k = 0; k < 7; ++k) midiHist[(size_t)k] = midiHist[(size_t)(k + 1)]; midiHist[7] = rawMidi; }
                                   int sm = modeMidiOf(midiHist, midiHistCount);
-                                  outFreq.store(midiToFreq(sm));
-                                  outConf.store(juce::jlimit(0.0f, 1.0f, 1.0f - bestCmnd));
-                                  outRms.store(rms);
-                                  outMidi.store(sm);
-                                  outVoiced.store(true, std::memory_order_release);
+                                  outFreq.store(midiToFreq(sm)); outConf.store(juce::jlimit(0.0f, 1.0f, 1.0f - bestCmnd)); outRms.store(rms); outMidi.store(sm); outVoiced.store(true);
                               }
-                          } else {
-                              outVoiced.store(false, std::memory_order_release);
-                          }
+                          } else { outVoiced.store(false); }
                       }
-                      analyzed += kHop;
-                      lastAnalyzed.store(analyzed, std::memory_order_release);
-                      did = true;
+                      analyzed += kHop; lastAnalyzed.store(analyzed); did = true;
                   }
                   if (!did) wait(10);
               }
@@ -1209,22 +1406,13 @@ jobs:
           #include <atomic>
           #include <vector>
 
-          struct NoteEventRecord {
-              double bar = 0, beat = 0;
-              int midi = 0;
-              float velocity = 0.8f;
-              double durationBeats = 0.5;
-              float confidence = 0.0f;
-              double onsetTimeSec = 0.0;
-          };
-
+          struct NoteEventRecord { double bar = 0, beat = 0; int midi = 0; float velocity = 0.8f; double durationBeats = 0.5; float confidence = 0.0f; double onsetTimeSec = 0.0; };
           class NoteTracker {
           public:
               void resetAudioClock() { audioTimeSec = 0.0; }
               void processBlockFrames(const PitchDetector::Frame& f, double beat, int bar, int numSamples, double sampleRate);
               std::vector<NoteEventRecord> drainEvents();
               bool drainPhraseEnd();
-
           private:
               void finishCurrentNote(double beat);
               double audioTimeSec = 0.0;
@@ -1247,46 +1435,34 @@ jobs:
           void NoteTracker::finishCurrentNote(double beat) {
               if (!inNote || currentMidi < 0) { inNote = false; currentMidi = -1; return; }
               NoteEventRecord rec { noteStartBar, noteStartBeat, currentMidi, currentVelocity, std::max(0.06, beat - noteStartBeat), currentConfidence, noteStartAudioTimeSec };
-              int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
-              fifo.prepareToWrite(1, s1, n1, s2, n2);
+              int s1 = 0, n1 = 0, s2 = 0, n2 = 0; fifo.prepareToWrite(1, s1, n1, s2, n2);
               if (n1 > 0) { queue[s1] = rec; fifo.finishedWrite(1); }
               inNote = false; currentMidi = -1;
           }
-
           void NoteTracker::processBlockFrames(const PitchDetector::Frame& f, double beat, int bar, int numSamples, double sampleRate) {
               audioTimeSec += (numSamples > 0 && sampleRate > 100.0) ? ((double)numSamples / sampleRate) : 0.0;
               if (f.voiced && f.midi >= 0 && f.midi <= 127) {
                   everSang = true; inSilence = false; phraseEndFired = false;
-                  if (!inNote) {
+                  if (!inNote || std::abs(f.midi - currentMidi) > 1) {
+                      if (inNote) finishCurrentNote(beat);
                       inNote = true; currentMidi = f.midi; noteStartBeat = beat; noteStartBar = (double)bar;
-                      noteStartAudioTimeSec = audioTimeSec; currentVelocity = std::min(1.0f, std::max(0.15f, f.rms * 6.0f));
-                      currentConfidence = f.confidence;
-                  } else if (std::abs(f.midi - currentMidi) > 1) {
-                      finishCurrentNote(beat);
-                      inNote = true; currentMidi = f.midi; noteStartBeat = beat; noteStartBar = (double)bar;
-                      noteStartAudioTimeSec = audioTimeSec; currentVelocity = std::min(1.0f, std::max(0.15f, f.rms * 6.0f));
-                      currentConfidence = f.confidence;
+                      noteStartAudioTimeSec = audioTimeSec; currentVelocity = std::min(1.0f, std::max(0.15f, f.rms * 6.0f)); currentConfidence = f.confidence;
                   }
               } else {
                   if (inNote) finishCurrentNote(beat);
                   if (!inSilence) { inSilence = true; silenceStartBeat = beat; }
-                  else if (everSang && !phraseEndFired && (beat - silenceStartBeat) >= 0.60) {
-                      phraseEndFired = true; phraseEndPending.store(true, std::memory_order_release);
-                  }
+                  else if (everSang && !phraseEndFired && (beat - silenceStartBeat) >= 0.60) { phraseEndFired = true; phraseEndPending.store(true); }
               }
           }
-
           std::vector<NoteEventRecord> NoteTracker::drainEvents() {
-              std::vector<NoteEventRecord> out;
-              int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
+              std::vector<NoteEventRecord> out; int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
               fifo.prepareToRead(fifo.getNumReady(), s1, n1, s2, n2);
               for (int i = 0; i < n1; ++i) out.push_back(queue[s1 + i]);
               for (int i = 0; i < n2; ++i) out.push_back(queue[s2 + i]);
               if (n1 + n2 > 0) fifo.finishedRead(n1 + n2);
               return out;
           }
-
-          bool NoteTracker::drainPhraseEnd() { return phraseEndPending.exchange(false, std::memory_order_acq_rel); }
+          bool NoteTracker::drainPhraseEnd() { return phraseEndPending.exchange(false); }
           EOF
 
           cat > Source/KeyEstimator.h <<'EOF'
@@ -1298,8 +1474,7 @@ jobs:
               void addNoteDuration(int midi, double durationBeats);
               Result estimate() const;
           private:
-              float weights[12] = {0};
-              float total = 0.0f;
+              float weights[12] = {0}; float total = 0.0f;
           };
           EOF
 
@@ -1311,27 +1486,19 @@ jobs:
           void KeyEstimator::addNoteDuration(int midi, double durationBeats) {
               for (auto& w : weights) w *= 0.995f;
               weights[((midi % 12) + 12) % 12] += (float)juce::jlimit(0.05, 4.0, durationBeats);
-              total = 0.0f;
-              for (auto w : weights) total += w;
+              total = 0.0f; for (auto w : weights) total += w;
           }
-
           KeyEstimator::Result KeyEstimator::estimate() const {
               static const float MAJ[12] = {6.35f,2.23f,3.48f,2.33f,4.38f,4.09f,2.52f,5.19f,2.39f,3.66f,2.29f,2.88f};
               static const float MIN[12] = {6.33f,2.68f,3.52f,5.38f,2.60f,3.53f,2.54f,4.75f,3.98f,2.69f,3.34f,3.17f};
               float best = -2.0f; int bestT = 0; bool bestMin = false;
-              for (int t = 0; t < 12; ++t) {
-                  for (int m = 0; m < 2; ++m) {
-                      const float* p = (m == 0) ? MAJ : MIN;
-                      float num = 0, d1 = 0, d2 = 0, mp = 0, mw = total / 12.0f;
-                      for (int i = 0; i < 12; ++i) mp += p[i];
-                      mp /= 12.0f;
-                      for (int i = 0; i < 12; ++i) {
-                          float dw = weights[(t + i) % 12] - mw, dp = p[i] - mp;
-                          num += dw * dp; d1 += dw * dw; d2 += dp * dp;
-                      }
-                      float c = (d1 * d2 > 1e-6f) ? num / std::sqrt(d1 * d2) : 0.0f;
-                      if (c > best) { best = c; bestT = t; bestMin = (m == 1); }
-                  }
+              for (int t = 0; t < 12; ++t) for (int m = 0; m < 2; ++m) {
+                  const float* p = (m == 0) ? MAJ : MIN;
+                  float num = 0, d1 = 0, d2 = 0, mp = 0, mw = total / 12.0f;
+                  for (int i = 0; i < 12; ++i) mp += p[i]; mp /= 12.0f;
+                  for (int i = 0; i < 12; ++i) { float dw = weights[(t + i) % 12] - mw, dp = p[i] - mp; num += dw * dp; d1 += dw * dw; d2 += dp * dp; }
+                  float c = (d1 * d2 > 1e-6f) ? num / std::sqrt(d1 * d2) : 0.0f;
+                  if (c > best) { best = c; bestT = t; bestMin = (m == 1); }
               }
               return { bestT, bestMin, juce::jlimit(0.0f, 1.0f, best) };
           }
@@ -1343,14 +1510,9 @@ jobs:
           class TempoEstimator {
           public:
               struct Result { double bpm; float confidence; };
-              void reset();
-              void addOnset(double timeSec);
-              Result estimate() const;
+              void reset(); void addOnset(double timeSec); Result estimate() const;
           private:
-              static constexpr int kMax = 16;
-              std::array<double, kMax> iois{};
-              int count = 0, idx = 0;
-              double lastOnset = -1.0;
+              static constexpr int kMax = 16; std::array<double, kMax> iois{}; int count = 0, idx = 0; double lastOnset = -1.0;
           };
           EOF
 
@@ -1361,19 +1523,14 @@ jobs:
 
           void TempoEstimator::reset() { iois.fill(0.0); count = 0; idx = 0; lastOnset = -1.0; }
           void TempoEstimator::addOnset(double t) {
-              if (lastOnset > 0.0) {
-                  double ioi = t - lastOnset;
-                  if (ioi > 0.12 && ioi < 2.0) { iois[(size_t)idx] = ioi; idx = (idx + 1) % kMax; if (count < kMax) ++count; }
-              }
+              if (lastOnset > 0.0) { double ioi = t - lastOnset; if (ioi > 0.12 && ioi < 2.0) { iois[(size_t)idx] = ioi; idx = (idx + 1) % kMax; if (count < kMax) ++count; } }
               lastOnset = t;
           }
           TempoEstimator::Result TempoEstimator::estimate() const {
               if (count < 3) return { 120.0, 0.0f };
               auto s = iois; std::sort(s.begin(), s.begin() + count);
-              double med = s[(size_t)(count / 2)];
-              double bpm = 60.0 / med;
-              if (bpm < 45.0 || bpm > 220.0) return { 120.0, 0.0f };
-              return { bpm, 0.6f };
+              double bpm = 60.0 / s[(size_t)(count / 2)];
+              return (bpm < 45.0 || bpm > 220.0) ? Result{ 120.0, 0.0f } : Result{ bpm, 0.6f };
           }
           EOF
 
@@ -1383,9 +1540,7 @@ jobs:
           #include <vector>
           class ChordInference {
           public:
-              void addNote(int midi);
-              juce::String getChord() const;
-              int getRootNote() const;
+              void addNote(int midi); juce::String getChord() const; int getRootNote() const;
           private:
               std::vector<int> recent;
           };
@@ -1393,21 +1548,13 @@ jobs:
 
           cat > Source/ChordInference.cpp <<'EOF'
           #include "ChordInference.h"
-
-          void ChordInference::addNote(int midi) {
-              if (midi <= 0) return;
-              recent.push_back(midi);
-              if (recent.size() > 12) recent.erase(recent.begin());
-          }
+          void ChordInference::addNote(int midi) { if (midi <= 0) return; recent.push_back(midi); if (recent.size() > 12) recent.erase(recent.begin()); }
           juce::String ChordInference::getChord() const {
               if (recent.empty()) return "-";
               static const char* R[12] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
-              int pc = ((recent.back() % 12) + 12) % 12;
-              return juce::String(R[pc]) + "maj";
+              return juce::String(R[((recent.back() % 12) + 12) % 12]) + "maj";
           }
-          int ChordInference::getRootNote() const {
-              return recent.empty() ? 48 : 48 + (((recent.back() % 12) + 12) % 12);
-          }
+          int ChordInference::getRootNote() const { return recent.empty() ? 48 : 48 + (((recent.back() % 12) + 12) % 12); }
           EOF
 
           cat > Source/SoundFontSynth.h <<'EOF'
@@ -1417,10 +1564,8 @@ jobs:
 
           class SoundFontSynth {
           public:
-              static constexpr int kMaxVoicesPerBus = 48;
-              static constexpr int kMaxVoices = 96;
-              SoundFontSynth();
-              ~SoundFontSynth();
+              static constexpr int kMaxVoicesPerBus = 48, kMaxVoices = 96;
+              SoundFontSynth(); ~SoundFontSynth();
               void initialize(double sampleRate);
               bool isReady() const { return drySynth != nullptr || wetSynth != nullptr; }
               void noteOn(int channel, int midiNote, float velocity);
@@ -1450,10 +1595,7 @@ jobs:
           #include <algorithm>
 
           SoundFontSynth::SoundFontSynth() = default;
-          SoundFontSynth::~SoundFontSynth() {
-              if (drySynth) tsf_close(drySynth);
-              if (wetSynth) tsf_close(wetSynth);
-          }
+          SoundFontSynth::~SoundFontSynth() { if (drySynth) tsf_close(drySynth); if (wetSynth) tsf_close(wetSynth); }
           void SoundFontSynth::initialize(double sampleRate) {
               sr = sampleRate > 1000.0 ? sampleRate : 44100.0;
               if (drySynth) { tsf_close(drySynth); drySynth = nullptr; }
@@ -1466,12 +1608,10 @@ jobs:
               }
               if (drySynth) { tsf_set_output(drySynth, TSF_STEREO_INTERLEAVED, (int)sr, 0.0f); tsf_set_max_voices(drySynth, kMaxVoicesPerBus); }
               if (wetSynth) { tsf_set_output(wetSynth, TSF_STEREO_INTERLEAVED, (int)sr, 0.0f); tsf_set_max_voices(wetSynth, kMaxVoicesPerBus); }
-              reverb.setSampleRate(sr);
-              prepareLimiterForBlock(maxBlock);
+              reverb.setSampleRate(sr); prepareLimiterForBlock(maxBlock);
           }
           void SoundFontSynth::prepareLimiterForBlock(int blockSize) {
-              maxBlock = std::max(16, blockSize);
-              int need = maxBlock * 2 + 32;
+              maxBlock = std::max(16, blockSize); int need = maxBlock * 2 + 32;
               if (scratchSize < need) { scratch.allocate((size_t)need, true); wetLeft.allocate((size_t)need, true); wetRight.allocate((size_t)need, true); scratchSize = need; }
               busBuf.setSize(2, maxBlock, false, true, true);
               juce::dsp::ProcessSpec spec { sr, (juce::uint32)maxBlock, 2 };
@@ -1485,46 +1625,23 @@ jobs:
               tsf* s = (ch == 0 || ch == 2 || ch == 4) && wetSynth ? wetSynth : drySynth;
               if (s) tsf_channel_note_off(s, ch, midi);
           }
-          void SoundFontSynth::allNotesOff() {
-              if (drySynth) tsf_note_off_all(drySynth);
-              if (wetSynth) tsf_note_off_all(wetSynth);
-          }
+          void SoundFontSynth::allNotesOff() { if (drySynth) tsf_note_off_all(drySynth); if (wetSynth) tsf_note_off_all(wetSynth); }
           void SoundFontSynth::setInstrument(int ch, int prog) {
               int drums = ch == 9 ? 1 : 0;
               if (drySynth) tsf_channel_set_presetnumber(drySynth, ch, prog, drums);
               if (wetSynth) tsf_channel_set_presetnumber(wetSynth, ch, prog, drums);
           }
-          void SoundFontSynth::setChannelVolume(int ch, float v) {
-              if (drySynth) tsf_channel_set_volume(drySynth, ch, v);
-              if (wetSynth) tsf_channel_set_volume(wetSynth, ch, v);
-          }
-          void SoundFontSynth::setChannelPan(int ch, float p) {
-              float pan01 = 0.5f * (p + 1.0f);
-              if (drySynth) tsf_channel_set_pan(drySynth, ch, pan01);
-              if (wetSynth) tsf_channel_set_pan(wetSynth, ch, pan01);
-          }
+          void SoundFontSynth::setChannelVolume(int ch, float v) { if (drySynth) tsf_channel_set_volume(drySynth, ch, v); if (wetSynth) tsf_channel_set_volume(wetSynth, ch, v); }
+          void SoundFontSynth::setChannelPan(int ch, float p) { float pan01 = 0.5f * (p + 1.0f); if (drySynth) tsf_channel_set_pan(drySynth, ch, pan01); if (wetSynth) tsf_channel_set_pan(wetSynth, ch, pan01); }
           void SoundFontSynth::renderSlice(float* left, float* right, int startSample, int numSamples) {
               float* outL = left + startSample; float* outR = right + startSample;
               std::fill_n(outL, (size_t)numSamples, 0.0f); std::fill_n(outR, (size_t)numSamples, 0.0f);
-              if (drySynth) {
-                  std::fill_n(scratch.get(), (size_t)(numSamples * 2), 0.0f);
-                  tsf_render_float(drySynth, scratch.get(), numSamples, 0);
-                  for (int i = 0; i < numSamples; ++i) { outL[i] += scratch[i*2]; outR[i] += scratch[i*2+1]; }
-              }
-              if (wetSynth) {
-                  std::fill_n(scratch.get(), (size_t)(numSamples * 2), 0.0f);
-                  tsf_render_float(wetSynth, scratch.get(), numSamples, 0);
-                  for (int i = 0; i < numSamples; ++i) { wetLeft[i] = scratch[i*2]; wetRight[i] = scratch[i*2+1]; }
-                  reverb.processStereo(wetLeft.get(), wetRight.get(), numSamples);
-                  for (int i = 0; i < numSamples; ++i) { outL[i] += wetLeft[i]; outR[i] += wetRight[i]; }
-              }
-              busBuf.setSize(2, numSamples, false, false, true);
-              busBuf.copyFrom(0, 0, outL, numSamples); busBuf.copyFrom(1, 0, outR, numSamples);
-              juce::dsp::AudioBlock<float> block(busBuf);
-              juce::dsp::ProcessContextReplacing<float> ctx(block);
+              if (drySynth) { std::fill_n(scratch.get(), (size_t)(numSamples * 2), 0.0f); tsf_render_float(drySynth, scratch.get(), numSamples, 0); for (int i = 0; i < numSamples; ++i) { outL[i] += scratch[i*2]; outR[i] += scratch[i*2+1]; } }
+              if (wetSynth) { std::fill_n(scratch.get(), (size_t)(numSamples * 2), 0.0f); tsf_render_float(wetSynth, scratch.get(), numSamples, 0); for (int i = 0; i < numSamples; ++i) { wetLeft[i] = scratch[i*2]; wetRight[i] = scratch[i*2+1]; } reverb.processStereo(wetLeft.get(), wetRight.get(), numSamples); for (int i = 0; i < numSamples; ++i) { outL[i] += wetLeft[i]; outR[i] += wetRight[i]; } }
+              busBuf.setSize(2, numSamples, false, false, true); busBuf.copyFrom(0, 0, outL, numSamples); busBuf.copyFrom(1, 0, outR, numSamples);
+              juce::dsp::AudioBlock<float> block(busBuf); juce::dsp::ProcessContextReplacing<float> ctx(block);
               compressor.process(ctx); limiter.process(ctx);
-              std::copy_n(busBuf.getReadPointer(0), (size_t)numSamples, outL);
-              std::copy_n(busBuf.getReadPointer(1), (size_t)numSamples, outR);
+              std::copy_n(busBuf.getReadPointer(0), (size_t)numSamples, outL); std::copy_n(busBuf.getReadPointer(1), (size_t)numSamples, outR);
           }
           EOF
 
@@ -1566,8 +1683,7 @@ jobs:
               std::atomic<double> tempo{120.0}, beatPosition{0.0}, lastServerPlanTimeMs{0.0};
               std::atomic<int> currentBar{0}, queuedCue{(int)LiveCue::None}, lastServerPlanBar{-1};
               RawPlan planRing[16]; std::atomic<int> planRingWrite{0}, planRingRead{0};
-              struct SliderMsg { int channel; float value; } sliderMsgs[64];
-              juce::AbstractFifo sliderFifo{64};
+              struct SliderMsg { int channel; float value; } sliderMsgs[64]; juce::AbstractFifo sliderFifo{64};
               float userVolume[16];
               ScheduledEvent activeEvents[kMaxEventsPerBar]; int numActiveEvents = 0;
               InstrumentSnapshot instSnap[2]; std::atomic<int> instSnapIdx{0};
@@ -1578,7 +1694,6 @@ jobs:
           #include "Scheduler.h"
           #include "SoundFontSynth.h"
           #include <algorithm>
-          #include <cmath>
           #include <cstring>
 
           Scheduler::Scheduler() {
@@ -1586,62 +1701,53 @@ jobs:
               std::strcpy(instSnap[0].section, "verse"); std::strcpy(instSnap[1].section, "verse");
               std::strcpy(instSnap[0].chord, "C"); std::strcpy(instSnap[1].chord, "C");
           }
-          void Scheduler::start() { startRequested.store(true, std::memory_order_release); }
-          void Scheduler::stop() { running.store(false, std::memory_order_release); beatPosition.store(0.0); currentBar.store(0); }
+          void Scheduler::start() { startRequested.store(true); }
+          void Scheduler::stop() { running.store(false); beatPosition.store(0.0); currentBar.store(0); }
           void Scheduler::queuePlan(const RawPlan& p) {
-              int w = planRingWrite.load(std::memory_order_relaxed);
-              int next = (w + 1) % 16;
-              if (next != planRingRead.load(std::memory_order_acquire)) { planRing[w] = p; planRingWrite.store(next, std::memory_order_release); }
+              int w = planRingWrite.load(); int next = (w + 1) % 16;
+              if (next != planRingRead.load()) { planRing[w] = p; planRingWrite.store(next); }
           }
           void Scheduler::queueSliderChange(int ch, float v) {
-              int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
-              sliderFifo.prepareToWrite(1, s1, n1, s2, n2);
+              int s1 = 0, n1 = 0, s2 = 0, n2 = 0; sliderFifo.prepareToWrite(1, s1, n1, s2, n2);
               if (n1 > 0) { sliderMsgs[s1] = { ch, v }; sliderFifo.finishedWrite(1); }
           }
-          void Scheduler::triggerLiveCue(LiveCue cue) { queuedCue.store((int)cue, std::memory_order_release); }
+          void Scheduler::triggerLiveCue(LiveCue cue) { queuedCue.store((int)cue); }
           void Scheduler::setServerPlanFresh(int bar, double nowMs) { lastServerPlanBar.store(bar); lastServerPlanTimeMs.store(nowMs); }
           bool Scheduler::hasFreshServerPlan(int bar, double nowMs, double maxAgeMs) const {
               int sb = lastServerPlanBar.load(); double st = lastServerPlanTimeMs.load();
               return sb >= 0 && st > 0.0 && sb >= bar - 1 && sb <= bar + 2 && (nowMs - st) <= maxAgeMs;
           }
-          InstrumentSnapshot Scheduler::getInstrumentSnapshot() const { return instSnap[(size_t)instSnapIdx.load(std::memory_order_acquire)]; }
+          InstrumentSnapshot Scheduler::getInstrumentSnapshot() const { return instSnap[(size_t)instSnapIdx.load()]; }
           void Scheduler::processBlock(int numSamples, SoundFontSynth& synth) {
               if (startRequested.exchange(false)) { synth.allNotesOff(); currentBar.store(0); beatPosition.store(0.0); running.store(true); }
               int r = planRingRead.load(), w = planRingWrite.load();
               while (r != w) {
                   const RawPlan& p = planRing[r];
                   if (followServerTempo.load() && p.tempo >= 40.0 && p.tempo <= 240.0) tempo.store(p.tempo);
-                  int ni = 1 - instSnapIdx.load();
-                  InstrumentSnapshot snap = instSnap[1 - ni];
+                  int ni = 1 - instSnapIdx.load(); InstrumentSnapshot snap = instSnap[1 - ni];
                   snap.activeBar = p.bar; snap.tempo = p.tempo;
-                  std::strncpy(snap.section, p.section, sizeof(snap.section) - 1);
-                  std::strncpy(snap.chord, p.chord, sizeof(snap.chord) - 1);
-                  for (int ch = 0; ch < 16; ++ch) {
-                      if (p.mixer[ch].present) {
-                          snap.ch[ch].present = true;
-                          if (p.mixer[ch].preset >= 0) { snap.ch[ch].preset = p.mixer[ch].preset; synth.setInstrument(ch, p.mixer[ch].preset); }
-                          synth.setChannelVolume(ch, userVolume[ch] * (p.mixer[ch].mute ? 0.0f : p.mixer[ch].volume));
-                          synth.setChannelPan(ch, p.mixer[ch].pan);
-                      }
+                  std::strncpy(snap.section, p.section, sizeof(snap.section) - 1); std::strncpy(snap.chord, p.chord, sizeof(snap.chord) - 1);
+                  for (int ch = 0; ch < 16; ++ch) if (p.mixer[ch].present) {
+                      snap.ch[ch].present = true;
+                      if (p.mixer[ch].preset >= 0) { snap.ch[ch].preset = p.mixer[ch].preset; synth.setInstrument(ch, p.mixer[ch].preset); }
+                      synth.setChannelVolume(ch, userVolume[ch] * (p.mixer[ch].mute ? 0.0f : p.mixer[ch].volume));
+                      synth.setChannelPan(ch, p.mixer[ch].pan);
                   }
-                  instSnap[ni] = snap; instSnapIdx.store(ni, std::memory_order_release);
+                  instSnap[ni] = snap; instSnapIdx.store(ni);
                   numActiveEvents = std::min(p.numEvents, kMaxEventsPerBar);
                   for (int i = 0; i < numActiveEvents; ++i) activeEvents[i] = p.events[i];
                   r = (r + 1) % 16;
               }
-              planRingRead.store(r, std::memory_order_release);
+              planRingRead.store(r);
               if (!running.load() || numSamples <= 0) return;
               double beats = ((double)numSamples / std::max(100.0, sampleRate)) * (tempo.load() / 60.0);
               double pos = beatPosition.load(); int bar = currentBar.load(); double next = pos + beats;
-              for (int i = 0; i < numActiveEvents; ++i) {
-                  if (activeEvents[i].beat >= pos && activeEvents[i].beat < next) synth.noteOn(activeEvents[i].channel, activeEvents[i].midi, activeEvents[i].velocity);
-              }
+              for (int i = 0; i < numActiveEvents; ++i) if (activeEvents[i].beat >= pos && activeEvents[i].beat < next) synth.noteOn(activeEvents[i].channel, activeEvents[i].midi, activeEvents[i].velocity);
               while (next >= beatsPerBar) { next -= beatsPerBar; ++bar; currentBar.store(bar); }
               beatPosition.store(next);
           }
           void Scheduler::processBlockStereo(float* left, float* right, int numSamples, SoundFontSynth& synth) {
-              processBlock(numSamples, synth);
-              synth.renderSlice(left, right, 0, numSamples);
+              processBlock(numSamples, synth); synth.renderSlice(left, right, 0, numSamples);
           }
           EOF
 
@@ -1653,7 +1759,6 @@ jobs:
           enum class BandStyle { Gospel, ContemporaryWorship, TraditionalWorship, AfroGospel, Reggae, Ballad, Pop, Rock, SlowWorship };
           enum class SongSection { Intro, Verse, PreChorus, Chorus, Bridge, Breakdown, Outro };
           struct SingerContext { double tempoBpm = 120.0; int keyTonic = 0; bool keyMinor = false; juce::String chordName = "Cmaj"; SongSection section = SongSection::Verse; float energy = 0.4f; bool singing = false; int liveMidi = -1; bool phraseEnd = false; float confidence = 0.5f; bool dropoutActive = false; };
-
           class BandEngine {
           public:
               static BandStyle parseStyle(const juce::String& text);
@@ -1669,32 +1774,24 @@ jobs:
 
           BandStyle BandEngine::parseStyle(const juce::String& t) {
               auto s = t.toLowerCase();
-              if (s.contains("afro")) return BandStyle::AfroGospel;
-              if (s.contains("gospel")) return BandStyle::Gospel;
-              if (s.contains("reggae")) return BandStyle::Reggae;
-              if (s.contains("ballad")) return BandStyle::Ballad;
-              if (s.contains("rock")) return BandStyle::Rock;
-              if (s.contains("pop")) return BandStyle::Pop;
+              if (s.contains("afro")) return BandStyle::AfroGospel; if (s.contains("gospel")) return BandStyle::Gospel;
+              if (s.contains("reggae")) return BandStyle::Reggae; if (s.contains("ballad")) return BandStyle::Ballad;
+              if (s.contains("rock")) return BandStyle::Rock; if (s.contains("pop")) return BandStyle::Pop;
               return BandStyle::ContemporaryWorship;
           }
           SongSection BandEngine::parseSection(const juce::String& t) {
               auto s = t.toLowerCase();
-              if (s.contains("chorus")) return SongSection::Chorus;
-              if (s.contains("bridge")) return SongSection::Bridge;
-              if (s.contains("break")) return SongSection::Breakdown;
-              return SongSection::Verse;
+              if (s.contains("chorus")) return SongSection::Chorus; if (s.contains("bridge")) return SongSection::Bridge;
+              if (s.contains("break")) return SongSection::Breakdown; return SongSection::Verse;
           }
           RawPlan BandEngine::generateBarPlan(int barIndex, BandStyle, const SingerContext& ctx) {
               RawPlan p; p.bar = barIndex; p.tempo = ctx.tempoBpm;
-              std::strncpy(p.section, "verse", sizeof(p.section) - 1);
-              std::strncpy(p.chord, ctx.chordName.toRawUTF8(), sizeof(p.chord) - 1);
+              std::strncpy(p.section, "verse", sizeof(p.section) - 1); std::strncpy(p.chord, ctx.chordName.toRawUTF8(), sizeof(p.chord) - 1);
               p.events[p.numEvents++] = { barIndex, 0.0, 9, 36, 0.75f * ctx.energy + 0.15f, 0.25, 1 };
               p.events[p.numEvents++] = { barIndex, 2.0, 9, 38, 0.70f * ctx.energy + 0.15f, 0.25, 2 };
               p.events[p.numEvents++] = { barIndex, 0.0, 1, 36, 0.70f, 1.5, 3 };
               p.events[p.numEvents++] = { barIndex, 0.0, 2, 60, 0.60f, 2.0, 4 };
-              p.mixer[1] = { true, 33, 0.75f, -0.1f, false, 0.1f };
-              p.mixer[2] = { true, 0,  0.70f, -0.2f, false, 0.1f };
-              p.mixer[9] = { true, 0,  0.75f,  0.0f, false, 0.1f };
+              p.mixer[1] = { true, 33, 0.75f, -0.1f, false, 0.1f }; p.mixer[2] = { true, 0, 0.70f, -0.2f, false, 0.1f }; p.mixer[9] = { true, 0, 0.75f, 0.0f, false, 0.1f };
               return p;
           }
           EOF
@@ -1703,6 +1800,7 @@ jobs:
           #pragma once
           #include <JuceHeader.h>
           #include "Scheduler.h"
+          #include "LiveBandSessionController.h"
           #include <array>
           #include <atomic>
           #include <cstdint>
@@ -1723,16 +1821,22 @@ jobs:
 
           struct PlanPayload {
               int bar = 0; double tempo = 120.0; juce::String section, chord; uint64_t signature = 0;
+              int remainingSeconds = 3600;
+              juce::String sessionState;
               struct Event { int bar = 0; double beat = 0.0; int channel = 0; int midi = 60; float velocity = 0.8f; double duration = 0.5; uint64_t eventSig = 0; };
               std::vector<Event> events;
               std::array<ChannelMix, 16> mixer{};
           };
 
-          class Arranger {
+          class Arranger : public EngineAdapter {
           public:
               enum class ConnectionState { Disconnected, Connecting, Connected };
-              Arranger(); ~Arranger();
+              Arranger(); ~Arranger() override;
               void start(); void stop();
+              bool connect(const juce::String& endpoint) override;
+              void disconnect() override;
+              void pushMicFrame(const float* pcm, int numSamples, double sampleRate) override;
+              bool pullAccompanimentFrame(float* outL, float* outR, int numSamples) override;
               void sendStateJson(const juce::String& json);
               void sendAudioChunk(const AudioChunkHeaderMeta& meta, const int16_t* samples, int numSamples);
               std::vector<std::shared_ptr<PlanPayload>> drainPlans();
@@ -1741,15 +1845,18 @@ jobs:
               juce::String getStatusDetail() const;
               float getRttMs() const { return rttMs.load(std::memory_order_relaxed); }
               bool consumeJustOpened();
+              int getRemainingSeconds() const { return remainingSeconds.load(std::memory_order_acquire); }
+              bool isQuotaExhausted() const { return quotaExhausted.load(std::memory_order_acquire); }
           private:
               void handleMessage(const std::string& text);
              #if !JUCE_ANDROID
               std::unique_ptr<ix::WebSocket> webSocket;
              #endif
               std::atomic<ConnectionState> connectionState{ConnectionState::Disconnected};
-              std::atomic<bool> justOpened{false};
+              std::atomic<bool> justOpened{false}, quotaExhausted{false};
               std::atomic<float> rttMs{-1.0f};
               std::atomic<double> lastPingSentMs{0.0};
+              std::atomic<int> remainingSeconds{3600};
               mutable juce::CriticalSection statusLock, plansLock;
               juce::String statusDetail{"idle"};
               std::vector<std::shared_ptr<PlanPayload>> pendingPlans;
@@ -1760,6 +1867,7 @@ jobs:
           #include "Arranger.h"
           #include "Config.h"
           #include <algorithm>
+          #include <cmath>
           #include <cstring>
 
           #if JUCE_ANDROID
@@ -1781,15 +1889,24 @@ jobs:
              #endif
           }
 
-          void Arranger::start() {
+          bool Arranger::connect(const juce::String& endpoint) {
               stop();
-              juce::String baseUrl = AppConfig::serverUrl().trim();
-              if (baseUrl.isEmpty()) { statusDetail = "no server URL"; return; }
+              juce::String baseUrl = endpoint.trim();
+              if (baseUrl.isEmpty()) baseUrl = AppConfig::serverUrl().trim();
+              if (baseUrl.isEmpty()) { statusDetail = "no server URL"; return false; }
+              if (baseUrl.startsWith("local://")) return false;
+              quotaExhausted.store(false);
               connectionState.store(ConnectionState::Connecting, std::memory_order_release);
               juce::String tok = AppConfig::accessToken().trim();
-              juce::String dial = tok.isNotEmpty() && !baseUrl.contains("token=")
-                  ? baseUrl + (baseUrl.contains("?") ? "&" : "?") + "token=" + juce::URL::addEscapeChars(tok, false)
-                  : baseUrl;
+              juce::String mode = AppConfig::engineMode().trim();
+              juce::String byo = AppConfig::byoMrt3Url().trim();
+              juce::String dial = baseUrl;
+              if (tok.isNotEmpty() && !dial.contains("token="))
+                  dial += (dial.contains("?") ? "&" : "?") + "token=" + juce::URL::addEscapeChars(tok, false);
+              if (mode.isNotEmpty() && !dial.contains("engine_mode="))
+                  dial += (dial.contains("?") ? "&" : "?") + "engine_mode=" + juce::URL::addEscapeChars(mode, false);
+              if (byo.isNotEmpty() && !dial.contains("worker_url="))
+                  dial += (dial.contains("?") ? "&" : "?") + "worker_url=" + juce::URL::addEscapeChars(byo, false);
 
              #if JUCE_ANDROID
               ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(nullptr);
@@ -1798,8 +1915,7 @@ jobs:
                   connectionState.store(ConnectionState::Connected, std::memory_order_release);
                   justOpened.store(true, std::memory_order_release);
                   lastPingSentMs.store(juce::Time::getMillisecondCounterHiRes());
-                  const juce::ScopedLock sl(statusLock);
-                  statusDetail = "connected";
+                  const juce::ScopedLock sl(statusLock); statusDetail = "connected";
               };
               cb.onMessage = [this](const std::string& text, int rtt) {
                   if (rtt >= 0) rttMs.store((float)rtt, std::memory_order_relaxed);
@@ -1808,21 +1924,20 @@ jobs:
               cb.onClosed = [this](int code, const std::string& reason) {
                   connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
                   rttMs.store(-1.0f);
-                  const juce::ScopedLock sl(statusLock);
-                  statusDetail = "closed (" + juce::String(code) + " " + juce::String(reason) + ")";
+                  const juce::ScopedLock sl(statusLock); statusDetail = "closed (" + juce::String(code) + " " + juce::String(reason) + ")";
               };
               cb.onError = [this](const std::string& reason) {
                   connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
                   rttMs.store(-1.0f);
-                  const juce::ScopedLock sl(statusLock);
-                  statusDetail = "ws error: " + juce::String(reason);
+                  const juce::ScopedLock sl(statusLock); statusDetail = "ws error: " + juce::String(reason);
               };
               ai_live::AndroidWsBridge::instance().setCallbacks(std::move(cb));
               if (!ai_live::AndroidWsBridge::instance().connect(dial.toStdString())) {
                   connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
-                  const juce::ScopedLock sl(statusLock);
-                  statusDetail = "ws error: bridge unavailable (" + juce::String(ai_live::AndroidWsBridge::instance().diagnostics()) + ")";
+                  const juce::ScopedLock sl(statusLock); statusDetail = "ws error: bridge unavailable";
+                  return false;
               }
+              return true;
              #else
               webSocket = std::make_unique<ix::WebSocket>();
               webSocket->setUrl(dial.toStdString());
@@ -1838,8 +1953,7 @@ jobs:
                   } else if (msg->type == ix::WebSocketMessageType::Close || msg->type == ix::WebSocketMessageType::Error) {
                       connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
                       rttMs.store(-1.0f);
-                      const juce::ScopedLock sl(statusLock);
-                      statusDetail = msg->type == ix::WebSocketMessageType::Close ? "closed" : ("ws error: " + juce::String(msg->errorInfo.reason));
+                      const juce::ScopedLock sl(statusLock); statusDetail = msg->type == ix::WebSocketMessageType::Close ? "closed" : ("ws error: " + juce::String(msg->errorInfo.reason));
                   } else if (msg->type == ix::WebSocketMessageType::Pong) {
                       double nowMs = juce::Time::getMillisecondCounterHiRes();
                       double sent = lastPingSentMs.load();
@@ -1849,10 +1963,11 @@ jobs:
                   }
               });
               webSocket->start();
+              return true;
              #endif
           }
 
-          void Arranger::stop() {
+          void Arranger::disconnect() {
              #if JUCE_ANDROID
               ai_live::AndroidWsBridge::instance().disconnect();
              #else
@@ -1860,6 +1975,23 @@ jobs:
              #endif
               connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
               rttMs.store(-1.0f);
+          }
+
+          void Arranger::start() { connect(AppConfig::serverUrl().trim()); }
+          void Arranger::stop() { disconnect(); }
+
+          void Arranger::pushMicFrame(const float* pcm, int numSamples, double sampleRate) {
+              if (!isConnected() || !pcm || numSamples <= 0 || !AppConfig::sendRawAudio()) return;
+              std::vector<int16_t> tmp((size_t)numSamples);
+              for (int i = 0; i < numSamples; ++i)
+                  tmp[(size_t)i] = (int16_t)std::lrint(juce::jlimit(-1.0f, 1.0f, pcm[i]) * 32767.0f);
+              AudioChunkHeaderMeta meta;
+              meta.sampleRate = (int)sampleRate;
+              sendAudioChunk(meta, tmp.data(), numSamples);
+          }
+
+          bool Arranger::pullAccompanimentFrame(float*, float*, int) {
+              return false; // Stereo accompaniment is rendered via Scheduler + SoundFontSynth or external A2A sink
           }
 
           void Arranger::sendStateJson(const juce::String& json) {
@@ -1899,19 +2031,30 @@ jobs:
           void Arranger::handleMessage(const std::string& text) {
               auto parsed = juce::JSON::parse(juce::String::fromUTF8(text.c_str(), (int)text.size()));
               if (!parsed.isObject()) return;
+              if (parsed.hasProperty("remaining_seconds"))
+                  remainingSeconds.store((int)parsed.getProperty("remaining_seconds", remainingSeconds.load()));
+              auto msgType = parsed.getProperty("type", "").toString();
+              if (msgType == "quota_exhausted") {
+                  quotaExhausted.store(true);
+                  const juce::ScopedLock sl(statusLock); statusDetail = "quota_exhausted (fallback)";
+                  return;
+              }
+              if (msgType == "pong") return;
+
               auto p = std::make_shared<PlanPayload>();
               p->bar = (int)parsed.getProperty("bar", 0);
               p->tempo = (double)parsed.getProperty("tempo", 120.0);
               p->section = parsed.getProperty("section", "").toString();
               p->chord = parsed.getProperty("chord", "").toString();
+              p->remainingSeconds = remainingSeconds.load();
+              p->sessionState = parsed.getProperty("session_state", "").toString();
               if (auto* evs = parsed.getProperty("events", {}).getArray()) {
                   for (const auto& it : *evs) {
                       if (!it.isObject()) continue;
                       PlanPayload::Event ev;
                       ev.bar = (int)it.getProperty("bar", p->bar);
                       ev.beat = (double)it.getProperty("beat", 0.0);
-                      int rawCh = (int)it.getProperty("channel", 0);
-                      ev.channel = juce::jlimit(0, 15, rawCh);
+                      ev.channel = juce::jlimit(0, 15, (int)it.getProperty("channel", 0));
                       ev.midi = (int)it.getProperty("note", it.getProperty("midi", 60));
                       ev.velocity = (float)(double)it.getProperty("velocity", 0.8);
                       ev.duration = (double)it.getProperty("duration", 0.5);
@@ -1925,12 +2068,8 @@ jobs:
                       if (!cm.isObject() && ch > 0) cm = mix.getProperty(juce::String(ch + 1), {});
                       if (cm.isObject()) {
                           p->mixer[(size_t)ch] = {
-                              true,
-                              (int)cm.getProperty("preset", -1),
-                              (float)(double)cm.getProperty("volume", 0.8),
-                              (float)(double)cm.getProperty("pan", 0.0),
-                              (bool)cm.getProperty("mute", false),
-                              (float)(double)cm.getProperty("fade", 0.0)
+                              true, (int)cm.getProperty("preset", -1), (float)(double)cm.getProperty("volume", 0.8),
+                              (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0)
                           };
                       }
                   }
@@ -1951,6 +2090,7 @@ jobs:
           #include "TempoEstimator.h"
           #include "Arranger.h"
           #include "SoundFontSynth.h"
+          #include "LiveBandSessionController.h"
           #include <array>
           #include <atomic>
           #include <memory>
@@ -1969,16 +2109,20 @@ jobs:
               void showAudioSettings();
               void sendState(bool phraseEnd, float energyNorm, int liveMidiNow, bool singingNow, const juce::String& cueName = {});
               void dispatchCue(LiveCue cue, const juce::String& cueName);
+              EngineMode parseEngineMode(const juce::String& modeStr) const;
+
               juce::AudioDeviceManager deviceManager;
               std::unique_ptr<PitchDetector> detector;
               NoteTracker noteTracker; Scheduler scheduler; BandEngine bandEngine;
               ChordInference chordInference; KeyEstimator keyEstimator; TempoEstimator tempoEstimator;
               SoundFontSynth synth; std::unique_ptr<Arranger> arranger;
+              LiveBandSessionController sessionController;
+
               juce::AbstractFifo rawAudioFifo{32768};
               std::array<float, 32768> rawAudioRing{};
               std::vector<int16_t> pcmScratch;
               juce::String sessionId, serverChordText, serverSectionText;
-              uint64_t audioSeq = 0; double sessionStartMs = 0.0, micLevelNormalized = 0.0, lastReconnectAttemptMs = 0.0, lastSendMs = 0.0, lastAudioSendMs = 0.0;
+              uint64_t audioSeq = 0; double sessionStartMs = 0.0, micLevelNormalized = 0.0, lastReconnectAttemptMs = 0.0, lastSendMs = 0.0, lastAudioSendMs = 0.0, lastHeartbeatMs = 0.0;
               double reconnectBackoffMs = 3500.0;
               int consecutiveWsFailures = 0;
               bool sendRawAudioOverWs = true;
@@ -2001,6 +2145,13 @@ jobs:
           #include "GMNames.h"
           #include <algorithm>
           #include <cmath>
+
+          EngineMode MainComponent::parseEngineMode(const juce::String& modeStr) const {
+              auto m = modeStr.trim().toLowerCase();
+              if (m == "paid_relay") return EngineMode::PaidCloudRelay;
+              if (m == "local_fallback") return EngineMode::LocalFallback;
+              return EngineMode::ByoMrt3;
+          }
 
           MainComponent::MainComponent() : micLevelMeter(micLevelNormalized) {
               sendRawAudioOverWs = AppConfig::sendRawAudio();
@@ -2042,12 +2193,14 @@ jobs:
                   auto* l = new juce::Label(); l->setText("Ch" + juce::String(ch + 1), juce::dontSendNotification);
                   l->setJustificationType(juce::Justification::centred); channelLabels.add(l); addAndMakeVisible(l);
               }
-              arranger = std::make_unique<Arranger>(); arranger->start();
+              sessionController.configure(parseEngineMode(AppConfig::engineMode()), AppConfig::serverUrl(), sessionId, AppConfig::byoMrt3Url());
+              arranger = std::make_unique<Arranger>();
+              sessionController.startSession(arranger.get(), nullptr);
               setSize(360, 720);
               startTimerHz(30);
           }
 
-          MainComponent::~MainComponent() { stopTimer(); stopAudio(); if (arranger) arranger->stop(); }
+          MainComponent::~MainComponent() { stopTimer(); stopAudio(); sessionController.settleSession(); if (arranger) arranger->stop(); }
           void MainComponent::paint(juce::Graphics& g) { g.fillAll(juce::Colour(0xff14161a)); }
           void MainComponent::resized() {
               auto area = getLocalBounds().reduced(8);
@@ -2076,8 +2229,7 @@ jobs:
               float sum = 0.0f;
               if (in && numIn > 0 && in[0]) {
                   for (int i = 0; i < numSamples; ++i) sum += in[0][i] * in[0][i];
-                  int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
-                  rawAudioFifo.prepareToWrite(numSamples, s1, n1, s2, n2);
+                  int s1 = 0, n1 = 0, s2 = 0, n2 = 0; rawAudioFifo.prepareToWrite(numSamples, s1, n1, s2, n2);
                   if (n1 > 0) std::copy_n(in[0], n1, rawAudioRing.data() + s1);
                   if (n2 > 0) std::copy_n(in[0] + n1, n2, rawAudioRing.data() + s2);
                   if (n1 + n2 > 0) rawAudioFifo.finishedWrite(n1 + n2);
@@ -2085,20 +2237,16 @@ jobs:
               }
               currentEnergy.store(std::sqrt(sum / (float)numSamples));
               PitchDetector::Frame f = detector ? detector->latestFrame() : PitchDetector::Frame{};
-              currentFreq.store(f.frequency);
-              currentLiveMidi.store(f.voiced ? f.midi : -1);
-              currentSinging.store(f.voiced && f.midi >= 0);
+              currentFreq.store(f.frequency); currentLiveMidi.store(f.voiced ? f.midi : -1); currentSinging.store(f.voiced && f.midi >= 0);
               noteTracker.processBlockFrames(f, scheduler.getBeatPosition(), scheduler.getCurrentBar(), numSamples, currentSampleRate.load());
               if (out && numOut >= 2 && out[0] && out[1]) scheduler.processBlockStereo(out[0], out[1], numSamples, synth);
           }
 
           void MainComponent::audioDeviceAboutToStart(juce::AudioIODevice* d) {
-              double sr = d ? d->getCurrentSampleRate() : 44100.0;
-              int bs = d ? d->getCurrentBufferSizeSamples() : 512;
+              double sr = d ? d->getCurrentSampleRate() : 44100.0; int bs = d ? d->getCurrentBufferSizeSamples() : 512;
               currentSampleRate.store(sr); measuredOutputDelayMs.store((float)((bs * 1000.0) / std::max(1.0, sr)));
               synth.initialize(sr); synth.prepareLimiterForBlock(bs); scheduler.setSampleRate(sr);
-              detector = std::make_unique<PitchDetector>(); detector->prepare(sr);
-              detector->setVoicedThreshold((float)micSensitivitySlider.getValue());
+              detector = std::make_unique<PitchDetector>(); detector->prepare(sr); detector->setVoicedThreshold((float)micSensitivitySlider.getValue());
               noteTracker.resetAudioClock();
           }
 
@@ -2109,58 +2257,60 @@ jobs:
               micLevelNormalized = juce::jlimit(0.0, 1.0, (double)currentEnergy.load() * 6.0);
 
               if (arranger && arranger->consumeJustOpened()) {
-                  reconnectBackoffMs = 3500.0;
-                  consecutiveWsFailures = 0;
+                  reconnectBackoffMs = 3500.0; consecutiveWsFailures = 0;
+                  juce::DynamicObject::Ptr startMsg = new juce::DynamicObject();
+                  startMsg->setProperty("action", "start_stream");
+                  startMsg->setProperty("session_id", sessionId);
+                  arranger->sendStateJson(juce::JSON::toString(juce::var(startMsg.get()), false));
               }
 
               if (arranger && arranger->getConnectionState() == Arranger::ConnectionState::Disconnected) {
+                  sessionController.handleNetworkDrop();
                   juce::String st = arranger->getStatusDetail();
                   bool isCleanClose = st.startsWith("closed (1000");
                   double effectiveDelay = isCleanClose ? std::max(reconnectBackoffMs, 5000.0) : reconnectBackoffMs;
                   if ((nowMs - lastReconnectAttemptMs) >= effectiveDelay) {
-                      lastReconnectAttemptMs = nowMs;
-                      ++consecutiveWsFailures;
+                      lastReconnectAttemptMs = nowMs; ++consecutiveWsFailures;
                       reconnectBackoffMs = juce::jmin(30000.0, 3500.0 * std::pow(2.0, (double)juce::jmin(consecutiveWsFailures - 1, 3)));
                       arranger->start();
                   }
               }
 
-              if (sendRawAudioOverWs && arranger && arranger->isConnected() && (nowMs - lastAudioSendMs) >= 250.0) {
+              if (arranger && arranger->isConnected() && (nowMs - lastHeartbeatMs) >= 10000.0) {
+                  lastHeartbeatMs = nowMs;
+                  juce::DynamicObject::Ptr hb = new juce::DynamicObject();
+                  hb->setProperty("action", "heartbeat");
+                  hb->setProperty("session_id", sessionId);
+                  arranger->sendStateJson(juce::JSON::toString(juce::var(hb.get()), false));
+              }
+
+              if (sendRawAudioOverWs && arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && (nowMs - lastAudioSendMs) >= 250.0) {
                   lastAudioSendMs = nowMs;
                   int ready = rawAudioFifo.getNumReady();
                   if (ready > 0) {
-                      const int maxSamplesPerFrame = 4096;
-                      int toRead = std::min(ready, maxSamplesPerFrame);
-                      int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
-                      rawAudioFifo.prepareToRead(toRead, s1, n1, s2, n2);
+                      const int maxSamplesPerFrame = 4096; int toRead = std::min(ready, maxSamplesPerFrame);
+                      int s1 = 0, n1 = 0, s2 = 0, n2 = 0; rawAudioFifo.prepareToRead(toRead, s1, n1, s2, n2);
                       int tot = n1 + n2;
                       if ((int)pcmScratch.size() < tot) pcmScratch.resize((size_t)tot);
                       for (int i = 0; i < n1; ++i) pcmScratch[(size_t)i] = (int16_t)std::lrint(juce::jlimit(-1.0f, 1.0f, rawAudioRing[(size_t)(s1 + i)]) * 32767.0f);
                       for (int i = 0; i < n2; ++i) pcmScratch[(size_t)(n1 + i)] = (int16_t)std::lrint(juce::jlimit(-1.0f, 1.0f, rawAudioRing[(size_t)(s2 + i)]) * 32767.0f);
                       rawAudioFifo.finishedRead(tot);
-
                       int leftover = rawAudioFifo.getNumReady();
-                      if (leftover > maxSamplesPerFrame * 2) {
-                          int drop = leftover - maxSamplesPerFrame;
-                          int d1 = 0, dn1 = 0, d2 = 0, dn2 = 0;
-                          rawAudioFifo.prepareToRead(drop, d1, dn1, d2, dn2);
-                          rawAudioFifo.finishedRead(dn1 + dn2);
-                      }
-
+                      if (leftover > maxSamplesPerFrame * 2) { int drop = leftover - maxSamplesPerFrame; int d1 = 0, dn1 = 0, d2 = 0, dn2 = 0; rawAudioFifo.prepareToRead(drop, d1, dn1, d2, dn2); rawAudioFifo.finishedRead(dn1 + dn2); }
                       AudioChunkHeaderMeta meta; meta.sessionId = sessionId; meta.seq = ++audioSeq; meta.bar = scheduler.getCurrentBar(); meta.sampleRate = (int)currentSampleRate.load();
                       arranger->sendAudioChunk(meta, pcmScratch.data(), tot);
                   }
               }
 
               if (arranger) {
+                  sessionController.setRemainingSeconds(arranger->getRemainingSeconds());
                   for (auto& p : arranger->drainPlans()) {
                       if (!p) continue;
                       if (p->chord.isNotEmpty()) serverChordText = p->chord;
                       if (p->section.isNotEmpty()) serverSectionText = p->section;
                       scheduler.setServerPlanFresh(p->bar, nowMs);
                       RawPlan raw; raw.bar = p->bar; raw.tempo = p->tempo;
-                      std::strncpy(raw.section, p->section.toRawUTF8(), sizeof(raw.section) - 1);
-                      std::strncpy(raw.chord, p->chord.toRawUTF8(), sizeof(raw.chord) - 1);
+                      std::strncpy(raw.section, p->section.toRawUTF8(), sizeof(raw.section) - 1); std::strncpy(raw.chord, p->chord.toRawUTF8(), sizeof(raw.chord) - 1);
                       raw.numEvents = std::min((int)p->events.size(), kMaxEventsPerBar);
                       for (int i = 0; i < raw.numEvents; ++i) raw.events[i] = { p->events[(size_t)i].bar, p->events[(size_t)i].beat, p->events[(size_t)i].channel, p->events[(size_t)i].midi, p->events[(size_t)i].velocity, p->events[(size_t)i].duration, p->events[(size_t)i].eventSig };
                       for (int ch = 0; ch < 16; ++ch) raw.mixer[ch] = p->mixer[(size_t)ch];
@@ -2174,10 +2324,10 @@ jobs:
               auto kr = keyEstimator.estimate();
               keyLabel.setText("Key: " + juce::String(GM_KEYS[kr.tonic]) + (kr.isMinor ? "m" : ""), juce::dontSendNotification);
               int curBar = scheduler.getCurrentBar();
-              bool srvOwns = arranger && arranger->isConnected() && scheduler.hasFreshServerPlan(curBar, nowMs, 2500.0);
+              bool srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 2500.0);
               if (audioSessionActive.load() && !srvOwns && curBar != lastScheduledLocalBar) {
                   lastScheduledLocalBar = curBar;
-                  SingerContext ctx{ scheduler.getTempo(), kr.tonic, kr.isMinor, chordInference.getChord(), SongSection::Verse, (float)micLevelNormalized, currentSinging.load(), currentLiveMidi.load(), phraseEnd, 0.5f, false };
+                  SingerContext ctx{ scheduler.getTempo(), kr.tonic, kr.isMinor, chordInference.getChord(), SongSection::Verse, (float)micLevelNormalized, currentSinging.load(), currentLiveMidi.load(), phraseEnd, 0.5f, true };
                   scheduler.queuePlan(bandEngine.generateBarPlan(curBar + 1, BandEngine::parseStyle(styleComboBox.getText()), ctx));
               }
               auto snap = scheduler.getInstrumentSnapshot();
@@ -2215,6 +2365,11 @@ jobs:
               if (!audioSessionActive.load()) return;
               deviceManager.removeAudioCallback(this); deviceManager.closeAudioDevice();
               audioSessionActive.store(false); startButton.setButtonText("Start"); scheduler.stop(); synth.allNotesOff();
+              if (arranger && arranger->isConnected()) {
+                  juce::DynamicObject::Ptr settle = new juce::DynamicObject();
+                  settle->setProperty("action", "settle"); settle->setProperty("session_id", sessionId);
+                  arranger->sendStateJson(juce::JSON::toString(juce::var(settle.get()), false));
+              }
           }
 
           void MainComponent::showAudioSettings() {
@@ -2238,7 +2393,7 @@ jobs:
 
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 1.0.2 LANGUAGES C CXX)
+          project(AILiveBand VERSION 1.1.0 LANGUAGES C CXX)
 
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -2251,24 +2406,12 @@ jobs:
           if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
               add_subdirectory(JUCE)
           else()
-              FetchContent_Declare(
-                  juce
-                  GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-                  GIT_TAG $ENV{JUCE_TAG}
-                  GIT_SHALLOW TRUE
-              )
+              FetchContent_Declare(juce GIT_REPOSITORY https://github.com/juce-framework/JUCE.git GIT_TAG $ENV{JUCE_TAG} GIT_SHALLOW TRUE)
               FetchContent_MakeAvailable(juce)
           endif()
 
           juce_add_binary_data(BinaryData SOURCES assets/SoundFont.sf2)
-          juce_add_gui_app(
-              AILiveBand
-              PRODUCT_NAME "AI Live Band"
-              COMPANY_NAME "AILiveBand"
-              VERSION "1.0.2"
-              MICROPHONE_PERMISSION_ENABLED TRUE
-              MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
-          )
+          juce_add_gui_app(AILiveBand PRODUCT_NAME "AI Live Band" COMPANY_NAME "AILiveBand" VERSION "1.1.0" MICROPHONE_PERMISSION_ENABLED TRUE MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
           juce_generate_juce_header(AILiveBand)
 
           if(NOT MSVC)
@@ -2283,36 +2426,24 @@ jobs:
                   Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp
                   android_bridge/cpp/AndroidWsBridge.cpp
               )
-              target_include_directories(AILiveBand PRIVATE android_bridge/cpp)
+              target_include_directories(AILiveBand PRIVATE android_bridge/cpp Source)
               find_library(log-lib log)
               target_link_libraries(AILiveBand PRIVATE ${log-lib})
           else()
               if(WIN32)
-                  set(USE_TLS OFF CACHE BOOL "" FORCE)
-                  set(USE_SSL OFF CACHE BOOL "" FORCE)
-                  set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE)
-                  set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+                  set(USE_TLS OFF CACHE BOOL "" FORCE); set(USE_SSL OFF CACHE BOOL "" FORCE); set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE); set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
               else()
-                  set(USE_TLS ON CACHE BOOL "" FORCE)
-                  set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+                  set(USE_TLS ON CACHE BOOL "" FORCE); set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
               endif()
-              set(USE_ZLIB OFF CACHE BOOL "" FORCE)
-              set(USE_TEST OFF CACHE BOOL "" FORCE)
-              set(USE_WS OFF CACHE BOOL "" FORCE)
-              set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-
-              FetchContent_Declare(
-                  ixwebsocket
-                  GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
-                  GIT_TAG v11.4.4
-              )
+              set(USE_ZLIB OFF CACHE BOOL "" FORCE); set(USE_TEST OFF CACHE BOOL "" FORCE); set(USE_WS OFF CACHE BOOL "" FORCE); set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+              FetchContent_Declare(ixwebsocket GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git GIT_TAG v11.4.4)
               FetchContent_MakeAvailable(ixwebsocket)
-
               target_sources(AILiveBand PRIVATE
                   Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp
                   Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp
                   Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp
               )
+              target_include_directories(AILiveBand PRIVATE Source)
               target_link_libraries(AILiveBand PRIVATE ixwebsocket)
           endif()
 
@@ -2321,53 +2452,29 @@ jobs:
               target_compile_definitions(AILiveBand PRIVATE AFRINODE_LOW_RAM_SF2=1)
           endif()
 
-          set(_default_ws_url "$ENV{AFRINODE_SERVER_URL}")
-          if(_default_ws_url STREQUAL "")
-              set(_default_ws_url "wss://ai-live-d5us.onrender.com/ws/session")
-          endif()
-
-          set(_default_ws_token "$ENV{AFRINODE_ACCESS_TOKEN}")
-          if(_default_ws_token STREQUAL "")
-              set(_default_ws_token "ai-live-band-2024")
-          endif()
-
-          set(_default_raw_audio "$ENV{AFRINODE_SEND_RAW_AUDIO}")
-          if(_default_raw_audio STREQUAL "false")
-              set(_raw_flag 0)
-          else()
-              set(_raw_flag 1)
-          endif()
+          set(_default_ws_url "$ENV{AFRINODE_SERVER_URL}"); if(_default_ws_url STREQUAL "") set(_default_ws_url "wss://ai-live-d5us.onrender.com/ws/session") endif()
+          set(_default_ws_token "$ENV{AFRINODE_ACCESS_TOKEN}"); if(_default_ws_token STREQUAL "") set(_default_ws_token "ai-live-band-2024") endif()
+          set(_default_engine_mode "$ENV{AFRINODE_ENGINE_MODE}"); if(_default_engine_mode STREQUAL "") set(_default_engine_mode "byo_mrt3") endif()
+          set(_default_byo_url "$ENV{AFRINODE_BYO_MRT3_URL}")
+          set(_default_raw_audio "$ENV{AFRINODE_SEND_RAW_AUDIO}"); if(_default_raw_audio STREQUAL "false") set(_raw_flag 0) else() set(_raw_flag 1) endif()
 
           if(AFRINODE_EMBED_DEV_DEFAULTS)
-              target_compile_definitions(
-                  AILiveBand PRIVATE
+              target_compile_definitions(AILiveBand PRIVATE
                   AFRINODE_DEFAULT_SERVER_URL="${_default_ws_url}"
                   AFRINODE_BUILD_TOKEN="${_default_ws_token}"
+                  AFRINODE_DEFAULT_ENGINE_MODE="${_default_engine_mode}"
+                  AFRINODE_DEFAULT_BYO_MRT3_URL="${_default_byo_url}"
                   AFRINODE_SEND_RAW_AUDIO_DEFAULT=${_raw_flag}
               )
           endif()
+          if(WIN32) target_compile_definitions(AILiveBand PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS) endif()
 
-          if(WIN32)
-              target_compile_definitions(AILiveBand PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
-          endif()
-
-          target_link_libraries(
-              AILiveBand PRIVATE
-              BinaryData
-              juce::juce_audio_utils
-              juce::juce_audio_devices
-              juce::juce_dsp
-              juce::juce_gui_extra
-              juce::juce_events
-              PUBLIC
-              juce::juce_recommended_config_flags
-              juce::juce_recommended_warning_flags
-          )
+          target_link_libraries(AILiveBand PRIVATE BinaryData juce::juce_audio_utils juce::juce_audio_devices juce::juce_dsp juce::juce_gui_extra juce::juce_events PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
           EOF
 
           cat > AILiveBand.jucer <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.0.2" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.1.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
             <MAINGROUP id="m" name="AI Live Band">
               <GROUP id="g" name="Source">
                 <FILE id="f1" name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
@@ -2394,6 +2501,7 @@ jobs:
                 <FILE id="f22" name="Config.h" compile="0" resource="0" file="Source/Config.h"/>
                 <FILE id="f23" name="GMNames.h" compile="0" resource="0" file="Source/GMNames.h"/>
                 <FILE id="f24" name="tsf.h" compile="0" resource="0" file="Source/tsf.h"/>
+                <FILE id="f26" name="LiveBandSessionController.h" compile="0" resource="0" file="Source/LiveBandSessionController.h"/>
               </GROUP>
               <GROUP id="g2" name="BinaryData">
                 <FILE id="f25" name="SoundFont.sf2" compile="0" resource="1" file="assets/SoundFont.sf2"/>
@@ -2464,6 +2572,7 @@ jobs:
             "Source/KeyEstimator.cpp" "Source/KeyEstimator.h"
             "Source/TempoEstimator.cpp" "Source/TempoEstimator.h"
             "Source/Arranger.cpp" "Source/Arranger.h"
+            "Source/LiveBandSessionController.h"
             "Source/SoundFontSynth.cpp" "Source/SoundFontSynth.h"
             "Source/Config.h" "Source/GMNames.h" "Source/tsf.h"
             "android_bridge/java/com/ailive/band/OkHttpWsBridge.kt"
@@ -2535,9 +2644,7 @@ jobs:
           cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DIXWEBSOCKET_USE_TLS=OFF -DUSE_MBEDTLS=OFF
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
           $artDir = "build-win/AILiveBand_artefacts/Release"
-          if (-not (Test-Path $artDir)) {
-            throw "Release artefacts directory not found: $artDir"
-          }
+          if (-not (Test-Path $artDir)) { throw "Release artefacts directory not found: $artDir" }
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
           Copy-Item -Recurse -Force "$artDir/*" dist-win/
           Compress-Archive -Path dist-win/* -DestinationPath artifacts-windows.zip -Force
@@ -2557,7 +2664,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v17-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v18-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2585,7 +2692,6 @@ jobs:
           JUCE_SRC="$PWD/build-android-arm64-v8a/_deps/juce-src"
           MODULES_DIR="$JUCE_SRC/modules"
           PROJUCER_MAKE_DIR="$JUCE_SRC/extras/Projucer/Builds/LinuxMakefile"
-
           make -C "$PROJUCER_MAKE_DIR" CONFIG=Release -j"$(nproc)"
           PROJUCER_BIN="$PROJUCER_MAKE_DIR/build/Projucer"
 
@@ -2593,8 +2699,7 @@ jobs:
           import os, sys, xml.etree.ElementTree as ET
           jucer_path, modules_dir = sys.argv[1], os.path.abspath(sys.argv[2])
           rel_modules = os.path.relpath(modules_dir, os.path.dirname(os.path.abspath(jucer_path))).replace("\\", "/")
-          tree = ET.parse(jucer_path)
-          root = tree.getroot()
+          tree = ET.parse(jucer_path); root = tree.getroot()
           module_ids = [m.get("id") for m in root.findall("./MODULES/MODULE") if m.get("id")]
           for m in root.findall("./MODULES/MODULE"): m.set("useGlobalPath", "0")
           for exp in root.findall("./EXPORTFORMATS/*"):
@@ -2609,9 +2714,7 @@ jobs:
 
           python3 - "$PWD/Builds/Android/app/src/main/AndroidManifest.xml" <<'PYEOF'
           import sys, xml.etree.ElementTree as ET
-          path = sys.argv[1]
-          NS = "http://schemas.android.com/apk/res/android"
-          ET.register_namespace("android", NS)
+          path = sys.argv[1]; NS = "http://schemas.android.com/apk/res/android"; ET.register_namespace("android", NS)
           tree = ET.parse(path); root = tree.getroot()
           existing = {el.get(f"{{{NS}}}name") for el in root.findall("uses-permission")}
           for perm in ("android.permission.RECORD_AUDIO", "android.permission.INTERNET"):
@@ -2629,32 +2732,17 @@ jobs:
 
           python3 - "$PWD/Builds/Android" <<'PYEOF'
           import pathlib, sys
-
-          proj = pathlib.Path(sys.argv[1])
-          main = proj / "app/src/main"
-
+          proj = pathlib.Path(sys.argv[1]); main = proj / "app/src/main"
           prov = main / "java/com/ailive/band/WsBridgeInitProvider.java"
           prov.parent.mkdir(parents=True, exist_ok=True)
           prov.write_text("""package com.ailive.band;
-
-          import android.content.ContentProvider;
-          import android.content.ContentValues;
-          import android.database.Cursor;
-          import android.net.Uri;
-          import android.util.Log;
-
+          import android.content.ContentProvider; import android.content.ContentValues; import android.database.Cursor; import android.net.Uri; import android.util.Log;
           public class WsBridgeInitProvider extends ContentProvider {
-              @Override
-              public boolean onCreate() {
-                  try {
-                      OkHttpWsBridge.initBridge(getContext());
-                      Log.i("AiLiveWsBridge", "WsBridgeInitProvider called initBridge()");
-                  } catch (Throwable t) {
-                      Log.e("AiLiveWsBridge", "WsBridgeInitProvider failed", t);
-                  }
+              @Override public boolean onCreate() {
+                  try { OkHttpWsBridge.initBridge(getContext()); Log.i("AiLiveWsBridge", "WsBridgeInitProvider called initBridge()"); }
+                  catch (Throwable t) { Log.e("AiLiveWsBridge", "WsBridgeInitProvider failed", t); }
                   return true;
               }
-
               @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }
               @Override public String getType(Uri u) { return null; }
               @Override public Uri insert(Uri u, ContentValues v) { return null; }
@@ -2662,45 +2750,30 @@ jobs:
               @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
           }
           """, encoding="utf-8")
-
-          manifest = main / "AndroidManifest.xml"
-          m_text = manifest.read_text(encoding="utf-8")
-          entry = (
-              '    <provider android:name="com.ailive.band.WsBridgeInitProvider" '
-              'android:authorities="${applicationId}.wsbridgeinit" '
-              'android:exported="false" android:initOrder="100" />\n'
-          )
+          manifest = main / "AndroidManifest.xml"; m_text = manifest.read_text(encoding="utf-8")
+          entry = '    <provider android:name="com.ailive.band.WsBridgeInitProvider" android:authorities="${applicationId}.wsbridgeinit" android:exported="false" android:initOrder="100" />\n'
           if "WsBridgeInitProvider" not in m_text and "</application>" in m_text:
-              m_text = m_text.replace("</application>", entry + "  </application>", 1)
-              manifest.write_text(m_text, encoding="utf-8")
-
+              manifest.write_text(m_text.replace("</application>", entry + "  </application>", 1), encoding="utf-8")
           for src_file in list(main.rglob("*.java")) + list(main.rglob("*.kt")):
-              if src_file.name in ("OkHttpWsBridge.kt", "WsBridgeInitProvider.java"):
-                  continue
+              if src_file.name in ("OkHttpWsBridge.kt", "WsBridgeInitProvider.java"): continue
               src = src_file.read_text(encoding="utf-8")
               if "onCreate(" in src and "OkHttpWsBridge.initBridge" not in src and src_file.suffix == ".java":
-                  src = src.replace(
-                      "super.onCreate(savedInstanceState);",
-                      "super.onCreate(savedInstanceState);\n        try { com.ailive.band.OkHttpWsBridge.initBridge(getApplicationContext()); } catch (Throwable ignored) {}",
-                      1,
-                  )
-                  src_file.write_text(src, encoding="utf-8")
+                  src_file.write_text(src.replace("super.onCreate(savedInstanceState);", "super.onCreate(savedInstanceState);\n        try { com.ailive.band.OkHttpWsBridge.initBridge(getApplicationContext()); } catch (Throwable ignored) {}", 1), encoding="utf-8")
           PYEOF
 
           cat > "$PWD/Builds/Android/app/proguard-rules.pro" <<'EOF'
           -keep class com.ailive.band.OkHttpWsBridge { *; }
-          -keepclassmembers class com.ailive.band.OkHttpWsBridge {
-              @JvmStatic public *;
-          }
+          -keepclassmembers class com.ailive.band.OkHttpWsBridge { @JvmStatic public *; }
           -keep class com.ailive.band.WsBridgeInitProvider { *; }
           EOF
 
           RAW_FLAG=1
           if [ "${AFRINODE_SEND_RAW_AUDIO}" = "false" ]; then RAW_FLAG=0; fi
 
-          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$APP_SRC_CPP" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" "$RAW_FLAG" <<'PYEOF'
+          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$APP_SRC_CPP" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" "$RAW_FLAG" "$AFRINODE_ENGINE_MODE" "$AFRINODE_BYO_MRT3_URL" <<'PYEOF'
           import os, sys
-          cmake_path, bridge_cpp_dir, ws_url, ws_token, raw_flag = sys.argv[1], os.path.abspath(sys.argv[2]).replace("\\", "/"), sys.argv[3], sys.argv[4], sys.argv[5]
+          cmake_path, bridge_cpp_dir, ws_url, ws_token, raw_flag, engine_mode, byo_url = sys.argv[1:8]
+          bridge_cpp_dir = os.path.abspath(bridge_cpp_dir).replace("\\", "/")
           content = open(cmake_path, "r", encoding="utf-8").read()
           if "AFRINODE_OKHTTP_BRIDGE_INJECTED" not in content:
               snippet = "\n".join([
@@ -2709,7 +2782,7 @@ jobs:
                   f'target_include_directories(juce_jni PRIVATE "{bridge_cpp_dir}")',
                   'find_library(log-lib log)',
                   'target_link_libraries(juce_jni ${log-lib})',
-                  f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag} AFRINODE_LOW_RAM_SF2=1)',
+                  f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_DEFAULT_ENGINE_MODE="{engine_mode}" AFRINODE_DEFAULT_BYO_MRT3_URL="{byo_url}" AFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag} AFRINODE_LOW_RAM_SF2=1)',
               ]) + "\n"
               marker = "target_link_libraries(juce_jni"
               idx = content.find(marker)
@@ -2719,82 +2792,29 @@ jobs:
 
           python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/build.gradle" "$KOTLIN_VERSION" <<'PYEOF'
           import pathlib, re, sys
-
-          app_gradle = pathlib.Path(sys.argv[1])
-          root_gradle = pathlib.Path(sys.argv[2])
-          kotlin_ver = sys.argv[3]
+          app_gradle, root_gradle, kotlin_ver = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
           app_text = app_gradle.read_text(encoding="utf-8")
-
           if "kotlin-android" not in app_text and "org.jetbrains.kotlin.android" not in app_text:
               if "apply plugin: 'com.android.application'" in app_text:
-                  app_text = app_text.replace(
-                      "apply plugin: 'com.android.application'",
-                      "apply plugin: 'com.android.application'\napply plugin: 'kotlin-android'",
-                      1,
-                  )
-              elif "id 'com.android.application'" in app_text:
-                  app_text = app_text.replace(
-                      "id 'com.android.application'",
-                      f"id 'com.android.application'\n    id 'org.jetbrains.kotlin.android' version '{kotlin_ver}' apply false",
-                      1,
-                  )
-
+                  app_text = app_text.replace("apply plugin: 'com.android.application'", "apply plugin: 'com.android.application'\napply plugin: 'kotlin-android'", 1)
           if "sourceSets" not in app_text and "android {" in app_text:
-              app_text = app_text.replace(
-                  "android {\n",
-                  "android {\n    sourceSets {\n        main.java.srcDirs += 'src/main/kotlin'\n    }\n",
-                  1,
-              )
-
+              app_text = app_text.replace("android {\n", "android {\n    sourceSets {\n        main.java.srcDirs += 'src/main/kotlin'\n    }\n", 1)
           if "compileOptions {" in app_text:
               app_text = re.sub(r"sourceCompatibility\s+JavaVersion\.VERSION_\S+", "sourceCompatibility JavaVersion.VERSION_1_8", app_text)
               app_text = re.sub(r"targetCompatibility\s+JavaVersion\.VERSION_\S+", "targetCompatibility JavaVersion.VERSION_1_8", app_text)
-          elif "android {" in app_text:
-              app_text = app_text.replace(
-                  "android {\n",
-                  "android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }\n",
-                  1,
-              )
-
           if "kotlinOptions {" in app_text:
               app_text = re.sub(r"jvmTarget\s*=\s*['\"][^'\"]+['\"]", "jvmTarget = '1.8'", app_text)
-          elif "compileOptions {" in app_text:
-              app_text = app_text.replace(
-                  "compileOptions {",
-                  "kotlinOptions {\n        jvmTarget = '1.8'\n    }\n    compileOptions {",
-                  1,
-              )
-
           if "ndk {" in app_text and "abiFilters" not in app_text:
-              app_text = app_text.replace(
-                  "ndk {",
-                  'ndk {\n            abiFilters "arm64-v8a", "armeabi-v7a", "x86_64", "x86"',
-                  1,
-              )
-
-          deps_to_add = [
-              "    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n",
-              f"    implementation 'org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}'\n",
-          ]
-          for dep in deps_to_add:
+              app_text = app_text.replace("ndk {", 'ndk {\n            abiFilters "arm64-v8a", "armeabi-v7a", "x86_64", "x86"', 1)
+          for dep in ["    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n", f"    implementation 'org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}'\n"]:
               pkg = dep.split("'")[1]
               if pkg not in app_text:
-                  if "dependencies {" in app_text:
-                      app_text = app_text.replace("dependencies {\n", "dependencies {\n" + dep, 1)
-                  else:
-                      app_text += "\ndependencies {\n" + dep + "}\n"
-
+                  app_text = app_text.replace("dependencies {\n", "dependencies {\n" + dep, 1) if "dependencies {" in app_text else app_text + "\ndependencies {\n" + dep + "}\n"
           app_gradle.write_text(app_text, encoding="utf-8")
-
           if root_gradle.exists():
               root_text = root_gradle.read_text(encoding="utf-8")
               if "kotlin-gradle-plugin" not in root_text and "com.android.tools.build:gradle" in root_text:
-                  root_text = root_text.replace(
-                      "com.android.tools.build:gradle",
-                      f"org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}'\n        classpath 'com.android.tools.build:gradle",
-                      1,
-                  )
-                  root_gradle.write_text(root_text, encoding="utf-8")
+                  root_gradle.write_text(root_text.replace("com.android.tools.build:gradle", f"org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}'\n        classpath 'com.android.tools.build:gradle", 1), encoding="utf-8")
           PYEOF
 
           cd Builds/Android
