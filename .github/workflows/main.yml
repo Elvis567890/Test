@@ -20,6 +20,7 @@ on:
 
 env:
   JUCE_TAG: 8.0.4
+  KOTLIN_VERSION: 1.9.24
   AFRINODE_SERVER_URL: wss://ai-live-d5us.onrender.com/ws/session
   AFRINODE_ACCESS_TOKEN: ai-live-band-2024
 
@@ -2384,7 +2385,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v11-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v12-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2559,19 +2560,75 @@ jobs:
               open(cmake_path, "w", encoding="utf-8").write(content)
           PYEOF
 
-          python3 - "$PWD/Builds/Android/app/build.gradle" <<'PYEOF'
-          import sys
-          p = sys.argv[1]
-          text = open(p, "r", encoding="utf-8").read()
-          if "ndk {" in text and "abiFilters" not in text:
-              text = text.replace("ndk {", 'ndk {\n            abiFilters "arm64-v8a", "armeabi-v7a", "x86_64", "x86"', 1)
-          if "okhttp3:okhttp" not in text:
-              dep_line = "    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n"
-              if "dependencies {" in text:
-                  text = text.replace("dependencies {\n", "dependencies {\n" + dep_line, 1)
-              else:
-                  text += "\ndependencies {\n" + dep_line + "}\n"
-          open(p, "w", encoding="utf-8").write(text)
+          python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/build.gradle" "$KOTLIN_VERSION" <<'PYEOF'
+          import pathlib, sys
+
+          app_gradle = pathlib.Path(sys.argv[1])
+          root_gradle = pathlib.Path(sys.argv[2])
+          kotlin_ver = sys.argv[3]
+
+          app_text = app_gradle.read_text(encoding="utf-8")
+
+          if "kotlin-android" not in app_text and "org.jetbrains.kotlin.android" not in app_text:
+              if "apply plugin: 'com.android.application'" in app_text:
+                  app_text = app_text.replace(
+                      "apply plugin: 'com.android.application'",
+                      "apply plugin: 'com.android.application'\napply plugin: 'kotlin-android'",
+                      1,
+                  )
+              elif "id 'com.android.application'" in app_text:
+                  app_text = app_text.replace(
+                      "id 'com.android.application'",
+                      f"id 'com.android.application'\n    id 'org.jetbrains.kotlin.android' version '{kotlin_ver}' apply false",
+                      1,
+                  )
+
+          if "sourceSets" not in app_text and "android {" in app_text:
+              app_text = app_text.replace(
+                  "android {\n",
+                  "android {\n    sourceSets {\n        main.java.srcDirs += 'src/main/kotlin'\n    }\n",
+                  1,
+              )
+
+          if "kotlinOptions" not in app_text and "compileOptions {" in app_text:
+              app_text = app_text.replace(
+                  "compileOptions {",
+                  "kotlinOptions {\n        jvmTarget = '17'\n    }\n    compileOptions {",
+                  1,
+              )
+
+          if "ndk {" in app_text and "abiFilters" not in app_text:
+              app_text = app_text.replace(
+                  "ndk {",
+                  'ndk {\n            abiFilters "arm64-v8a", "armeabi-v7a", "x86_64", "x86"',
+                  1,
+              )
+
+          deps_to_add = [
+              "    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n",
+              f"    implementation 'org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}'\n",
+          ]
+          for dep in deps_to_add:
+              pkg = dep.split("'")[1]
+              if pkg not in app_text:
+                  if "dependencies {" in app_text:
+                      app_text = app_text.replace("dependencies {\n", "dependencies {\n" + dep, 1)
+                  else:
+                      app_text += "\ndependencies {\n" + dep + "}\n"
+
+          app_gradle.write_text(app_text, encoding="utf-8")
+          print("PATCHED_APP_GRADLE:", app_gradle)
+
+          if root_gradle.exists():
+              root_text = root_gradle.read_text(encoding="utf-8")
+              if "kotlin-gradle-plugin" not in root_text and "com.android.tools.build:gradle" in root_text:
+                  root_text = root_text.replace(
+                      "com.android.tools.build:gradle",
+                      f"org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}'\n        classpath 'com.android.tools.build:gradle",
+                      1,
+                  )
+                  root_gradle.write_text(root_text, encoding="utf-8")
+                  print("PATCHED_ROOT_GRADLE:", root_gradle)
           PYEOF
 
           cd Builds/Android
