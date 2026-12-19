@@ -438,7 +438,7 @@ jobs:
 
           namespace {
           std::string jstringToStd(JNIEnv* env, jstring s) {
-              if (!s) return {};
+              if (!env || !s) return {};
               const char* chars = env->GetStringUTFChars(s, nullptr);
               std::string out(chars ? chars : "");
               if (chars) env->ReleaseStringUTFChars(s, chars);
@@ -489,6 +489,10 @@ jobs:
                   if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
                   attached = true;
               }
+              if (!env) {
+                  if (attached) jvm->DetachCurrentThread();
+                  return false;
+              }
               jstring jUrl = env->NewStringUTF(wssUrl.c_str());
               env->CallStaticVoidMethod(bridgeClass, midConnect, jUrl);
               env->DeleteLocalRef(jUrl);
@@ -502,6 +506,10 @@ jobs:
               if (jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
                   if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
                   attached = true;
+              }
+              if (!env) {
+                  if (attached) jvm->DetachCurrentThread();
+                  return false;
               }
               jstring jText = env->NewStringUTF(text.c_str());
               jboolean ok = env->CallStaticBooleanMethod(bridgeClass, midSendText, jText);
@@ -517,6 +525,10 @@ jobs:
                   if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
                   attached = true;
               }
+              if (!env) {
+                  if (attached) jvm->DetachCurrentThread();
+                  return false;
+              }
               jbyteArray arr = env->NewByteArray((jsize)size);
               env->SetByteArrayRegion(arr, 0, (jsize)size, reinterpret_cast<const jbyte*>(data));
               jboolean ok = env->CallStaticBooleanMethod(bridgeClass, midSendBinary, arr);
@@ -531,6 +543,10 @@ jobs:
               if (jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
                   if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
                   attached = true;
+              }
+              if (!env) {
+                  if (attached) jvm->DetachCurrentThread();
+                  return;
               }
               env->CallStaticVoidMethod(bridgeClass, midDisconnect);
               if (attached) jvm->DetachCurrentThread();
@@ -650,7 +666,6 @@ jobs:
           #include <JuceHeader.h>
           #include "MainComponent.h"
           #if JUCE_ANDROID
-          #include <jni.h>
           #include "../android_bridge/cpp/AndroidWsBridge.h"
           #endif
 
@@ -661,6 +676,10 @@ jobs:
               bool moreThanOneInstanceAllowed() override { return true; }
 
               void initialise(const juce::String&) override {
+                 #if JUCE_ANDROID
+                  if (auto* vm = juce::getJavaVM())
+                      ai_live::AndroidWsBridge::instance().init(vm, {});
+                 #endif
                   mainWindow = std::make_unique<MainWindow>(getApplicationName());
               }
 
@@ -698,14 +717,6 @@ jobs:
           };
 
           START_JUCE_APPLICATION(AILiveBandApplication)
-
-          #if JUCE_ANDROID
-          extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*);
-          extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
-              ai_live::AndroidWsBridge::instance().init(vm, {});
-              return JNI_VERSION_1_6;
-          }
-          #endif
           EOF
 
           cat > Source/PitchDetector.h <<'EOF'
@@ -1530,7 +1541,8 @@ jobs:
                   const juce::ScopedLock sl(statusLock);
                   statusDetail = "ws error: " + juce::String(reason);
               };
-              ai_live::AndroidWsBridge::instance().init(nullptr, std::move(cb));
+              JavaVM* vm = juce::getJavaVM();
+              ai_live::AndroidWsBridge::instance().init(vm, std::move(cb));
               if (!ai_live::AndroidWsBridge::instance().connect(dial.toStdString())) {
                   connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
                   const juce::ScopedLock sl(statusLock);
