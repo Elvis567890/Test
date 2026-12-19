@@ -1549,7 +1549,7 @@ jobs:
                   const juce::ScopedLock sl(statusLock);
                   statusDetail = "ws error: " + juce::String(reason);
               };
-              ai_live::AndroidWsBridge::instance().initFromJniEnv(juce::getEnv(), std::move(cb));
+              ai_live::AndroidWsBridge::instance().initFromJniEnv(getEnv(), std::move(cb));
               if (!ai_live::AndroidWsBridge::instance().connect(dial.toStdString())) {
                   connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
                   const juce::ScopedLock sl(statusLock);
