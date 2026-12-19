@@ -2263,7 +2263,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v6-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v7-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2371,7 +2371,7 @@ jobs:
           if "ndk {" in text and "abiFilters" not in text:
               text = text.replace("ndk {", 'ndk {\n            abiFilters "arm64-v8a", "armeabi-v7a", "x86_64", "x86"', 1)
           if "okhttp3:okhttp" not in text:
-              dep_line = "    implementation 'com.squareup.okhttp3:okhttp:5.5.1'\n"
+              dep_line = "    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n"
               if "dependencies {" in text:
                   text = text.replace("dependencies {\n", "dependencies {\n" + dep_line, 1)
               else:
