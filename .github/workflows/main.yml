@@ -57,8 +57,8 @@ jobs:
       - name: Write full application sources, server, and baseline docs
         run: |
           set -euo pipefail
-          rm -rf Source assets server
-          mkdir -p Source assets server .cache/sf2
+          rm -rf Source assets server android_bridge
+          mkdir -p Source assets server .cache/sf2 android_bridge/java/com/ailive/band android_bridge/cpp
 
           cat > server/requirements.txt <<'EOF'
           fastapi>=0.115.0
@@ -281,7 +281,7 @@ jobs:
           cat > AFRINODE_FULL_BAND_BASELINE.md <<'EOF'
           # AFRINODE AI Live Band — Baseline Audit
           - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth.
-          - Transport (Arranger): ixwebsocket RAW1 PCM + JSON state/cue streaming to configured WS endpoint.
+          - Transport (Arranger): OkHttp WSS bridge on Android (system TLS), ixwebsocket on desktop/Linux.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_ROADMAP.md <<'EOF'
@@ -291,6 +291,266 @@ jobs:
 
           cat > AFRINODE_DEVELOPMENT_PROGRESS.json <<'EOF'
           {"project":"AFRINODE AI Live Band","version":"1.0.0","status":"ready"}
+          EOF
+
+          cat > android_bridge/java/com/ailive/band/OkHttpWsBridge.kt <<'EOF'
+          package com.ailive.band
+
+          import android.os.SystemClock
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.Response
+          import okhttp3.WebSocket
+          import okhttp3.WebSocketListener
+          import java.util.concurrent.TimeUnit
+          import java.util.concurrent.atomic.AtomicBoolean
+          import java.util.concurrent.atomic.AtomicLong
+
+          object OkHttpWsBridge {
+              private val running = AtomicBoolean(false)
+              private val lastSendMs = AtomicLong(0L)
+
+              @Volatile
+              private var socket: WebSocket? = null
+
+              private val client: OkHttpClient by lazy {
+                  OkHttpClient.Builder()
+                      .connectTimeout(15, TimeUnit.SECONDS)
+                      .readTimeout(0, TimeUnit.MILLISECONDS)
+                      .pingInterval(15, TimeUnit.SECONDS)
+                      .retryOnConnectionFailure(true)
+                      .build()
+              }
+
+              @JvmStatic
+              fun connect(url: String) {
+                  disconnect()
+                  running.set(true)
+                  val req = Request.Builder().url(url).build()
+                  socket = client.newWebSocket(req, object : WebSocketListener() {
+                      override fun onOpen(webSocket: WebSocket, response: Response) {
+                          lastSendMs.set(SystemClock.elapsedRealtime())
+                          nativeOnWsOpen()
+                      }
+
+                      override fun onMessage(webSocket: WebSocket, text: String) {
+                          val now = SystemClock.elapsedRealtime()
+                          val sent = lastSendMs.get()
+                          val rtt = if (sent > 0L) (now - sent).coerceAtMost(9999L).toInt() else -1
+                          nativeOnWsMessage(text, rtt)
+                      }
+
+                      override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                          webSocket.close(code, reason)
+                      }
+
+                      override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                          running.set(false)
+                          nativeOnWsClosed(code, reason)
+                      }
+
+                      override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                          running.set(false)
+                          nativeOnWsError(t.message ?: response?.message ?: "wss connection failed")
+                      }
+                  })
+              }
+
+              @JvmStatic
+              fun sendText(text: String): Boolean {
+                  val ws = socket ?: return false
+                  if (!running.get()) return false
+                  lastSendMs.set(SystemClock.elapsedRealtime())
+                  return ws.send(text)
+              }
+
+              @JvmStatic
+              fun sendBinary(bytes: ByteArray): Boolean {
+                  val ws = socket ?: return false
+                  if (!running.get()) return false
+                  return ws.send(okio.ByteString.of(*bytes))
+              }
+
+              @JvmStatic
+              fun disconnect() {
+                  running.set(false)
+                  socket?.close(1000, "client_disconnect")
+                  socket = null
+              }
+
+              @JvmStatic external fun nativeOnWsOpen()
+              @JvmStatic external fun nativeOnWsMessage(jsonText: String, rttMs: Int)
+              @JvmStatic external fun nativeOnWsClosed(code: Int, reason: String)
+              @JvmStatic external fun nativeOnWsError(reason: String)
+          }
+          EOF
+
+          cat > android_bridge/cpp/AndroidWsBridge.h <<'EOF'
+          #pragma once
+          #include <jni.h>
+          #include <cstdint>
+          #include <functional>
+          #include <string>
+
+          namespace ai_live {
+
+          struct WsCallbacks {
+              std::function<void()> onOpen;
+              std::function<void(const std::string& jsonText, int rttMs)> onMessage;
+              std::function<void(int code, const std::string& reason)> onClosed;
+              std::function<void(const std::string& reason)> onError;
+          };
+
+          class AndroidWsBridge {
+          public:
+              static AndroidWsBridge& instance();
+              void init(JavaVM* vm, WsCallbacks callbacks);
+              bool connect(const std::string& wssUrl);
+              bool sendText(const std::string& text);
+              bool sendBinary(const uint8_t* data, size_t size);
+              void disconnect();
+
+              void dispatchOpen();
+              void dispatchMessage(const std::string& jsonText, int rttMs);
+              void dispatchClosed(int code, const std::string& reason);
+              void dispatchError(const std::string& reason);
+
+          private:
+              JavaVM* jvm = nullptr;
+              jclass bridgeClass = nullptr;
+              jmethodID midConnect = nullptr;
+              jmethodID midSendText = nullptr;
+              jmethodID midSendBinary = nullptr;
+              jmethodID midDisconnect = nullptr;
+              WsCallbacks callbacks;
+          };
+
+          } // namespace ai_live
+          EOF
+
+          cat > android_bridge/cpp/AndroidWsBridge.cpp <<'EOF'
+          #include "AndroidWsBridge.h"
+          #include <android/log.h>
+
+          #define WS_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AiLiveWsBridge", __VA_ARGS__)
+
+          namespace ai_live {
+
+          namespace {
+          std::string jstringToStd(JNIEnv* env, jstring s) {
+              if (!s) return {};
+              const char* chars = env->GetStringUTFChars(s, nullptr);
+              std::string out(chars ? chars : "");
+              if (chars) env->ReleaseStringUTFChars(s, chars);
+              return out;
+          }
+          } // namespace
+
+          AndroidWsBridge& AndroidWsBridge::instance() {
+              static AndroidWsBridge inst;
+              return inst;
+          }
+
+          void AndroidWsBridge::init(JavaVM* vm, WsCallbacks cb) {
+              jvm = vm;
+              callbacks = std::move(cb);
+              if (!jvm) return;
+              JNIEnv* env = nullptr;
+              if (jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) return;
+              jclass localCls = env->FindClass("com/ailive/band/OkHttpWsBridge");
+              if (!localCls) { env->ExceptionClear(); return; }
+              bridgeClass = reinterpret_cast<jclass>(env->NewGlobalRef(localCls));
+              env->DeleteLocalRef(localCls);
+              midConnect = env->GetStaticMethodID(bridgeClass, "connect", "(Ljava/lang/String;)V");
+              midSendText = env->GetStaticMethodID(bridgeClass, "sendText", "(Ljava/lang/String;)Z");
+              midSendBinary = env->GetStaticMethodID(bridgeClass, "sendBinary", "([B)Z");
+              midDisconnect = env->GetStaticMethodID(bridgeClass, "disconnect", "()V");
+          }
+
+          bool AndroidWsBridge::connect(const std::string& wssUrl) {
+              if (!jvm || !bridgeClass || !midConnect) return false;
+              JNIEnv* env = nullptr; bool attached = false;
+              if (jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+                  if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
+                  attached = true;
+              }
+              jstring jUrl = env->NewStringUTF(wssUrl.c_str());
+              env->CallStaticVoidMethod(bridgeClass, midConnect, jUrl);
+              env->DeleteLocalRef(jUrl);
+              if (attached) jvm->DetachCurrentThread();
+              return true;
+          }
+
+          bool AndroidWsBridge::sendText(const std::string& text) {
+              if (!jvm || !bridgeClass || !midSendText) return false;
+              JNIEnv* env = nullptr; bool attached = false;
+              if (jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+                  if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
+                  attached = true;
+              }
+              jstring jText = env->NewStringUTF(text.c_str());
+              jboolean ok = env->CallStaticBooleanMethod(bridgeClass, midSendText, jText);
+              env->DeleteLocalRef(jText);
+              if (attached) jvm->DetachCurrentThread();
+              return ok == JNI_TRUE;
+          }
+
+          bool AndroidWsBridge::sendBinary(const uint8_t* data, size_t size) {
+              if (!jvm || !bridgeClass || !midSendBinary || !data || size == 0) return false;
+              JNIEnv* env = nullptr; bool attached = false;
+              if (jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+                  if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
+                  attached = true;
+              }
+              jbyteArray arr = env->NewByteArray((jsize)size);
+              env->SetByteArrayRegion(arr, 0, (jsize)size, reinterpret_cast<const jbyte*>(data));
+              jboolean ok = env->CallStaticBooleanMethod(bridgeClass, midSendBinary, arr);
+              env->DeleteLocalRef(arr);
+              if (attached) jvm->DetachCurrentThread();
+              return ok == JNI_TRUE;
+          }
+
+          void AndroidWsBridge::disconnect() {
+              if (!jvm || !bridgeClass || !midDisconnect) return;
+              JNIEnv* env = nullptr; bool attached = false;
+              if (jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+                  if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+                  attached = true;
+              }
+              env->CallStaticVoidMethod(bridgeClass, midDisconnect);
+              if (attached) jvm->DetachCurrentThread();
+          }
+
+          void AndroidWsBridge::dispatchOpen() { if (callbacks.onOpen) callbacks.onOpen(); }
+          void AndroidWsBridge::dispatchMessage(const std::string& jsonText, int rttMs) { if (callbacks.onMessage) callbacks.onMessage(jsonText, rttMs); }
+          void AndroidWsBridge::dispatchClosed(int code, const std::string& reason) { if (callbacks.onClosed) callbacks.onClosed(code, reason); }
+          void AndroidWsBridge::dispatchError(const std::string& reason) { WS_LOGE("WS error: %s", reason.c_str()); if (callbacks.onError) callbacks.onError(reason); }
+
+          } // namespace ai_live
+
+          extern "C" {
+
+          JNIEXPORT void JNICALL
+          Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv*, jclass) {
+              ai_live::AndroidWsBridge::instance().dispatchOpen();
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_ailive_band_OkHttpWsBridge_nativeOnWsMessage(JNIEnv* env, jclass, jstring jsonText, jint rttMs) {
+              ai_live::AndroidWsBridge::instance().dispatchMessage(ai_live::jstringToStd(env, jsonText), rttMs);
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_ailive_band_OkHttpWsBridge_nativeOnWsClosed(JNIEnv*, jclass, jint code, jstring reason) {
+              ai_live::AndroidWsBridge::instance().dispatchClosed(code, ai_live::jstringToStd(env, reason));
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_ailive_band_OkHttpWsBridge_nativeOnWsError(JNIEnv* env, jclass, jstring reason) {
+              ai_live::AndroidWsBridge::instance().dispatchError(ai_live::jstringToStd(env, reason));
+          }
+
+          }
           EOF
 
           cat > Source/Config.h <<'EOF'
@@ -303,12 +563,10 @@ jobs:
               static juce::String serverUrl() {
                   if (const char* envUrl = std::getenv("AFRINODE_SERVER_URL")) {
                       juce::String u = juce::String::fromUTF8(envUrl).trim();
-                      if (u.isNotEmpty())
-                          return u;
+                      if (u.isNotEmpty()) return u;
                   }
                   juce::String stored = load().getValue("serverUrl", "").trim();
-                  if (stored.isNotEmpty())
-                      return stored;
+                  if (stored.isNotEmpty()) return stored;
                  #ifdef AFRINODE_DEFAULT_SERVER_URL
                   return juce::String(AFRINODE_DEFAULT_SERVER_URL).trim();
                  #else
@@ -319,36 +577,16 @@ jobs:
               static juce::String accessToken() {
                   if (const char* envTok = std::getenv("AFRINODE_ACCESS_TOKEN")) {
                       juce::String t = juce::String::fromUTF8(envTok).trim();
-                      if (t.isNotEmpty())
-                          return t;
+                      if (t.isNotEmpty()) return t;
                   }
                   juce::String stored = load().getValue("accessToken", "").trim();
-                  if (stored.isNotEmpty())
-                      return stored;
+                  if (stored.isNotEmpty()) return stored;
                  #ifdef AFRINODE_BUILD_TOKEN
                   return juce::String(AFRINODE_BUILD_TOKEN).trim();
                  #else
                   return juce::String("ai-live-band-2024");
                  #endif
               }
-
-              static juce::String singerId() {
-                  juce::String s = load().getValue("singerId", "default_singer").trim();
-                  return s.isNotEmpty() ? s : juce::String("default_singer");
-              }
-
-              static bool allowSingerMemory() { return load().getBoolValue("allowSingerMemory", true); }
-              static bool consentGiven()         { return load().getBoolValue("consent", true); }
-              static bool contributeToTraining() { return load().getBoolValue("contributeToTraining", false); }
-              static int  retentionDays()        { return (int)load().getIntValue("retentionDays", 7); }
-
-              static void setServerUrl(const juce::String& u)       { save("serverUrl", u.trim()); }
-              static void setAccessToken(const juce::String& t)     { save("accessToken", t.trim()); }
-              static void setSingerId(const juce::String& s)        { save("singerId", s.trim()); }
-              static void setAllowSingerMemory(bool v)              { save("allowSingerMemory", v); }
-              static void setConsentGiven(bool v)                   { save("consent", v); }
-              static void setContributeToTraining(bool v)           { save("contributeToTraining", v); }
-              static void setRetentionDays(int d)                   { save("retentionDays", d); }
 
           private:
               static juce::PropertiesFile& load() {
@@ -359,11 +597,6 @@ jobs:
                   o.osxLibrarySubFolder = "Application Support";
                   static juce::PropertiesFile f(o);
                   return f;
-              }
-
-              static void save(const juce::String& k, const juce::var& v) {
-                  load().setValue(k, v);
-                  load().saveIfNeeded();
               }
           };
           EOF
@@ -396,6 +629,10 @@ jobs:
           cat > Source/Main.cpp <<'EOF'
           #include <JuceHeader.h>
           #include "MainComponent.h"
+          #if JUCE_ANDROID
+          #include <jni.h>
+          #include "../android_bridge/cpp/AndroidWsBridge.h"
+          #endif
 
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
@@ -441,6 +678,13 @@ jobs:
           };
 
           START_JUCE_APPLICATION(AILiveBandApplication)
+
+          #if JUCE_ANDROID
+          extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+              ai_live::AndroidWsBridge::instance().init(vm, {});
+              return JNI_VERSION_1_6;
+          }
+          #endif
           EOF
 
           cat > Source/PitchDetector.h <<'EOF'
@@ -1160,7 +1404,9 @@ jobs:
           #include <string>
           #include <vector>
 
+          #if !JUCE_ANDROID
           namespace ix { class WebSocket; }
+          #endif
 
           struct AudioChunkHeaderMeta {
               juce::String sessionId; uint64_t seq = 0; int64_t tMs = 0; bool consent = true;
@@ -1191,7 +1437,11 @@ jobs:
               bool consumeJustOpened();
           private:
               void handleMessage(const std::string& text);
+             #if JUCE_ANDROID
+              bool androidBridgeRegistered = false;
+             #else
               std::unique_ptr<ix::WebSocket> webSocket;
+             #endif
               std::atomic<ConnectionState> connectionState{ConnectionState::Disconnected};
               std::atomic<bool> justOpened{false};
               std::atomic<float> rttMs{-1.0f};
@@ -1203,14 +1453,28 @@ jobs:
           EOF
 
           cat > Source/Arranger.cpp <<'EOF'
-          #include <ixwebsocket/IXNetSystem.h>
-          #include <ixwebsocket/IXWebSocket.h>
           #include "Arranger.h"
           #include "Config.h"
           #include <cstring>
 
-          Arranger::Arranger() { ix::initNetSystem(); }
-          Arranger::~Arranger() { stop(); ix::uninitNetSystem(); }
+          #if JUCE_ANDROID
+          #include "../android_bridge/cpp/AndroidWsBridge.h"
+          #else
+          #include <ixwebsocket/IXNetSystem.h>
+          #include <ixwebsocket/IXWebSocket.h>
+          #endif
+
+          Arranger::Arranger() {
+             #if !JUCE_ANDROID
+              ix::initNetSystem();
+             #endif
+          }
+          Arranger::~Arranger() {
+              stop();
+             #if !JUCE_ANDROID
+              ix::uninitNetSystem();
+             #endif
+          }
 
           void Arranger::start() {
               stop();
@@ -1221,6 +1485,39 @@ jobs:
               juce::String dial = tok.isNotEmpty() && !baseUrl.contains("token=")
                   ? baseUrl + (baseUrl.contains("?") ? "&" : "?") + "token=" + juce::URL::addEscapeChars(tok, false)
                   : baseUrl;
+
+             #if JUCE_ANDROID
+              ai_live::WsCallbacks cb;
+              cb.onOpen = [this]() {
+                  connectionState.store(ConnectionState::Connected, std::memory_order_release);
+                  justOpened.store(true, std::memory_order_release);
+                  lastPingSentMs.store(juce::Time::getMillisecondCounterHiRes());
+                  const juce::ScopedLock sl(statusLock);
+                  statusDetail = "connected";
+              };
+              cb.onMessage = [this](const std::string& text, int rtt) {
+                  if (rtt >= 0) rttMs.store((float)rtt, std::memory_order_relaxed);
+                  handleMessage(text);
+              };
+              cb.onClosed = [this](int, const std::string&) {
+                  connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
+                  rttMs.store(-1.0f);
+                  const juce::ScopedLock sl(statusLock);
+                  statusDetail = "closed";
+              };
+              cb.onError = [this](const std::string& reason) {
+                  connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
+                  rttMs.store(-1.0f);
+                  const juce::ScopedLock sl(statusLock);
+                  statusDetail = "ws error: " + juce::String(reason);
+              };
+              ai_live::AndroidWsBridge::instance().init(juce::getGlobalJavaVM(), std::move(cb));
+              if (!ai_live::AndroidWsBridge::instance().connect(dial.toStdString())) {
+                  connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
+                  const juce::ScopedLock sl(statusLock);
+                  statusDetail = "ws error: bridge unavailable";
+              }
+             #else
               webSocket = std::make_unique<ix::WebSocket>();
               webSocket->setUrl(dial.toStdString());
               webSocket->disableAutomaticReconnection();
@@ -1246,20 +1543,30 @@ jobs:
                   }
               });
               webSocket->start();
+             #endif
           }
 
           void Arranger::stop() {
+             #if JUCE_ANDROID
+              ai_live::AndroidWsBridge::instance().disconnect();
+             #else
               if (webSocket) { webSocket->stop(); webSocket.reset(); }
+             #endif
               connectionState.store(ConnectionState::Disconnected, std::memory_order_release);
               rttMs.store(-1.0f);
           }
 
           void Arranger::sendStateJson(const juce::String& json) {
-              if (webSocket && isConnected()) webSocket->sendText(json.toStdString());
+              if (!isConnected()) return;
+             #if JUCE_ANDROID
+              ai_live::AndroidWsBridge::instance().sendText(json.toStdString());
+             #else
+              if (webSocket) webSocket->sendText(json.toStdString());
+             #endif
           }
 
           void Arranger::sendAudioChunk(const AudioChunkHeaderMeta& meta, const int16_t* samples, int numSamples) {
-              if (!webSocket || !isConnected() || !samples || numSamples <= 0) return;
+              if (!isConnected() || !samples || numSamples <= 0) return;
               std::string frame;
               frame.reserve(16 + (size_t)numSamples * 2);
               frame.append("RAW1", 4);
@@ -1269,7 +1576,11 @@ jobs:
                   frame.append((const char*)b, 4);
               }
               frame.append((const char*)samples, (size_t)numSamples * 2);
-              webSocket->sendBinary(frame);
+             #if JUCE_ANDROID
+              ai_live::AndroidWsBridge::instance().sendBinary(reinterpret_cast<const uint8_t*>(frame.data()), frame.size());
+             #else
+              if (webSocket) webSocket->sendBinary(frame);
+             #endif
           }
 
           std::vector<std::shared_ptr<PlanPayload>> Arranger::drainPlans() {
@@ -1603,27 +1914,6 @@ jobs:
               FetchContent_MakeAvailable(juce)
           endif()
 
-          if(ANDROID OR WIN32)
-              set(USE_TLS OFF CACHE BOOL "" FORCE)
-              set(USE_SSL OFF CACHE BOOL "" FORCE)
-              set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE)
-          else()
-              set(USE_TLS ON CACHE BOOL "" FORCE)
-          endif()
-
-          set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
-          set(USE_ZLIB OFF CACHE BOOL "" FORCE)
-          set(USE_TEST OFF CACHE BOOL "" FORCE)
-          set(USE_WS OFF CACHE BOOL "" FORCE)
-          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-
-          FetchContent_Declare(
-              ixwebsocket
-              GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
-              GIT_TAG v11.4.4
-          )
-          FetchContent_MakeAvailable(ixwebsocket)
-
           juce_add_binary_data(BinaryData SOURCES assets/SoundFont.sf2)
           juce_add_gui_app(
               AILiveBand
@@ -1635,11 +1925,39 @@ jobs:
           )
           juce_generate_juce_header(AILiveBand)
 
-          target_sources(AILiveBand PRIVATE
-              Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp
-              Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp
-              Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp
-          )
+          if(ANDROID)
+              target_sources(AILiveBand PRIVATE
+                  Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp
+                  Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp
+                  Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp
+                  android_bridge/cpp/AndroidWsBridge.cpp
+              )
+              target_include_directories(AILiveBand PRIVATE android_bridge/cpp)
+              find_library(log-lib log)
+              target_link_libraries(AILiveBand PRIVATE ${log-lib})
+          else()
+              set(USE_TLS ON CACHE BOOL "" FORCE)
+              set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+              set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+              set(USE_TEST OFF CACHE BOOL "" FORCE)
+              set(USE_WS OFF CACHE BOOL "" FORCE)
+              set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+              FetchContent_Declare(
+                  ixwebsocket
+                  GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+                  GIT_TAG v11.4.4
+              )
+              FetchContent_MakeAvailable(ixwebsocket)
+
+              target_sources(AILiveBand PRIVATE
+                  Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp
+                  Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp
+                  Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp
+              )
+              target_link_libraries(AILiveBand PRIVATE ixwebsocket)
+          endif()
+
           target_compile_definitions(AILiveBand PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
           if(AFRINODE_LOW_RAM_SF2)
               target_compile_definitions(AILiveBand PRIVATE AFRINODE_LOW_RAM_SF2=1)
@@ -1675,7 +1993,6 @@ jobs:
               juce::juce_dsp
               juce::juce_gui_extra
               juce::juce_events
-              ixwebsocket
               PUBLIC
               juce::juce_recommended_config_flags
               juce::juce_recommended_warning_flags
@@ -1745,7 +2062,7 @@ jobs:
       - name: Guard against retired server IP
         run: |
           set -euo pipefail
-          if grep -rnE "13\.140\.90\.83" Source server CMakeLists.txt AILiveBand.jucer 2>/dev/null; then
+          if grep -rnE "13\.140\.90\.83" Source server android_bridge CMakeLists.txt AILiveBand.jucer 2>/dev/null; then
             echo "::error::Found retired IP 13.140.90.83 in generated sources."
             exit 1
           fi
@@ -1783,6 +2100,9 @@ jobs:
             "Source/Arranger.cpp" "Source/Arranger.h"
             "Source/SoundFontSynth.cpp" "Source/SoundFontSynth.h"
             "Source/Config.h" "Source/GMNames.h" "Source/tsf.h"
+            "android_bridge/java/com/ailive/band/OkHttpWsBridge.kt"
+            "android_bridge/cpp/AndroidWsBridge.h"
+            "android_bridge/cpp/AndroidWsBridge.cpp"
             "assets/SoundFont.sf2" "CMakeLists.txt" "AILiveBand.jucer"
             "server/app.py" "server/requirements.txt"
           )
@@ -1794,7 +2114,7 @@ jobs:
         id: bundle
         run: |
           set -euo pipefail
-          tar -czf prepared-tree.tar.gz Source assets server CMakeLists.txt AILiveBand.jucer \
+          tar -czf prepared-tree.tar.gz Source assets server android_bridge CMakeLists.txt AILiveBand.jucer \
             AFRINODE_FULL_BAND_BASELINE.md AFRINODE_DEVELOPMENT_ROADMAP.md AFRINODE_DEVELOPMENT_PROGRESS.json
           echo "tree_hash=$(sha256sum prepared-tree.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
@@ -1846,7 +2166,7 @@ jobs:
       - shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DUSE_MBEDTLS=OFF
+          cmake -B build-win -A x64 -DUSE_TLS=ON -DUSE_SSL=ON -DUSE_MBEDTLS=OFF
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
           Copy-Item -Recurse -Force build-win/AILiveBand_artefacts/Release/* dist-win/
@@ -1867,7 +2187,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v4-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v5-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -1894,20 +2214,15 @@ jobs:
               -DANDROID_PLATFORM=android-29 \
               -DAFRINODE_LOW_RAM_SF2=ON \
               -DJUCE_USE_CURL=OFF \
-              -DIXWEBSOCKET_USE_TLS=OFF \
-              -DUSE_TLS=OFF \
-              -DUSE_SSL=OFF \
-              -DUSE_MBEDTLS=OFF \
               -DCMAKE_BUILD_TYPE=Release
             cmake --build "build-android-$abi" --config Release -j"$(nproc)"
           done
-      - name: Generate JUCE Android project, inject permissions, and build APK
+      - name: Generate JUCE Android project, inject OkHttp WSS bridge, and build APK
         run: |
           set -euo pipefail
           JUCE_SRC="$PWD/build-android-arm64-v8a/_deps/juce-src"
           MODULES_DIR="$JUCE_SRC/modules"
           PROJUCER_MAKE_DIR="$JUCE_SRC/extras/Projucer/Builds/LinuxMakefile"
-          IXWS_SRC="$PWD/build-android-arm64-v8a/_deps/ixwebsocket-src"
 
           make -C "$PROJUCER_MAKE_DIR" CONFIG=Release -j"$(nproc)"
           PROJUCER_BIN="$PROJUCER_MAKE_DIR/build/Projucer"
@@ -1943,27 +2258,25 @@ jobs:
           tree.write(path, encoding="utf-8", xml_declaration=True)
           PYEOF
 
-          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$IXWS_SRC" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" <<'PYEOF'
+          APP_SRC_JAVA="$PWD/Builds/Android/app/src/main/java/com/ailive/band"
+          APP_SRC_CPP="$PWD/Builds/Android/app/src/main/cpp/ws_bridge"
+          mkdir -p "$APP_SRC_JAVA" "$APP_SRC_CPP"
+          cp "$PWD/android_bridge/java/com/ailive/band/OkHttpWsBridge.kt" "$APP_SRC_JAVA/OkHttpWsBridge.kt"
+          cp "$PWD/android_bridge/cpp/AndroidWsBridge.h" "$APP_SRC_CPP/AndroidWsBridge.h"
+          cp "$PWD/android_bridge/cpp/AndroidWsBridge.cpp" "$APP_SRC_CPP/AndroidWsBridge.cpp"
+
+          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$APP_SRC_CPP" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" <<'PYEOF'
           import os, sys
-          cmake_path, ixws_src, ws_url, ws_token = sys.argv[1], os.path.abspath(sys.argv[2]).replace("\\", "/"), sys.argv[3], sys.argv[4]
+          cmake_path, bridge_cpp_dir, ws_url, ws_token = sys.argv[1], os.path.abspath(sys.argv[2]).replace("\\", "/"), sys.argv[3], sys.argv[4]
           content = open(cmake_path, "r", encoding="utf-8").read()
-          if "AFRINODE_IXWS_INJECTED" not in content:
+          if "AFRINODE_OKHTTP_BRIDGE_INJECTED" not in content:
               D = "$"
               snippet = "\n".join([
-                  "# AFRINODE_IXWS_INJECTED",
-                  f'set(IXWS_SRC "{ixws_src}")',
-                  f'set(IXWS_BUILD_DIR "{D}{{CMAKE_CURRENT_BINARY_DIR}}/ixws_build")',
-                  'set(USE_TLS OFF CACHE BOOL "" FORCE)',
-                  'set(USE_SSL OFF CACHE BOOL "" FORCE)',
-                  'set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE)',
-                  'set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)',
-                  'set(USE_ZLIB OFF CACHE BOOL "" FORCE)',
-                  'set(USE_TEST OFF CACHE BOOL "" FORCE)',
-                  'set(USE_WS OFF CACHE BOOL "" FORCE)',
-                  'set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)',
-                  f'add_subdirectory("{D}{{IXWS_SRC}}" "{D}{{IXWS_BUILD_DIR}}")',
-                  f'target_include_directories(juce_jni PRIVATE "{D}{{IXWS_SRC}}")',
-                  'target_link_libraries(juce_jni ixwebsocket)',
+                  "# AFRINODE_OKHTTP_BRIDGE_INJECTED",
+                  f'target_sources(juce_jni PRIVATE "{bridge_cpp_dir}/AndroidWsBridge.cpp")',
+                  f'target_include_directories(juce_jni PRIVATE "{bridge_cpp_dir}")',
+                  'find_library(log-lib log)',
+                  'target_link_libraries(juce_jni ${log-lib})',
                   f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_LOW_RAM_SF2=1)',
               ]) + "\n"
               marker = "target_link_libraries(juce_jni"
@@ -1978,6 +2291,12 @@ jobs:
           text = open(p, "r", encoding="utf-8").read()
           if "ndk {" in text and "abiFilters" not in text:
               text = text.replace("ndk {", 'ndk {\n            abiFilters "arm64-v8a", "armeabi-v7a", "x86_64", "x86"', 1)
+          if "okhttp3:okhttp" not in text:
+              dep_line = "    implementation 'com.squareup.okhttp3:okhttp:5.5.1'\n"
+              if "dependencies {" in text:
+                  text = text.replace("dependencies {\n", "dependencies {\n" + dep_line, 1)
+              else:
+                  text += "\ndependencies {\n" + dep_line + "}\n"
           open(p, "w", encoding="utf-8").write(text)
           PYEOF
 
