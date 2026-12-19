@@ -160,7 +160,7 @@ jobs:
                       self.records = self.records[-5000:]
 
           memory = PatternMemory(PATTERNS_PATH)
-          app = FastAPI(title="AFRINODE Live Band Backend", version="1.0.0")
+          app = FastAPI(title="AFRINODE Live Band Backend", version="1.0.1")
 
           def parse_root_pc(chord: str, fallback: int = 0) -> int:
               c = (chord or "").strip()
@@ -317,7 +317,7 @@ jobs:
           EOF
 
           cat > AFRINODE_DEVELOPMENT_PROGRESS.json <<'EOF'
-          {"project":"AFRINODE AI Live Band","version":"1.0.0","status":"ready"}
+          {"project":"AFRINODE AI Live Band","version":"1.0.1","status":"ready"}
           EOF
 
           cat > android_bridge/java/com/ailive/band/OkHttpWsBridge.kt <<'EOF'
@@ -339,6 +339,7 @@ jobs:
           object OkHttpWsBridge {
               private const val TAG = "AiLiveWsBridge"
               private val running = AtomicBoolean(false)
+              private val closingGuard = AtomicBoolean(false)
               private val lastSendMs = AtomicLong(0L)
 
               @Volatile
@@ -354,6 +355,25 @@ jobs:
                       .pingInterval(15, TimeUnit.SECONDS)
                       .retryOnConnectionFailure(true)
                       .build()
+              }
+
+              private fun sanitizeCloseCode(code: Int): Int {
+                  return when {
+                      code < 1000 -> 1000
+                      code == 1004 || code == 1005 || code == 1006 || code == 1015 -> 1000
+                      code in 1012..1014 -> 1001
+                      else -> code
+                  }
+              }
+
+              private fun rootCause(t: Throwable): Throwable {
+                  var cur = t
+                  var depth = 0
+                  while (cur.cause != null && cur.cause !== cur && depth < 8) {
+                      cur = cur.cause!!
+                      depth++
+                  }
+                  return cur
               }
 
               @JvmStatic
@@ -378,16 +398,20 @@ jobs:
 
               @JvmStatic
               fun connect(url: String) {
-                  disconnect()
+                  disconnect(useCancel = true)
+                  closingGuard.set(false)
                   running.set(true)
                   val req = Request.Builder().url(url).build()
                   socket = client.newWebSocket(req, object : WebSocketListener() {
                       override fun onOpen(webSocket: WebSocket, response: Response) {
+                          if (webSocket !== socket) return
+                          closingGuard.set(false)
                           lastSendMs.set(SystemClock.elapsedRealtime())
                           nativeOnWsOpen()
                       }
 
                       override fun onMessage(webSocket: WebSocket, text: String) {
+                          if (webSocket !== socket) return
                           val now = SystemClock.elapsedRealtime()
                           val sent = lastSendMs.get()
                           val rtt = if (sent > 0L) (now - sent).coerceAtMost(9999L).toInt() else -1
@@ -395,20 +419,36 @@ jobs:
                       }
 
                       override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                          webSocket.close(code, reason)
+                          val safeCode = sanitizeCloseCode(code)
+                          val safeReason = reason.take(120).ifBlank { "closing" }
+                          if (closingGuard.compareAndSet(false, true)) {
+                              try {
+                                  webSocket.close(safeCode, safeReason)
+                              } catch (_: IllegalArgumentException) {
+                                  webSocket.cancel()
+                              }
+                          }
                       }
 
                       override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                          val safeCode = sanitizeCloseCode(code)
+                          val safeReason = reason.ifBlank { "closed" }
+                          closingGuard.set(true)
                           running.set(false)
-                          nativeOnWsClosed(code, reason)
+                          if (socket === webSocket) socket = null
+                          nativeOnWsClosed(safeCode, safeReason)
                       }
 
                       override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                          closingGuard.set(true)
                           running.set(false)
-                          val code = response?.code ?: 0
-                          val msg = t.message ?: response?.message ?: "wss connection failed"
-                          Log.e(TAG, "onFailure code=$code msg=$msg", t)
-                          nativeOnWsError(if (code > 0) "HTTP $code: $msg" else msg)
+                          if (socket === webSocket) socket = null
+                          val httpCode = response?.code ?: 0
+                          val cause = rootCause(t)
+                          val msg = cause.message ?: t.message ?: response?.message ?: "wss connection failed"
+                          val detail = if (httpCode > 0) "HTTP $httpCode ${cause.javaClass.simpleName}: $msg" else "${cause.javaClass.simpleName}: $msg"
+                          Log.e(TAG, "onFailure $detail", t)
+                          nativeOnWsError(detail)
                       }
                   })
               }
@@ -416,7 +456,7 @@ jobs:
               @JvmStatic
               fun sendText(text: String): Boolean {
                   val ws = socket ?: return false
-                  if (!running.get()) return false
+                  if (!running.get() || closingGuard.get()) return false
                   lastSendMs.set(SystemClock.elapsedRealtime())
                   return ws.send(text)
               }
@@ -424,15 +464,26 @@ jobs:
               @JvmStatic
               fun sendBinary(bytes: ByteArray): Boolean {
                   val ws = socket ?: return false
-                  if (!running.get()) return false
+                  if (!running.get() || closingGuard.get()) return false
                   return ws.send(bytes.toByteString())
               }
 
               @JvmStatic
-              fun disconnect() {
-                  running.set(false)
-                  socket?.close(1000, "client_disconnect")
+              @JvmOverloads
+              fun disconnect(useCancel: Boolean = false) {
+                  val ws = socket ?: return
                   socket = null
+                  running.set(false)
+                  if (!closingGuard.compareAndSet(false, true)) return
+                  if (useCancel) {
+                      ws.cancel()
+                      return
+                  }
+                  try {
+                      ws.close(1000, "client_disconnect")
+                  } catch (_: IllegalArgumentException) {
+                      ws.cancel()
+                  }
               }
 
               @JvmStatic external fun nativeSetClassLoader(classLoader: ClassLoader)
@@ -737,7 +788,10 @@ jobs:
 
           void AndroidWsBridge::dispatchOpen() { if (callbacks.onOpen) callbacks.onOpen(); }
           void AndroidWsBridge::dispatchMessage(const std::string& jsonText, int rttMs) { if (callbacks.onMessage) callbacks.onMessage(jsonText, rttMs); }
-          void AndroidWsBridge::dispatchClosed(int code, const std::string& reason) { if (callbacks.onClosed) callbacks.onClosed(code, reason); }
+          void AndroidWsBridge::dispatchClosed(int code, const std::string& reason) {
+              int safeCode = (code < 1000 || code == 1004 || code == 1005 || code == 1006 || code == 1015) ? 1000 : code;
+              if (callbacks.onClosed) callbacks.onClosed(safeCode, reason);
+          }
           void AndroidWsBridge::dispatchError(const std::string& reason) { WS_LOGE("WS error: %s", reason.c_str()); if (callbacks.onError) callbacks.onError(reason); }
 
           } // namespace ai_live
@@ -870,7 +924,7 @@ jobs:
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
-              const juce::String getApplicationVersion() override { return "1.0.0"; }
+              const juce::String getApplicationVersion() override { return "1.0.1"; }
               bool moreThanOneInstanceAllowed() override { return true; }
 
               void initialise(const juce::String&) override {
@@ -1679,6 +1733,7 @@ jobs:
           cat > Source/Arranger.cpp <<'EOF'
           #include "Arranger.h"
           #include "Config.h"
+          #include <algorithm>
           #include <cstring>
 
           #if JUCE_ANDROID
@@ -1829,7 +1884,8 @@ jobs:
                       PlanPayload::Event ev;
                       ev.bar = (int)it.getProperty("bar", p->bar);
                       ev.beat = (double)it.getProperty("beat", 0.0);
-                      ev.channel = (int)it.getProperty("channel", 0);
+                      int rawCh = (int)it.getProperty("channel", 0);
+                      ev.channel = juce::jlimit(0, 15, rawCh);
                       ev.midi = (int)it.getProperty("note", it.getProperty("midi", 60));
                       ev.velocity = (float)(double)it.getProperty("velocity", 0.8);
                       ev.duration = (double)it.getProperty("duration", 0.5);
@@ -1840,8 +1896,16 @@ jobs:
               if (mix.isObject()) {
                   for (int ch = 0; ch < 16; ++ch) {
                       auto cm = mix.getProperty(juce::String(ch), {});
+                      if (!cm.isObject() && ch > 0) cm = mix.getProperty(juce::String(ch + 1), {});
                       if (cm.isObject()) {
-                          p->mixer[(size_t)ch] = { true, (int)cm.getProperty("preset", -1), (float)(double)cm.getProperty("volume", 0.8), (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
+                          p->mixer[(size_t)ch] = {
+                              true,
+                              (int)cm.getProperty("preset", -1),
+                              (float)(double)cm.getProperty("volume", 0.8),
+                              (float)(double)cm.getProperty("pan", 0.0),
+                              (bool)cm.getProperty("mute", false),
+                              (float)(double)cm.getProperty("fade", 0.0)
+                          };
                       }
                   }
               }
@@ -2060,7 +2124,7 @@ jobs:
                   scheduler.queuePlan(bandEngine.generateBarPlan(curBar + 1, BandEngine::parseStyle(styleComboBox.getText()), ctx));
               }
               auto snap = scheduler.getInstrumentSnapshot();
-              for (int ch = 0; ch < 16; ++ch) if (snap.ch[ch].present && snap.ch[ch].preset >= 0) channelLabels[ch]->setText(juce::String(ch + 1) + ":" + GM_NAMES[snap.ch[ch].preset], juce::dontSendNotification);
+              for (int ch = 0; ch < 16; ++ch) if (snap.ch[ch].present && snap.ch[ch].preset >= 0) channelLabels[ch]->setText(juce::String(ch + 1) + ":" + GM_NAMES[juce::jlimit(0, 127, snap.ch[ch].preset)], juce::dontSendNotification);
               if (arranger) {
                   stateLabel.setText("Status: " + arranger->getStatusDetail() + " | " + (srvOwns ? "SRV" : "LOC") + " Bar " + juce::String(curBar), juce::dontSendNotification);
                   float rtt = arranger->getRttMs();
@@ -2117,7 +2181,7 @@ jobs:
 
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 1.0.0 LANGUAGES C CXX)
+          project(AILiveBand VERSION 1.0.1 LANGUAGES C CXX)
 
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -2144,7 +2208,7 @@ jobs:
               AILiveBand
               PRODUCT_NAME "AI Live Band"
               COMPANY_NAME "AILiveBand"
-              VERSION "1.0.0"
+              VERSION "1.0.1"
               MICROPHONE_PERMISSION_ENABLED TRUE
               MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
           )
@@ -2238,7 +2302,7 @@ jobs:
 
           cat > AILiveBand.jucer <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.0.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.0.1" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
             <MAINGROUP id="m" name="AI Live Band">
               <GROUP id="g" name="Source">
                 <FILE id="f1" name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
@@ -2428,7 +2492,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v15-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v16-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2442,26 +2506,14 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build g++ pkg-config zip gradle libasound2-dev libjack-jackd2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev libssl-dev
-      - name: Configure and build universal Android ABIs (CMake)
+      - name: Fetch JUCE source for Projucer & Android export
         run: |
           set -euo pipefail
-          rm -rf android-openssl build-android-armeabi-v7a build-android-x86_64 build-android-x86
-          NDK_DIR="/usr/local/lib/android/sdk/ndk/27.3.13750724"
-          TOOLCHAIN="$NDK_DIR/build/cmake/android.toolchain.cmake"
-          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
-            echo "=== Building Android ABI: $abi ==="
-            cmake -B "build-android-$abi" -G Ninja \
-              -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
-              -DANDROID_ABI="$abi" \
-              -DANDROID_PLATFORM=android-29 \
-              -DAFRINODE_LOW_RAM_SF2=ON \
-              -DCMAKE_BUILD_TYPE=Release
-            if ! cmake --build "build-android-$abi" --config Release -j"$(nproc)" 2>&1 | tee "build-$abi.log"; then
-              echo "::error::Build failed for ABI $abi — showing error lines:"
-              grep -n -C 5 "error:" "build-$abi.log" || tail -n 60 "build-$abi.log"
-              exit 1
-            fi
-          done
+          JUCE_SRC="$PWD/build-android-arm64-v8a/_deps/juce-src"
+          if [ ! -d "$JUCE_SRC/extras/Projucer" ]; then
+            rm -rf "$JUCE_SRC"
+            git clone --depth 1 --branch "${JUCE_TAG}" https://github.com/juce-framework/JUCE.git "$JUCE_SRC"
+          fi
       - name: Generate JUCE Android project, inject OkHttp WSS bridge, and build APK
         run: |
           set -euo pipefail
@@ -2545,7 +2597,6 @@ jobs:
               @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
           }
           """, encoding="utf-8")
-          print("WROTE:", prov)
 
           manifest = main / "AndroidManifest.xml"
           m_text = manifest.read_text(encoding="utf-8")
@@ -2557,7 +2608,6 @@ jobs:
           if "WsBridgeInitProvider" not in m_text and "</application>" in m_text:
               m_text = m_text.replace("</application>", entry + "  </application>", 1)
               manifest.write_text(m_text, encoding="utf-8")
-              print("PATCHED:", manifest)
 
           for src_file in list(main.rglob("*.java")) + list(main.rglob("*.kt")):
               if src_file.name in ("OkHttpWsBridge.kt", "WsBridgeInitProvider.java"):
@@ -2570,10 +2620,6 @@ jobs:
                       1,
                   )
                   src_file.write_text(src, encoding="utf-8")
-                  print("PATCHED_ACTIVITY:", src_file)
-
-          kt = main / "java/com/ailive/band/OkHttpWsBridge.kt"
-          print("BRIDGE_KT_EXISTS:", kt.exists(), kt)
           PYEOF
 
           cat > "$PWD/Builds/Android/app/proguard-rules.pro" <<'EOF'
@@ -2609,7 +2655,6 @@ jobs:
           app_gradle = pathlib.Path(sys.argv[1])
           root_gradle = pathlib.Path(sys.argv[2])
           kotlin_ver = sys.argv[3]
-
           app_text = app_gradle.read_text(encoding="utf-8")
 
           if "kotlin-android" not in app_text and "org.jetbrains.kotlin.android" not in app_text:
@@ -2672,7 +2717,6 @@ jobs:
                       app_text += "\ndependencies {\n" + dep + "}\n"
 
           app_gradle.write_text(app_text, encoding="utf-8")
-          print("PATCHED_APP_GRADLE:", app_gradle)
 
           if root_gradle.exists():
               root_text = root_gradle.read_text(encoding="utf-8")
@@ -2683,7 +2727,6 @@ jobs:
                       1,
                   )
                   root_gradle.write_text(root_text, encoding="utf-8")
-                  print("PATCHED_ROOT_GRADLE:", root_gradle)
           PYEOF
 
           cd Builds/Android
@@ -2694,7 +2737,7 @@ jobs:
           fi
           if [ ! -f ./gradlew ]; then gradle wrapper --gradle-version 8.7; fi
           chmod +x ./gradlew
-          export GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx4g\ -XX:MaxMetaspaceSize=1g"
+          export GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g"
           ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Package APK into ready-to-install zip
