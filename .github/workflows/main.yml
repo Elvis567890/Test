@@ -2385,7 +2385,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v12-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v13-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2561,7 +2561,7 @@ jobs:
           PYEOF
 
           python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/build.gradle" "$KOTLIN_VERSION" <<'PYEOF'
-          import pathlib, sys
+          import pathlib, re, sys
 
           app_gradle = pathlib.Path(sys.argv[1])
           root_gradle = pathlib.Path(sys.argv[2])
@@ -2590,10 +2590,22 @@ jobs:
                   1,
               )
 
-          if "kotlinOptions" not in app_text and "compileOptions {" in app_text:
+          if "compileOptions {" in app_text:
+              app_text = re.sub(r"sourceCompatibility\s+JavaVersion\.VERSION_\S+", "sourceCompatibility JavaVersion.VERSION_1_8", app_text)
+              app_text = re.sub(r"targetCompatibility\s+JavaVersion\.VERSION_\S+", "targetCompatibility JavaVersion.VERSION_1_8", app_text)
+          elif "android {" in app_text:
+              app_text = app_text.replace(
+                  "android {\n",
+                  "android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }\n",
+                  1,
+              )
+
+          if "kotlinOptions {" in app_text:
+              app_text = re.sub(r"jvmTarget\s*=\s*['\"][^'\"]+['\"]", "jvmTarget = '1.8'", app_text)
+          elif "compileOptions {" in app_text:
               app_text = app_text.replace(
                   "compileOptions {",
-                  "kotlinOptions {\n        jvmTarget = '17'\n    }\n    compileOptions {",
+                  "kotlinOptions {\n        jvmTarget = '1.8'\n    }\n    compileOptions {",
                   1,
               )
 
