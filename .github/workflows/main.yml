@@ -744,11 +744,6 @@ jobs:
 
           extern "C" {
 
-          JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
-              ai_live::AndroidWsBridge::instance().init(vm, {});
-              return JNI_VERSION_1_6;
-          }
-
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeSetClassLoader(JNIEnv*, jclass, jobject);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeInitBridge(JNIEnv*, jclass);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv*, jclass);
@@ -2433,7 +2428,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v14-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v15-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
