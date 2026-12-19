@@ -355,8 +355,16 @@ jobs:
 
               @JvmStatic
               fun initBridge() {
+                  try {
+                      System.loadLibrary("juce_jni")
+                  } catch (_: Throwable) {
+                  }
                   Log.i(TAG, "OkHttpWsBridge initialized")
-                  nativeInitBridge()
+                  try {
+                      nativeInitBridge()
+                  } catch (t: Throwable) {
+                      Log.e(TAG, "nativeInitBridge failed: ${t.message}")
+                  }
               }
 
               @JvmStatic
@@ -2376,7 +2384,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v10-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v11-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2458,11 +2466,78 @@ jobs:
           cp "$PWD/android_bridge/cpp/AndroidWsBridge.h" "$APP_SRC_CPP/AndroidWsBridge.h"
           cp "$PWD/android_bridge/cpp/AndroidWsBridge.cpp" "$APP_SRC_CPP/AndroidWsBridge.cpp"
 
+          python3 - "$PWD/Builds/Android" <<'PYEOF'
+          import pathlib, sys
+
+          proj = pathlib.Path(sys.argv[1])
+          main = proj / "app/src/main"
+
+          prov = main / "java/com/ailive/band/WsBridgeInitProvider.java"
+          prov.parent.mkdir(parents=True, exist_ok=True)
+          prov.write_text("""package com.ailive.band;
+
+          import android.content.ContentProvider;
+          import android.content.ContentValues;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.util.Log;
+
+          public class WsBridgeInitProvider extends ContentProvider {
+              @Override
+              public boolean onCreate() {
+                  try {
+                      OkHttpWsBridge.initBridge();
+                      Log.i("AiLiveWsBridge", "WsBridgeInitProvider called initBridge()");
+                  } catch (Throwable t) {
+                      Log.e("AiLiveWsBridge", "WsBridgeInitProvider failed", t);
+                  }
+                  return true;
+              }
+
+              @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }
+              @Override public String getType(Uri u) { return null; }
+              @Override public Uri insert(Uri u, ContentValues v) { return null; }
+              @Override public int delete(Uri u, String s, String[] a) { return 0; }
+              @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
+          }
+          """, encoding="utf-8")
+          print("WROTE:", prov)
+
+          manifest = main / "AndroidManifest.xml"
+          m_text = manifest.read_text(encoding="utf-8")
+          entry = (
+              '    <provider android:name="com.ailive.band.WsBridgeInitProvider" '
+              'android:authorities="${applicationId}.wsbridgeinit" '
+              'android:exported="false" android:initOrder="100" />\n'
+          )
+          if "WsBridgeInitProvider" not in m_text and "</application>" in m_text:
+              m_text = m_text.replace("</application>", entry + "  </application>", 1)
+              manifest.write_text(m_text, encoding="utf-8")
+              print("PATCHED:", manifest)
+
+          for src_file in list(main.rglob("*.java")) + list(main.rglob("*.kt")):
+              if src_file.name in ("OkHttpWsBridge.kt", "WsBridgeInitProvider.java"):
+                  continue
+              src = src_file.read_text(encoding="utf-8")
+              if "onCreate(" in src and "OkHttpWsBridge.initBridge" not in src and src_file.suffix == ".java":
+                  src = src.replace(
+                      "super.onCreate(savedInstanceState);",
+                      "super.onCreate(savedInstanceState);\n        try { com.ailive.band.OkHttpWsBridge.initBridge(); } catch (Throwable ignored) {}",
+                      1,
+                  )
+                  src_file.write_text(src, encoding="utf-8")
+                  print("PATCHED_ACTIVITY:", src_file)
+
+          kt = main / "java/com/ailive/band/OkHttpWsBridge.kt"
+          print("BRIDGE_KT_EXISTS:", kt.exists(), kt)
+          PYEOF
+
           cat > "$PWD/Builds/Android/app/proguard-rules.pro" <<'EOF'
           -keep class com.ailive.band.OkHttpWsBridge { *; }
           -keepclassmembers class com.ailive.band.OkHttpWsBridge {
               @JvmStatic public *;
           }
+          -keep class com.ailive.band.WsBridgeInitProvider { *; }
           EOF
 
           python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$APP_SRC_CPP" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" <<'PYEOF'
