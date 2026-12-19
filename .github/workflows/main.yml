@@ -17,12 +17,18 @@ on:
         required: false
         default: "ai-live-band-2024"
         type: string
+      send_raw_audio:
+        description: "Stream RAW1 binary audio frames over WebSocket (true/false)"
+        required: false
+        default: "true"
+        type: string
 
 env:
   JUCE_TAG: 8.0.4
   KOTLIN_VERSION: 1.9.24
   AFRINODE_SERVER_URL: wss://ai-live-d5us.onrender.com/ws/session
   AFRINODE_ACCESS_TOKEN: ai-live-band-2024
+  AFRINODE_SEND_RAW_AUDIO: "true"
 
 jobs:
   check-render-backend:
@@ -69,16 +75,23 @@ jobs:
             .cache/sf2
           key: sf2-cache-v1
 
-      - name: Resolve build-time endpoint defaults
+      - name: Resolve build-time endpoint and RAW1 defaults
         run: |
           set -euo pipefail
           URL="${{ inputs.server_url }}"
           TOK="${{ inputs.access_token }}"
+          RAW_AUDIO="${{ inputs.send_raw_audio }}"
           if [ -n "$URL" ]; then
             echo "AFRINODE_SERVER_URL=$URL" >> "$GITHUB_ENV"
           fi
           if [ -n "$TOK" ]; then
             echo "AFRINODE_ACCESS_TOKEN=$TOK" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$RAW_AUDIO" ]; then
+            case "${RAW_AUDIO,,}" in
+              false|0|no|off) echo "AFRINODE_SEND_RAW_AUDIO=false" >> "$GITHUB_ENV" ;;
+              *) echo "AFRINODE_SEND_RAW_AUDIO=true" >> "$GITHUB_ENV" ;;
+            esac
           fi
 
       - name: Write full application sources, server, and baseline docs
@@ -160,7 +173,7 @@ jobs:
                       self.records = self.records[-5000:]
 
           memory = PatternMemory(PATTERNS_PATH)
-          app = FastAPI(title="AFRINODE Live Band Backend", version="1.0.1")
+          app = FastAPI(title="AFRINODE Live Band Backend", version="1.0.2")
 
           def parse_root_pc(chord: str, fallback: int = 0) -> int:
               c = (chord or "").strip()
@@ -317,7 +330,7 @@ jobs:
           EOF
 
           cat > AFRINODE_DEVELOPMENT_PROGRESS.json <<'EOF'
-          {"project":"AFRINODE AI Live Band","version":"1.0.1","status":"ready"}
+          {"project":"AFRINODE AI Live Band","version":"1.0.2","status":"ready"}
           EOF
 
           cat > android_bridge/java/com/ailive/band/OkHttpWsBridge.kt <<'EOF'
@@ -879,6 +892,19 @@ jobs:
                  #endif
               }
 
+              static bool sendRawAudio() {
+                  if (const char* envRaw = std::getenv("AFRINODE_SEND_RAW_AUDIO")) {
+                      juce::String s = juce::String::fromUTF8(envRaw).trim().toLowerCase();
+                      if (s == "false" || s == "0" || s == "no" || s == "off") return false;
+                      if (s == "true" || s == "1" || s == "yes" || s == "on") return true;
+                  }
+                 #ifdef AFRINODE_SEND_RAW_AUDIO_DEFAULT
+                  return AFRINODE_SEND_RAW_AUDIO_DEFAULT != 0;
+                 #else
+                  return true;
+                 #endif
+              }
+
           private:
               static juce::PropertiesFile& load() {
                   static juce::PropertiesFile::Options o;
@@ -924,7 +950,7 @@ jobs:
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
-              const juce::String getApplicationVersion() override { return "1.0.1"; }
+              const juce::String getApplicationVersion() override { return "1.0.2"; }
               bool moreThanOneInstanceAllowed() override { return true; }
 
               void initialise(const juce::String&) override {
@@ -1953,6 +1979,9 @@ jobs:
               std::vector<int16_t> pcmScratch;
               juce::String sessionId, serverChordText, serverSectionText;
               uint64_t audioSeq = 0; double sessionStartMs = 0.0, micLevelNormalized = 0.0, lastReconnectAttemptMs = 0.0, lastSendMs = 0.0, lastAudioSendMs = 0.0;
+              double reconnectBackoffMs = 3500.0;
+              int consecutiveWsFailures = 0;
+              bool sendRawAudioOverWs = true;
               int lastScheduledLocalBar = -1;
               juce::Label noteLabel, chordLabel, stateLabel, keyLabel, tempoLabel, instrumentsLabel, speakerHintLabel, rttLabel, latencyLabel, micSensitivityLabel, styleTitleLabel;
               juce::TextButton startButton{"Start"}, settingsButton{"Audio"}, vampButton{"Vamp"}, dropButton{"Drop"}, chorusButton{"Chorus"}, fillButton{"Fill"};
@@ -1974,6 +2003,7 @@ jobs:
           #include <cmath>
 
           MainComponent::MainComponent() : micLevelMeter(micLevelNormalized) {
+              sendRawAudioOverWs = AppConfig::sendRawAudio();
               sessionId = "sess_" + juce::Uuid().toString().substring(0, 12);
               sessionStartMs = juce::Time::getMillisecondCounterHiRes();
               for (auto* l : {&noteLabel,&chordLabel,&stateLabel,&keyLabel,&tempoLabel,&instrumentsLabel,&speakerHintLabel,&rttLabel,&latencyLabel,&micSensitivityLabel,&styleTitleLabel}) addAndMakeVisible(*l);
@@ -2077,24 +2107,51 @@ jobs:
           void MainComponent::timerCallback() {
               double nowMs = juce::Time::getMillisecondCounterHiRes();
               micLevelNormalized = juce::jlimit(0.0, 1.0, (double)currentEnergy.load() * 6.0);
-              if (arranger && arranger->getConnectionState() == Arranger::ConnectionState::Disconnected && (nowMs - lastReconnectAttemptMs) >= 3500.0) {
-                  lastReconnectAttemptMs = nowMs; arranger->start();
+
+              if (arranger && arranger->consumeJustOpened()) {
+                  reconnectBackoffMs = 3500.0;
+                  consecutiveWsFailures = 0;
               }
-              if (arranger && arranger->isConnected() && (nowMs - lastAudioSendMs) >= 100.0) {
+
+              if (arranger && arranger->getConnectionState() == Arranger::ConnectionState::Disconnected) {
+                  juce::String st = arranger->getStatusDetail();
+                  bool isCleanClose = st.startsWith("closed (1000");
+                  double effectiveDelay = isCleanClose ? std::max(reconnectBackoffMs, 5000.0) : reconnectBackoffMs;
+                  if ((nowMs - lastReconnectAttemptMs) >= effectiveDelay) {
+                      lastReconnectAttemptMs = nowMs;
+                      ++consecutiveWsFailures;
+                      reconnectBackoffMs = juce::jmin(30000.0, 3500.0 * std::pow(2.0, (double)juce::jmin(consecutiveWsFailures - 1, 3)));
+                      arranger->start();
+                  }
+              }
+
+              if (sendRawAudioOverWs && arranger && arranger->isConnected() && (nowMs - lastAudioSendMs) >= 250.0) {
                   lastAudioSendMs = nowMs;
                   int ready = rawAudioFifo.getNumReady();
                   if (ready > 0) {
+                      const int maxSamplesPerFrame = 4096;
+                      int toRead = std::min(ready, maxSamplesPerFrame);
                       int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
-                      rawAudioFifo.prepareToRead(ready, s1, n1, s2, n2);
+                      rawAudioFifo.prepareToRead(toRead, s1, n1, s2, n2);
                       int tot = n1 + n2;
                       if ((int)pcmScratch.size() < tot) pcmScratch.resize((size_t)tot);
                       for (int i = 0; i < n1; ++i) pcmScratch[(size_t)i] = (int16_t)std::lrint(juce::jlimit(-1.0f, 1.0f, rawAudioRing[(size_t)(s1 + i)]) * 32767.0f);
                       for (int i = 0; i < n2; ++i) pcmScratch[(size_t)(n1 + i)] = (int16_t)std::lrint(juce::jlimit(-1.0f, 1.0f, rawAudioRing[(size_t)(s2 + i)]) * 32767.0f);
                       rawAudioFifo.finishedRead(tot);
+
+                      int leftover = rawAudioFifo.getNumReady();
+                      if (leftover > maxSamplesPerFrame * 2) {
+                          int drop = leftover - maxSamplesPerFrame;
+                          int d1 = 0, dn1 = 0, d2 = 0, dn2 = 0;
+                          rawAudioFifo.prepareToRead(drop, d1, dn1, d2, dn2);
+                          rawAudioFifo.finishedRead(dn1 + dn2);
+                      }
+
                       AudioChunkHeaderMeta meta; meta.sessionId = sessionId; meta.seq = ++audioSeq; meta.bar = scheduler.getCurrentBar(); meta.sampleRate = (int)currentSampleRate.load();
                       arranger->sendAudioChunk(meta, pcmScratch.data(), tot);
                   }
               }
+
               if (arranger) {
                   for (auto& p : arranger->drainPlans()) {
                       if (!p) continue;
@@ -2131,7 +2188,7 @@ jobs:
                   rttLabel.setText(rtt >= 0.0f ? "RTT: " + juce::String((int)rtt) + " ms" : "RTT: - ms", juce::dontSendNotification);
               }
               latencyLabel.setText("Latency: " + juce::String((int)measuredOutputDelayMs.load()) + " ms", juce::dontSendNotification);
-              if ((phraseEnd || !pendingNotesForSend.empty() || audioSessionActive.load()) && (nowMs - lastSendMs) >= 250.0) {
+              if ((phraseEnd || !pendingNotesForSend.empty() || audioSessionActive.load()) && (nowMs - lastSendMs) >= 350.0) {
                   sendState(phraseEnd, (float)micLevelNormalized, currentLiveMidi.load(), currentSinging.load());
                   lastSendMs = nowMs;
               }
@@ -2181,7 +2238,7 @@ jobs:
 
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 1.0.1 LANGUAGES C CXX)
+          project(AILiveBand VERSION 1.0.2 LANGUAGES C CXX)
 
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -2208,7 +2265,7 @@ jobs:
               AILiveBand
               PRODUCT_NAME "AI Live Band"
               COMPANY_NAME "AILiveBand"
-              VERSION "1.0.1"
+              VERSION "1.0.2"
               MICROPHONE_PERMISSION_ENABLED TRUE
               MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access."
           )
@@ -2274,11 +2331,19 @@ jobs:
               set(_default_ws_token "ai-live-band-2024")
           endif()
 
+          set(_default_raw_audio "$ENV{AFRINODE_SEND_RAW_AUDIO}")
+          if(_default_raw_audio STREQUAL "false")
+              set(_raw_flag 0)
+          else()
+              set(_raw_flag 1)
+          endif()
+
           if(AFRINODE_EMBED_DEV_DEFAULTS)
               target_compile_definitions(
                   AILiveBand PRIVATE
                   AFRINODE_DEFAULT_SERVER_URL="${_default_ws_url}"
                   AFRINODE_BUILD_TOKEN="${_default_ws_token}"
+                  AFRINODE_SEND_RAW_AUDIO_DEFAULT=${_raw_flag}
               )
           endif()
 
@@ -2302,7 +2367,7 @@ jobs:
 
           cat > AILiveBand.jucer <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.0.1" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.0.2" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
             <MAINGROUP id="m" name="AI Live Band">
               <GROUP id="g" name="Source">
                 <FILE id="f1" name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
@@ -2492,7 +2557,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v16-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v17-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2630,9 +2695,12 @@ jobs:
           -keep class com.ailive.band.WsBridgeInitProvider { *; }
           EOF
 
-          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$APP_SRC_CPP" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" <<'PYEOF'
+          RAW_FLAG=1
+          if [ "${AFRINODE_SEND_RAW_AUDIO}" = "false" ]; then RAW_FLAG=0; fi
+
+          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$APP_SRC_CPP" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" "$RAW_FLAG" <<'PYEOF'
           import os, sys
-          cmake_path, bridge_cpp_dir, ws_url, ws_token = sys.argv[1], os.path.abspath(sys.argv[2]).replace("\\", "/"), sys.argv[3], sys.argv[4]
+          cmake_path, bridge_cpp_dir, ws_url, ws_token, raw_flag = sys.argv[1], os.path.abspath(sys.argv[2]).replace("\\", "/"), sys.argv[3], sys.argv[4], sys.argv[5]
           content = open(cmake_path, "r", encoding="utf-8").read()
           if "AFRINODE_OKHTTP_BRIDGE_INJECTED" not in content:
               snippet = "\n".join([
@@ -2641,7 +2709,7 @@ jobs:
                   f'target_include_directories(juce_jni PRIVATE "{bridge_cpp_dir}")',
                   'find_library(log-lib log)',
                   'target_link_libraries(juce_jni ${log-lib})',
-                  f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_LOW_RAM_SF2=1)',
+                  f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag} AFRINODE_LOW_RAM_SF2=1)',
               ]) + "\n"
               marker = "target_link_libraries(juce_jni"
               idx = content.find(marker)
