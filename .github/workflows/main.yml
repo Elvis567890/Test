@@ -1925,6 +1925,10 @@ jobs:
           )
           juce_generate_juce_header(AILiveBand)
 
+          if(NOT MSVC)
+              set_source_files_properties(Source/SoundFontSynth.cpp PROPERTIES COMPILE_OPTIONS "-w")
+          endif()
+
           if(ANDROID)
               target_sources(AILiveBand PRIVATE
                   Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp
@@ -2219,6 +2223,7 @@ jobs:
           NDK_DIR="/usr/local/lib/android/sdk/ndk/27.3.13750724"
           TOOLCHAIN="$NDK_DIR/build/cmake/android.toolchain.cmake"
           for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            echo "=== Building Android ABI: $abi ==="
             cmake -B "build-android-$abi" -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
               -DANDROID_ABI="$abi" \
@@ -2226,7 +2231,11 @@ jobs:
               -DAFRINODE_LOW_RAM_SF2=ON \
               -DJUCE_USE_CURL=OFF \
               -DCMAKE_BUILD_TYPE=Release
-            cmake --build "build-android-$abi" --config Release -j"$(nproc)"
+            if ! cmake --build "build-android-$abi" --config Release -j"$(nproc)" 2>&1 | tee "build-$abi.log"; then
+              echo "::error::Build failed for ABI $abi — showing error lines:"
+              grep -n -C 5 "error:" "build-$abi.log" || tail -n 60 "build-$abi.log"
+              exit 1
+            fi
           done
       - name: Generate JUCE Android project, inject OkHttp WSS bridge, and build APK
         run: |
