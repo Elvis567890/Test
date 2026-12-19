@@ -356,6 +356,7 @@ jobs:
               @JvmStatic
               fun initBridge() {
                   Log.i(TAG, "OkHttpWsBridge initialized")
+                  nativeInitBridge()
               }
 
               @JvmStatic
@@ -416,6 +417,7 @@ jobs:
                   socket = null
               }
 
+              @JvmStatic external fun nativeInitBridge()
               @JvmStatic external fun nativeOnWsOpen()
               @JvmStatic external fun nativeOnWsMessage(jsonText: String, rttMs: Int)
               @JvmStatic external fun nativeOnWsClosed(code: Int, reason: String)
@@ -477,7 +479,6 @@ jobs:
 
           cat > android_bridge/cpp/AndroidWsBridge.cpp <<'EOF'
           #include "AndroidWsBridge.h"
-          #include <JuceHeader.h>
           #include <android/log.h>
 
           #define WS_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AiLiveWsBridge", __VA_ARGS__)
@@ -553,7 +554,7 @@ jobs:
           void AndroidWsBridge::init(JavaVM* vm, WsCallbacks cb) {
               if (vm != nullptr) jvm = vm;
               callbacks = std::move(cb);
-              if (!jvm) jvm = juce::getJVM();
+              if (!jvm) return;
               JNIEnv* env = nullptr;
               bool attached = false;
               if (!attachEnv(jvm, env, attached)) return;
@@ -571,18 +572,17 @@ jobs:
           }
 
           void AndroidWsBridge::ensureJvmFromEnv(JNIEnv* env) {
-              if (!jvm) jvm = juce::getJVM();
               if (env) {
                   JavaVM* vm = nullptr;
                   if (env->GetJavaVM(&vm) == JNI_OK && vm != nullptr && jvm == nullptr) {
                       jvm = vm;
                   }
                   if (!appClassLoader) {
-                      jobject appCtx = juce::android::getAppContext();
-                      if (appCtx) {
-                          jclass ctxCls = env->GetObjectClass(appCtx);
-                          jmethodID getCl = ctxCls ? env->GetMethodID(ctxCls, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
-                          jobject cl = getCl ? env->CallObjectMethod(appCtx, getCl) : nullptr;
+                      jclass bridgeCls = env->FindClass("com/ailive/band/OkHttpWsBridge");
+                      if (bridgeCls) {
+                          jclass clsClass = env->FindClass("java/lang/Class");
+                          jmethodID getCl = clsClass ? env->GetMethodID(clsClass, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
+                          jobject cl = getCl ? env->CallObjectMethod(bridgeCls, getCl) : nullptr;
                           if (cl) {
                               appClassLoader = env->NewGlobalRef(cl);
                               jclass clClass = env->FindClass("java/lang/ClassLoader");
@@ -592,9 +592,10 @@ jobs:
                               }
                               env->DeleteLocalRef(cl);
                           }
-                          if (ctxCls) env->DeleteLocalRef(ctxCls);
-                          if (env->ExceptionCheck()) env->ExceptionClear();
+                          if (clsClass) env->DeleteLocalRef(clsClass);
+                          env->DeleteLocalRef(bridgeCls);
                       }
+                      if (env->ExceptionCheck()) env->ExceptionClear();
                   }
                   resolveMethodsLocked(env);
               } else if (jvm) {
@@ -698,10 +699,17 @@ jobs:
 
           extern "C" {
 
+          JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeInitBridge(JNIEnv*, jclass);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv*, jclass);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsMessage(JNIEnv*, jclass, jstring, jint);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsClosed(JNIEnv*, jclass, jint, jstring);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsError(JNIEnv*, jclass, jstring);
+
+          JNIEXPORT void JNICALL
+          Java_com_ailive_band_OkHttpWsBridge_nativeInitBridge(JNIEnv* env, jclass) {
+              ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(env);
+              WS_LOGI("nativeInitBridge: %s", ai_live::AndroidWsBridge::instance().diagnostics().c_str());
+          }
 
           JNIEXPORT void JNICALL
           Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv* env, jclass) {
@@ -2368,7 +2376,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v9-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v10-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
