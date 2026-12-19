@@ -323,6 +323,7 @@ jobs:
           cat > android_bridge/java/com/ailive/band/OkHttpWsBridge.kt <<'EOF'
           package com.ailive.band
 
+          import android.content.Context
           import android.os.SystemClock
           import android.util.Log
           import okhttp3.OkHttpClient
@@ -330,6 +331,7 @@ jobs:
           import okhttp3.Response
           import okhttp3.WebSocket
           import okhttp3.WebSocketListener
+          import okio.ByteString.Companion.toByteString
           import java.util.concurrent.TimeUnit
           import java.util.concurrent.atomic.AtomicBoolean
           import java.util.concurrent.atomic.AtomicLong
@@ -338,6 +340,9 @@ jobs:
               private const val TAG = "AiLiveWsBridge"
               private val running = AtomicBoolean(false)
               private val lastSendMs = AtomicLong(0L)
+
+              @Volatile
+              private var appClassLoader: ClassLoader? = null
 
               @Volatile
               private var socket: WebSocket? = null
@@ -355,16 +360,19 @@ jobs:
               fun isReady(): Boolean = true
 
               @JvmStatic
-              fun initBridge() {
+              @JvmOverloads
+              fun initBridge(context: Context? = null) {
                   try {
+                      val cl = context?.applicationContext?.classLoader ?: OkHttpWsBridge::class.java.classLoader
+                      appClassLoader = cl
                       System.loadLibrary("juce_jni")
-                  } catch (_: Throwable) {
-                  }
-                  Log.i(TAG, "OkHttpWsBridge initialized")
-                  try {
+                      if (cl != null) {
+                          nativeSetClassLoader(cl)
+                      }
                       nativeInitBridge()
+                      Log.i(TAG, "OkHttpWsBridge initialized (cl=${cl != null})")
                   } catch (t: Throwable) {
-                      Log.e(TAG, "nativeInitBridge failed: ${t.message}")
+                      Log.e(TAG, "initBridge failed", t)
                   }
               }
 
@@ -399,6 +407,7 @@ jobs:
                           running.set(false)
                           val code = response?.code ?: 0
                           val msg = t.message ?: response?.message ?: "wss connection failed"
+                          Log.e(TAG, "onFailure code=$code msg=$msg", t)
                           nativeOnWsError(if (code > 0) "HTTP $code: $msg" else msg)
                       }
                   })
@@ -416,7 +425,7 @@ jobs:
               fun sendBinary(bytes: ByteArray): Boolean {
                   val ws = socket ?: return false
                   if (!running.get()) return false
-                  return ws.send(okio.ByteString.of(*bytes))
+                  return ws.send(bytes.toByteString())
               }
 
               @JvmStatic
@@ -426,6 +435,7 @@ jobs:
                   socket = null
               }
 
+              @JvmStatic external fun nativeSetClassLoader(classLoader: ClassLoader)
               @JvmStatic external fun nativeInitBridge()
               @JvmStatic external fun nativeOnWsOpen()
               @JvmStatic external fun nativeOnWsMessage(jsonText: String, rttMs: Int)
@@ -457,6 +467,7 @@ jobs:
               void initFromJniEnv(JNIEnv* env, WsCallbacks callbacks);
               void setCallbacks(WsCallbacks callbacks);
               void ensureJvmFromEnv(JNIEnv* env);
+              void setClassLoader(JNIEnv* env, jobject classLoader);
               bool isBridgeReady() const;
               std::string diagnostics() const;
               bool connect(const std::string& wssUrl);
@@ -562,7 +573,9 @@ jobs:
 
           void AndroidWsBridge::init(JavaVM* vm, WsCallbacks cb) {
               if (vm != nullptr) jvm = vm;
-              callbacks = std::move(cb);
+              if (cb.onOpen || cb.onMessage || cb.onClosed || cb.onError) {
+                  callbacks = std::move(cb);
+              }
               if (!jvm) return;
               JNIEnv* env = nullptr;
               bool attached = false;
@@ -578,6 +591,29 @@ jobs:
 
           void AndroidWsBridge::setCallbacks(WsCallbacks cb) {
               callbacks = std::move(cb);
+          }
+
+          void AndroidWsBridge::setClassLoader(JNIEnv* env, jobject classLoader) {
+              if (!env) return;
+              JavaVM* vm = nullptr;
+              if (env->GetJavaVM(&vm) == JNI_OK && vm != nullptr && jvm == nullptr) {
+                  jvm = vm;
+              }
+              if (appClassLoader) {
+                  env->DeleteGlobalRef(appClassLoader);
+                  appClassLoader = nullptr;
+                  midLoadClass = nullptr;
+              }
+              if (classLoader) {
+                  appClassLoader = env->NewGlobalRef(classLoader);
+                  jclass clClass = env->FindClass("java/lang/ClassLoader");
+                  if (clClass) {
+                      midLoadClass = env->GetMethodID(clClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+                      env->DeleteLocalRef(clClass);
+                  }
+                  if (env->ExceptionCheck()) env->ExceptionClear();
+              }
+              resolveMethodsLocked(env);
           }
 
           void AndroidWsBridge::ensureJvmFromEnv(JNIEnv* env) {
@@ -708,11 +744,23 @@ jobs:
 
           extern "C" {
 
+          JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+              ai_live::AndroidWsBridge::instance().init(vm, {});
+              return JNI_VERSION_1_6;
+          }
+
+          JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeSetClassLoader(JNIEnv*, jclass, jobject);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeInitBridge(JNIEnv*, jclass);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv*, jclass);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsMessage(JNIEnv*, jclass, jstring, jint);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsClosed(JNIEnv*, jclass, jint, jstring);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsError(JNIEnv*, jclass, jstring);
+
+          JNIEXPORT void JNICALL
+          Java_com_ailive_band_OkHttpWsBridge_nativeSetClassLoader(JNIEnv* env, jclass, jobject classLoader) {
+              ai_live::AndroidWsBridge::instance().setClassLoader(env, classLoader);
+              WS_LOGI("nativeSetClassLoader: %s", ai_live::AndroidWsBridge::instance().diagnostics().c_str());
+          }
 
           JNIEXPORT void JNICALL
           Java_com_ailive_band_OkHttpWsBridge_nativeInitBridge(JNIEnv* env, jclass) {
@@ -2385,7 +2433,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v13-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v14-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2487,7 +2535,7 @@ jobs:
               @Override
               public boolean onCreate() {
                   try {
-                      OkHttpWsBridge.initBridge();
+                      OkHttpWsBridge.initBridge(getContext());
                       Log.i("AiLiveWsBridge", "WsBridgeInitProvider called initBridge()");
                   } catch (Throwable t) {
                       Log.e("AiLiveWsBridge", "WsBridgeInitProvider failed", t);
@@ -2523,7 +2571,7 @@ jobs:
               if "onCreate(" in src and "OkHttpWsBridge.initBridge" not in src and src_file.suffix == ".java":
                   src = src.replace(
                       "super.onCreate(savedInstanceState);",
-                      "super.onCreate(savedInstanceState);\n        try { com.ailive.band.OkHttpWsBridge.initBridge(); } catch (Throwable ignored) {}",
+                      "super.onCreate(savedInstanceState);\n        try { com.ailive.band.OkHttpWsBridge.initBridge(getApplicationContext()); } catch (Throwable ignored) {}",
                       1,
                   )
                   src_file.write_text(src, encoding="utf-8")
