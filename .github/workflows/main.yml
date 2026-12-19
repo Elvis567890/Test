@@ -407,6 +407,7 @@ jobs:
               void init(JavaVM* vm, WsCallbacks callbacks);
               void initFromJniEnv(JNIEnv* env, WsCallbacks callbacks);
               void setCallbacks(WsCallbacks callbacks);
+              void ensureJvmFromEnv(JNIEnv* env);
               bool connect(const std::string& wssUrl);
               bool sendText(const std::string& text);
               bool sendBinary(const uint8_t* data, size_t size);
@@ -418,6 +419,8 @@ jobs:
               void dispatchError(const std::string& reason);
 
           private:
+              void resolveMethodsLocked(JNIEnv* env);
+
               JavaVM* jvm = nullptr;
               jclass bridgeClass = nullptr;
               jmethodID midConnect = nullptr;
@@ -453,6 +456,25 @@ jobs:
               return inst;
           }
 
+          void AndroidWsBridge::resolveMethodsLocked(JNIEnv* env) {
+              if (!env) return;
+              if (!bridgeClass) {
+                  jclass localCls = env->FindClass("com/ailive/band/OkHttpWsBridge");
+                  if (!localCls) {
+                      env->ExceptionClear();
+                      return;
+                  }
+                  bridgeClass = reinterpret_cast<jclass>(env->NewGlobalRef(localCls));
+                  env->DeleteLocalRef(localCls);
+              }
+              if (bridgeClass) {
+                  midConnect = env->GetStaticMethodID(bridgeClass, "connect", "(Ljava/lang/String;)V");
+                  midSendText = env->GetStaticMethodID(bridgeClass, "sendText", "(Ljava/lang/String;)Z");
+                  midSendBinary = env->GetStaticMethodID(bridgeClass, "sendBinary", "([B)Z");
+                  midDisconnect = env->GetStaticMethodID(bridgeClass, "disconnect", "()V");
+              }
+          }
+
           void AndroidWsBridge::init(JavaVM* vm, WsCallbacks cb) {
               if (vm != nullptr) jvm = vm;
               callbacks = std::move(cb);
@@ -467,20 +489,7 @@ jobs:
                   if (attached) jvm->DetachCurrentThread();
                   return;
               }
-              if (!bridgeClass) {
-                  jclass localCls = env->FindClass("com/ailive/band/OkHttpWsBridge");
-                  if (!localCls) {
-                      env->ExceptionClear();
-                      if (attached) jvm->DetachCurrentThread();
-                      return;
-                  }
-                  bridgeClass = reinterpret_cast<jclass>(env->NewGlobalRef(localCls));
-                  env->DeleteLocalRef(localCls);
-              }
-              midConnect = env->GetStaticMethodID(bridgeClass, "connect", "(Ljava/lang/String;)V");
-              midSendText = env->GetStaticMethodID(bridgeClass, "sendText", "(Ljava/lang/String;)Z");
-              midSendBinary = env->GetStaticMethodID(bridgeClass, "sendBinary", "([B)Z");
-              midDisconnect = env->GetStaticMethodID(bridgeClass, "disconnect", "()V");
+              resolveMethodsLocked(env);
               if (attached) jvm->DetachCurrentThread();
           }
 
@@ -495,6 +504,15 @@ jobs:
 
           void AndroidWsBridge::setCallbacks(WsCallbacks cb) {
               callbacks = std::move(cb);
+          }
+
+          void AndroidWsBridge::ensureJvmFromEnv(JNIEnv* env) {
+              if (!env) return;
+              JavaVM* vm = nullptr;
+              if (env->GetJavaVM(&vm) == JNI_OK && vm != nullptr) {
+                  if (jvm == nullptr) jvm = vm;
+                  resolveMethodsLocked(env);
+              }
           }
 
           bool AndroidWsBridge::connect(const std::string& wssUrl) {
@@ -576,33 +594,32 @@ jobs:
 
           extern "C" {
 
-          JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
-              ai_live::AndroidWsBridge::instance().init(vm, {});
-              return JNI_VERSION_1_6;
-          }
-
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv*, jclass);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsMessage(JNIEnv*, jclass, jstring, jint);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsClosed(JNIEnv*, jclass, jint, jstring);
           JNIEXPORT void JNICALL Java_com_ailive_band_OkHttpWsBridge_nativeOnWsError(JNIEnv*, jclass, jstring);
 
           JNIEXPORT void JNICALL
-          Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv*, jclass) {
+          Java_com_ailive_band_OkHttpWsBridge_nativeOnWsOpen(JNIEnv* env, jclass) {
+              ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(env);
               ai_live::AndroidWsBridge::instance().dispatchOpen();
           }
 
           JNIEXPORT void JNICALL
           Java_com_ailive_band_OkHttpWsBridge_nativeOnWsMessage(JNIEnv* env, jclass, jstring jsonText, jint rttMs) {
+              ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(env);
               ai_live::AndroidWsBridge::instance().dispatchMessage(ai_live::jstringToStd(env, jsonText), rttMs);
           }
 
           JNIEXPORT void JNICALL
           Java_com_ailive_band_OkHttpWsBridge_nativeOnWsClosed(JNIEnv* env, jclass, jint code, jstring reason) {
+              ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(env);
               ai_live::AndroidWsBridge::instance().dispatchClosed(code, ai_live::jstringToStd(env, reason));
           }
 
           JNIEXPORT void JNICALL
           Java_com_ailive_band_OkHttpWsBridge_nativeOnWsError(JNIEnv* env, jclass, jstring reason) {
+              ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(env);
               ai_live::AndroidWsBridge::instance().dispatchError(ai_live::jstringToStd(env, reason));
           }
 
@@ -2246,7 +2263,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v5-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v6-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2273,7 +2290,6 @@ jobs:
               -DANDROID_ABI="$abi" \
               -DANDROID_PLATFORM=android-29 \
               -DAFRINODE_LOW_RAM_SF2=ON \
-              -DJUCE_USE_CURL=OFF \
               -DCMAKE_BUILD_TYPE=Release
             if ! cmake --build "build-android-$abi" --config Release -j"$(nproc)" 2>&1 | tee "build-$abi.log"; then
               echo "::error::Build failed for ABI $abi — showing error lines:"
