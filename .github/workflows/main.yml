@@ -1479,7 +1479,7 @@ jobs:
           namespace {
           const char* const kNoteNames[12] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
           float medianOf(std::array<float, 8>& vals, int n) {
-              const int count = std::min(n, 8);
+              const int count = std::clamp(n, 0, 8);
               if (count <= 0) return 0.0f;
               std::array<float, 8> s{};
               for (int i = 0; i < count; ++i) s[(size_t)i] = vals[(size_t)i];
@@ -1487,7 +1487,7 @@ jobs:
               return (count % 2 == 1) ? s[(size_t)(count / 2)] : 0.5f * (s[(size_t)(count / 2 - 1)] + s[(size_t)(count / 2)]);
           }
           int modeMidiOf(const std::array<int, 8>& vals, int n) {
-              const int count = std::min(n, 8);
+              const int count = std::clamp(n, 0, 8);
               int best = -1, bestC = 0;
               for (int i = 0; i < count; ++i) {
                   int c = vals[(size_t)i]; if (c < 0) continue; int cnt = 0;
@@ -2232,7 +2232,7 @@ jobs:
               if (parsed.hasProperty("groove_locked"))
                   grooveLocked.store((bool)parsed.getProperty("groove_locked", false));
               auto lockedVar = parsed.getProperty("locked_tempo", juce::var());
-              if (!lockedVar.isVoid() && !lockedVar.isNil())
+              if (!lockedVar.isVoid())
                   lockedTempo.store((double)lockedVar);
               auto msgType = parsed.getProperty("type", "").toString();
               if (msgType == "quota_exhausted") {
@@ -2254,7 +2254,7 @@ jobs:
               p->grooveLocked = (bool)parsed.getProperty("groove_locked", grooveLocked.load());
               p->tempoReconstructed = (bool)parsed.getProperty("tempo_reconstructed", false);
               tempoReconstructed.store(p->tempoReconstructed);
-              if (!lockedVar.isVoid() && !lockedVar.isNil()) {
+              if (!lockedVar.isVoid()) {
                   p->hasLockedTempo = true;
                   p->lockedTempo = (double)lockedVar;
               }
