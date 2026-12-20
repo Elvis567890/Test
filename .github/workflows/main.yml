@@ -1115,7 +1115,7 @@ jobs:
                       engine->pushMicFrame(micIn, numSamples, sampleRate);
                       if (engine->pullAccompanimentFrame(outL, outR, numSamples)) return;
                   }
-                  juce::FloatVectorOperations::clear(outL, numSamples); juce::FloatVectorOperations::clear(outR, numSamples);
+                  juce::FloatVectorOperations::clear(outL, numSamples); ju::FloatVectorOperations::clear(outR, numSamples);
               }
               void setRemainingSeconds(int sec) noexcept { remainingSeconds.store(sec); }
               SessionState getState() const noexcept { return state.load(); }
@@ -2095,11 +2095,18 @@ jobs:
               target_link_libraries(AILiveBand PRIVATE ${log-lib})
           else()
               if(WIN32)
-                  set(USE_TLS OFF CACHE BOOL "" FORCE); set(USE_SSL OFF CACHE BOOL "" FORCE); set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE); set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+                  set(USE_TLS OFF CACHE BOOL "" FORCE)
+                  set(USE_SSL OFF CACHE BOOL "" FORCE)
+                  set(IXWEBSOCKET_USE_TLS OFF CACHE BOOL "" FORCE)
+                  set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
               else()
-                  set(USE_TLS ON CACHE BOOL "" FORCE); set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+                  set(USE_TLS ON CACHE BOOL "" FORCE)
+                  set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
               endif()
-              set(USE_ZLIB OFF CACHE BOOL "" FORCE); set(USE_TEST OFF CACHE BOOL "" FORCE); set(USE_WS OFF CACHE BOOL "" FORCE); set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+              set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+              set(USE_TEST OFF CACHE BOOL "" FORCE)
+              set(USE_WS OFF CACHE BOOL "" FORCE)
+              set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
               FetchContent_Declare(ixwebsocket GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git GIT_TAG v11.4.4)
               FetchContent_MakeAvailable(ixwebsocket)
               target_sources(AILiveBand PRIVATE Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp)
