@@ -1492,13 +1492,16 @@ jobs:
               static const float MAJ[12] = {6.35f,2.23f,3.48f,2.33f,4.38f,4.09f,2.52f,5.19f,2.39f,3.66f,2.29f,2.88f};
               static const float MIN[12] = {6.33f,2.68f,3.52f,5.38f,2.60f,3.53f,2.54f,4.75f,3.98f,2.69f,3.34f,3.17f};
               float best = -2.0f; int bestT = 0; bool bestMin = false;
-              for (int t = 0; t < 12; ++t) for (int m = 0; m < 2; ++m) {
-                  const float* p = (m == 0) ? MAJ : MIN;
-                  float num = 0, d1 = 0, d2 = 0, mp = 0, mw = total / 12.0f;
-                  for (int i = 0; i < 12; ++i) mp += p[i]; mp /= 12.0f;
-                  for (int i = 0; i < 12; ++i) { float dw = weights[(t + i) % 12] - mw, dp = p[i] - mp; num += dw * dp; d1 += dw * dw; d2 += dp * dp; }
-                  float c = (d1 * d2 > 1e-6f) ? num / std::sqrt(d1 * d2) : 0.0f;
-                  if (c > best) { best = c; bestT = t; bestMin = (m == 1); }
+              for (int t = 0; t < 12; ++t) {
+                  for (int m = 0; m < 2; ++m) {
+                      const float* p = (m == 0) ? MAJ : MIN;
+                      float num = 0, d1 = 0, d2 = 0, mp = 0, mw = total / 12.0f;
+                      for (int i = 0; i < 12; ++i) { mp += p[i]; }
+                      mp /= 12.0f;
+                      for (int i = 0; i < 12; ++i) { float dw = weights[(t + i) % 12] - mw, dp = p[i] - mp; num += dw * dp; d1 += dw * dw; d2 += dp * dp; }
+                      float c = (d1 * d2 > 1e-6f) ? num / std::sqrt(d1 * d2) : 0.0f;
+                      if (c > best) { best = c; bestT = t; bestMin = (m == 1); }
+                  }
               }
               return { bestT, bestMin, juce::jlimit(0.0f, 1.0f, best) };
           }
@@ -1774,15 +1777,20 @@ jobs:
 
           BandStyle BandEngine::parseStyle(const juce::String& t) {
               auto s = t.toLowerCase();
-              if (s.contains("afro")) return BandStyle::AfroGospel; if (s.contains("gospel")) return BandStyle::Gospel;
-              if (s.contains("reggae")) return BandStyle::Reggae; if (s.contains("ballad")) return BandStyle::Ballad;
-              if (s.contains("rock")) return BandStyle::Rock; if (s.contains("pop")) return BandStyle::Pop;
+              if (s.contains("afro")) return BandStyle::AfroGospel;
+              if (s.contains("gospel")) return BandStyle::Gospel;
+              if (s.contains("reggae")) return BandStyle::Reggae;
+              if (s.contains("ballad")) return BandStyle::Ballad;
+              if (s.contains("rock")) return BandStyle::Rock;
+              if (s.contains("pop")) return BandStyle::Pop;
               return BandStyle::ContemporaryWorship;
           }
           SongSection BandEngine::parseSection(const juce::String& t) {
               auto s = t.toLowerCase();
-              if (s.contains("chorus")) return SongSection::Chorus; if (s.contains("bridge")) return SongSection::Bridge;
-              if (s.contains("break")) return SongSection::Breakdown; return SongSection::Verse;
+              if (s.contains("chorus")) return SongSection::Chorus;
+              if (s.contains("bridge")) return SongSection::Bridge;
+              if (s.contains("break")) return SongSection::Breakdown;
+              return SongSection::Verse;
           }
           RawPlan BandEngine::generateBarPlan(int barIndex, BandStyle, const SingerContext& ctx) {
               RawPlan p; p.bar = barIndex; p.tempo = ctx.tempoBpm;
@@ -1902,11 +1910,11 @@ jobs:
               juce::String byo = AppConfig::byoMrt3Url().trim();
               juce::String dial = baseUrl;
               if (tok.isNotEmpty() && !dial.contains("token="))
-                  dial += (dial.contains("?") ? "&" : "?") + "token=" + juce::URL::addEscapeChars(tok, false);
+                  dial += juce::String(dial.contains("?") ? "&" : "?") + "token=" + juce::URL::addEscapeChars(tok, false);
               if (mode.isNotEmpty() && !dial.contains("engine_mode="))
-                  dial += (dial.contains("?") ? "&" : "?") + "engine_mode=" + juce::URL::addEscapeChars(mode, false);
+                  dial += juce::String(dial.contains("?") ? "&" : "?") + "engine_mode=" + juce::URL::addEscapeChars(mode, false);
               if (byo.isNotEmpty() && !dial.contains("worker_url="))
-                  dial += (dial.contains("?") ? "&" : "?") + "worker_url=" + juce::URL::addEscapeChars(byo, false);
+                  dial += juce::String(dial.contains("?") ? "&" : "?") + "worker_url=" + juce::URL::addEscapeChars(byo, false);
 
              #if JUCE_ANDROID
               ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(nullptr);
