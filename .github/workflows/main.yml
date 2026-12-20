@@ -2646,17 +2646,32 @@ jobs:
             sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
           fi
           sudo find /etc/apt/sources.list.d -type f \( -name '*.list' -o -name '*.sources' \) \
-            -exec sudo grep -lE 'packages\.microsoft\.com|azureedge|blob\.core\.windows\.net' {} + 2>/dev/null \
-            | xargs -r sudo rm -f
+            -exec sudo grep -lE 'packages\.microsoft\.com|azureedge|blob\.core\.windows\.net|apt\.llvm\.org|nodesource|docker' {} + 2>/dev/null \
+            | xargs -r sudo rm -f || true
+
+          echo "--- Active APT sources ---"
+          grep -rnE '^deb |^URIs:' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true
+
           sudo dpkg --configure -a || true
-          sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 -o APT::Update::Error-Mode=any || true
-          sudo apt-get install -f -y || true
-          sudo apt-get install -y --no-install-recommends --fix-missing \
-            cmake ninja-build g++ pkg-config zip \
-            libasound2-dev libjack-jackd2-dev \
-            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
-            libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev \
+          if ! sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0; then
+            echo "::warning::apt-get update had a non-zero exit; retrying with --allow-releaseinfo-change"
+            sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 --allow-releaseinfo-change
+          fi
+
+          PKGS=(
+            cmake ninja-build g++ pkg-config zip
+            libasound2-dev libjack-jackd2-dev
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev
+            libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev
             libcurl4-openssl-dev libssl-dev
+          )
+          if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}"; then
+            echo "--- Policy check ---"
+            apt-cache policy "${PKGS[@]}" || true
+            echo "--- Broken packages ---"
+            sudo apt-get -s install -f || true
+            exit 1
+          fi
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2723,18 +2738,42 @@ jobs:
       - name: Repair apt sources and install Android build tools
         run: |
           set -euo pipefail
+          missing=()
+          for cmd in cmake ninja g++ make pkg-config zip; do
+            command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+          done
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "All Android host build tools already present."
+            exit 0
+          fi
+
           sudo rm -rf /var/lib/apt/lists/*
           sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*mssql* /etc/apt/sources.list.d/*vscode* /etc/apt/sources.list.d/*azure* 2>/dev/null || true
           if [ -f /etc/apt/sources.list ]; then
             sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
           fi
           sudo find /etc/apt/sources.list.d -type f \( -name '*.list' -o -name '*.sources' \) \
-            -exec sudo grep -lE 'packages\.microsoft\.com|azureedge|blob\.core\.windows\.net' {} + 2>/dev/null \
-            | xargs -r sudo rm -f
+            -exec sudo grep -lE 'packages\.microsoft\.com|azureedge|blob\.core\.windows\.net|apt\.llvm\.org|nodesource|docker' {} + 2>/dev/null \
+            | xargs -r sudo rm -f || true
+
           sudo dpkg --configure -a || true
-          sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 -o APT::Update::Error-Mode=any || true
-          sudo apt-get install -f -y || true
-          sudo apt-get install -y --no-install-recommends --fix-missing cmake ninja-build g++ make pkg-config zip
+          if ! sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0; then
+            sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 --allow-releaseinfo-change
+          fi
+
+          mapfile -t apt_pkgs < <(
+            for c in "${missing[@]}"; do
+              case "$c" in
+                ninja) echo "ninja-build" ;;
+                *) echo "$c" ;;
+              esac
+            done
+          )
+          if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${apt_pkgs[@]}"; then
+            apt-cache policy "${apt_pkgs[@]}" || true
+            sudo apt-get -s install -f || true
+            exit 1
+          fi
       - name: Fetch JUCE source for Projucer & Android export
         run: |
           set -euo pipefail
