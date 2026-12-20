@@ -23,12 +23,12 @@ on:
         default: "true"
         type: string
       engine_mode:
-        description: "Default engine mode (byo_mrt3 | paid_relay | local_fallback)"
+        description: "Default engine mode (local_fallback | byo_mrt3 | paid_relay)"
         required: false
-        default: "byo_mrt3"
+        default: "local_fallback"
         type: string
       byo_mrt3_url:
-        description: "Optional default BYO Magenta RealTime 3 worker endpoint"
+        description: "Optional default BYO neural worker endpoint"
         required: false
         default: ""
         type: string
@@ -39,7 +39,7 @@ env:
   AFRINODE_SERVER_URL: wss://ai-live-d5us.onrender.com/ws/session
   AFRINODE_ACCESS_TOKEN: ai-live-band-2024
   AFRINODE_SEND_RAW_AUDIO: "true"
-  AFRINODE_ENGINE_MODE: byo_mrt3
+  AFRINODE_ENGINE_MODE: local_fallback
   AFRINODE_BYO_MRT3_URL: ""
 
 jobs:
@@ -114,24 +114,11 @@ jobs:
             echo "AFRINODE_BYO_MRT3_URL=$BYO_URL" >> "$GITHUB_ENV"
           fi
 
-      - name: Write full application sources, server, session/metering layer, and baseline docs
+      - name: Write full application sources, deterministic DSP server, session/metering layer, and baseline docs
         run: |
           set -euo pipefail
-          SAVED_PATTERNS=""
-          if [ -f "server/learned_live_patterns.json" ]; then
-            SAVED_PATTERNS="server/learned_live_patterns.json"
-            cp "server/learned_live_patterns.json" /tmp/learned_live_patterns.json
-          elif [ -f "learned_live_patterns.json" ]; then
-            SAVED_PATTERNS="learned_live_patterns.json"
-            cp "learned_live_patterns.json" /tmp/learned_live_patterns.json
-          fi
-
           rm -rf Source assets server android_bridge
           mkdir -p Source assets server .cache/sf2 android_bridge/java/com/ailive/band android_bridge/cpp
-
-          if [ -n "$SAVED_PATTERNS" ] && [ -f /tmp/learned_live_patterns.json ]; then
-            cp /tmp/learned_live_patterns.json server/learned_live_patterns.json
-          fi
 
           cat > server/requirements.txt <<'EOF'
           fastapi>=0.115.0
@@ -139,6 +126,144 @@ jobs:
           numpy>=1.26.0
           pydantic>=2.7.0
           httpx>=0.27.0
+          librosa>=0.10.2
+          music21>=9.1.0
+          EOF
+
+          cat > server/live_dsp.py <<'EOF'
+          from typing import Any, Dict, Tuple
+          import librosa
+          import numpy as np
+          from music21 import chord as m21_chord, key as m21_key
+
+          NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+          def analyze_raw1_pcm(pcm: np.ndarray, sr: int) -> Dict[str, Any]:
+              if pcm.size < max(1024, sr // 2):
+                  return {}
+              y = pcm.astype(np.float32)
+              rms = float(np.sqrt(np.mean(y * y)))
+              onset_env = librosa.onset.onset_strength(y=y, sr=sr)
+              tempo_arr = librosa.beat.tempo(onset_envelope=onset_env, sr=sr)
+              tempo = float(tempo_arr[0]) if len(tempo_arr) else 120.0
+              chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
+              top_pcs = np.argsort(chroma.mean(axis=1))[-3:][::-1]
+              notes = [f"{NOTE_NAMES[int(pc) % 12]}4" for pc in top_pcs]
+              try:
+                  chord_name = m21_chord.Chord(notes).pitchedCommonName
+              except Exception:
+                  chord_name = NOTE_NAMES[int(top_pcs[0]) % 12]
+              return {
+                  "tempo": round(float(np.clip(tempo, 45.0, 220.0)), 1),
+                  "energy": min(1.0, rms * 6.0),
+                  "chord": chord_name,
+              }
+
+          def estimate_key_music21(chord_name: str, fallback_tonic: int = 0) -> Tuple[int, str]:
+              root_str = (chord_name or "C").strip()
+              root_pc = fallback_tonic % 12
+              for i, name in enumerate(NOTE_NAMES):
+                  if root_str.startswith(name):
+                      root_pc = i
+                      break
+              try:
+                  k = m21_key.Key(NOTE_NAMES[root_pc])
+                  tonic_name = k.tonic.name.replace("-", "#")
+                  tonic_pc = NOTE_NAMES.index(tonic_name) if tonic_name in NOTE_NAMES else root_pc
+                  return tonic_pc, k.mode
+              except Exception:
+                  return root_pc, "major"
+          EOF
+
+          cat > server/arranger.py <<'EOF'
+          from __future__ import annotations
+
+          import os
+          from typing import Any, Dict, List, Optional
+          import httpx
+          from music21 import chord as m21_chord, interval as m21_interval, pitch as m21_pitch
+
+          NOTE_TO_PC = {
+              "C": 0, "C#": 1, "DB": 1, "D": 2, "D#": 3, "EB": 3,
+              "E": 4, "F": 5, "F#": 6, "GB": 6, "G": 7, "G#": 8,
+              "AB": 8, "A": 9, "A#": 10, "BB": 10, "B": 11,
+          }
+          PC_TO_NOTE = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+          def parse_tonic_pc(chord_name: str, fallback_pc: int = 0) -> int:
+              token = (chord_name or "").strip().upper()
+              for prefix in ("C#", "DB", "D#", "EB", "F#", "GB", "G#", "AB", "A#", "BB", "C", "D", "E", "F", "G", "A", "B"):
+                  if token.startswith(prefix):
+                      return NOTE_TO_PC[prefix]
+              return fallback_pc % 12
+
+          def build_voicing_midi(tonic_pc: int, mode: str, bar_index: int) -> List[int]:
+              root_midi = 48 + (tonic_pc % 12)
+              third_semi = 3 if mode == "minor" else 4
+              seventh_semi = 10 if mode == "minor" else 11
+              base = [root_midi, root_midi + third_semi, root_midi + 7, root_midi + seventh_semi]
+              inversion = bar_index % 3
+              voiced = [note + (12 if idx < inversion else 0) for idx, note in enumerate(base)]
+              try:
+                  ch = m21_chord.Chord([m21_pitch.Pitch(midi=n) for n in voiced])
+                  _ = m21_interval.Interval(ch.pitches[0], ch.pitches[-1])
+              except Exception:
+                  pass
+              return voiced
+
+          def build_arrangement_plan(
+              session_id: str,
+              state: Dict[str, Any],
+              dsp: Dict[str, Any],
+              prev_plan: Optional[Dict[str, Any]] = None,
+          ) -> Dict[str, Any]:
+              prev_tempo = float((prev_plan or {}).get("tempo", state.get("tempo", 120.0)))
+              target_tempo = float(dsp.get("tempo", state.get("tempo", prev_tempo)))
+              rebuild_beat = prev_plan is None or abs(target_tempo - prev_tempo) >= 7.0
+              energy = max(0.0, min(1.0, float(dsp.get("energy", state.get("energy", 0.35)))))
+              chord_name = str(dsp.get("chord") or (prev_plan or {}).get("chord") or "C")
+              tonic_pc = int(dsp.get("tonic_pc", parse_tonic_pc(chord_name, int(state.get("tonic_pc", 0)))))
+              mode = str(dsp.get("mode") or (prev_plan or {}).get("mode") or "major")
+              bar_index = int((prev_plan or {}).get("bar_index", 0)) + 1
+              return {
+                  "session_id": session_id,
+                  "source": "librosa+music21",
+                  "bar_index": bar_index,
+                  "tempo": round(target_tempo, 1),
+                  "rebuild_beat": rebuild_beat,
+                  "energy": round(energy, 3),
+                  "chord": chord_name,
+                  "tonic_pc": tonic_pc,
+                  "tonic_name": PC_TO_NOTE[tonic_pc],
+                  "mode": mode,
+                  "section": "chorus" if energy >= 0.62 else ("verse" if energy >= 0.25 else "intro"),
+                  "voicing_midi": build_voicing_midi(tonic_pc, mode, bar_index),
+                  "bass_root_midi": 36 + tonic_pc,
+                  "drum_density": round(0.25 + 0.75 * energy, 3),
+                  "neural_active": False,
+              }
+
+          async def try_neural_worker_plan(
+              base_plan: Dict[str, Any],
+              worker_url: Optional[str] = None,
+              timeout_s: float = 0.45,
+          ) -> Dict[str, Any]:
+              url = (worker_url or os.getenv("AFRINODE_BYO_MRT3_URL", "")).strip()
+              if not url:
+                  return base_plan
+              endpoint = url.rstrip("/") + "/plan"
+              try:
+                  async with httpx.AsyncClient(timeout=timeout_s) as client:
+                      resp = await client.post(endpoint, json={"plan": base_plan})
+                      resp.raise_for_status()
+                      payload = resp.json()
+                      if isinstance(payload, dict):
+                          merged = {**base_plan, **payload}
+                          merged["neural_active"] = True
+                          return merged
+              except Exception:
+                  pass
+              return base_plan
           EOF
 
           cat > server/app.py <<'EOF'
@@ -149,9 +274,10 @@ jobs:
           import struct
           import time
           import uuid
+          from collections import deque
           from enum import Enum
           from pathlib import Path
-          from typing import Any, Dict, List, Optional
+          from typing import Any, Dict, List, Optional, Tuple
 
           import httpx
           import numpy as np
@@ -159,20 +285,13 @@ jobs:
           from fastapi.responses import JSONResponse
           from pydantic import BaseModel
 
+          from server.arranger import build_arrangement_plan, try_neural_worker_plan
+          from server.live_dsp import analyze_raw1_pcm, estimate_key_music21
+
           APP_TOKEN = os.getenv("AFRINODE_ACCESS_TOKEN", "ai-live-band-2024")
           DEFAULT_BYO_MRT3_URL = os.getenv("AFRINODE_BYO_MRT3_URL", "").strip()
           DB_PATH = Path(os.getenv("AFRINODE_DB_PATH", "/tmp/afrinode_sessions.db"))
 
-          def _resolve_patterns_path() -> Path:
-              env_p = os.getenv("LIVE_PATTERNS_JSON", "").strip()
-              if env_p:
-                  return Path(env_p)
-              for candidate in (Path("server/learned_live_patterns.json"), Path("learned_live_patterns.json")):
-                  if candidate.exists():
-                      return candidate
-              return Path("learned_live_patterns.json")
-
-          PATTERNS_PATH = _resolve_patterns_path()
           GROOVE_LOCK_SEC = 2.5
           TEMPO_RECONSTRUCT_BPM = 7.0
 
@@ -189,6 +308,43 @@ jobs:
               "Slow Worship": {"drums": 0, "bass": 32, "piano": 0, "epiano": 5, "ac_guitar": 24, "el_guitar": 27, "organ": 19, "strings": 48, "pad": 91, "lead": 73, "perc": 47},
           }
 
+          class LiveVocalBuffer:
+              def __init__(self, sample_rate: int = 22050, max_seconds: float = 4.0) -> None:
+                  self.sample_rate = sample_rate
+                  self.max_samples = int(sample_rate * max_seconds)
+                  self.samples: deque[float] = deque(maxlen=self.max_samples)
+
+              def push_pcm16(self, payload: bytes, sr: Optional[int] = None) -> None:
+                  if sr and sr > 0:
+                      self.sample_rate = sr
+                  if not payload:
+                      return
+                  arr = np.frombuffer(payload, dtype="<i2").astype(np.float32) / 32768.0
+                  self.samples.extend(arr.tolist())
+
+              def snapshot(self) -> Tuple[np.ndarray, int]:
+                  if not self.samples:
+                      return np.empty(0, dtype=np.float32), self.sample_rate
+                  return np.asarray(self.samples, dtype=np.float32), self.sample_rate
+
+          async def compute_live_analysis(vocal_buf: LiveVocalBuffer, fallback_tonic: int = 0) -> Dict[str, Any]:
+              pcm, sr = vocal_buf.snapshot()
+              if pcm.size < max(1024, sr // 2):
+                  return {}
+              try:
+                  info = await asyncio.wait_for(
+                      asyncio.to_thread(analyze_raw1_pcm, pcm, sr),
+                      timeout=0.35,
+                  )
+                  if not info:
+                      return {}
+                  tonic_pc, mode = estimate_key_music21(info.get("chord", "C"), fallback_tonic)
+                  info["tonic_pc"] = tonic_pc
+                  info["mode"] = mode
+                  return info
+              except Exception:
+                  return {}
+
           class SessionState(str, Enum):
               IDLE = "IDLE"
               AUTHED = "AUTHED"
@@ -199,7 +355,7 @@ jobs:
           class SessionRecord(BaseModel):
               session_id: str
               user_id: str
-              engine_mode: str = "byo_mrt3"
+              engine_mode: str = "local_fallback"
               worker_url: Optional[str] = None
               state: SessionState = SessionState.IDLE
               remaining_seconds: int = 3600
@@ -214,7 +370,7 @@ jobs:
 
           class AuthRequest(BaseModel):
               user_id: str = "demo_user"
-              engine_mode: str = "byo_mrt3"
+              engine_mode: str = "local_fallback"
               worker_url: Optional[str] = None
 
           class AuthResponse(BaseModel):
@@ -317,45 +473,7 @@ jobs:
                           reconstructed = True
               return reconstructed
 
-          class PatternMemory:
-              def __init__(self, path: Path) -> None:
-                  self.records: List[Dict[str, Any]] = []
-                  if path.exists():
-                      try:
-                          data = json.loads(path.read_text(encoding="utf-8"))
-                          items = data if isinstance(data, list) else data.get("patterns", data.get("bars", []))
-                          if isinstance(items, list):
-                              self.records = [r for r in items if isinstance(r, dict)]
-                      except Exception:
-                          self.records = []
-
-              def match(self, tempo: float, energy: float, root_guess: int) -> Optional[Dict[str, Any]]:
-                  if not self.records:
-                      return None
-                  best = None
-                  best_dist = float("inf")
-                  for rec in self.records:
-                      t = float(rec.get("tempo_bpm", tempo))
-                      e = float(rec.get("energy", energy))
-                      r = int(rec.get("root_guess", root_guess)) % 12
-                      circ = min((r - root_guess) % 12, (root_guess - r) % 12)
-                      dist = abs(t - tempo) / 30.0 + abs(e - energy) * 2.5 + circ * 0.25
-                      if dist < best_dist:
-                          best_dist = dist
-                          best = rec
-                  return best
-
-              def record_live_bar(self, bar: int, tempo: float, energy: float, section: str, root_guess: int, onset_density: float) -> None:
-                  self.records.append({
-                      "bar": bar, "tempo_bpm": tempo, "energy": energy, "section_guess": section,
-                      "root_guess": root_guess % 12, "onset_density": onset_density,
-                      "drum_activity": min(1.0, energy * 1.1), "harmonic_activity": min(1.0, 0.4 + energy * 0.6),
-                  })
-                  if len(self.records) > 5000:
-                      self.records = self.records[-5000:]
-
-          memory = PatternMemory(PATTERNS_PATH)
-          app = FastAPI(title="AFRINODE Live Band Backend", version="1.2.0")
+          app = FastAPI(title="AFRINODE Live Band Backend", version="1.3.0")
 
           def parse_root_pc(chord: str, fallback: int = 0) -> int:
               c = (chord or "").strip()
@@ -364,11 +482,12 @@ jobs:
               root_str = c[:2] if len(c) > 1 and c[1] == "#" else c[:1]
               return NOTE_NAMES.index(root_str) if root_str in NOTE_NAMES else fallback % 12
 
-          def build_plan(state: Dict[str, Any], cue: Optional[str] = None, groove_locked: bool = False, locked_tempo: Optional[float] = None, tempo_reconstructed: bool = False) -> Dict[str, Any]:
+          def build_plan(state: Dict[str, Any], cue: Optional[str] = None, groove_locked: bool = False, locked_tempo: Optional[float] = None, tempo_reconstructed: bool = False, dsp_override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+              dsp = dsp_override or {}
               bar = max(0, int(state.get("bar", 0))) + 1
-              tempo = float(locked_tempo if (groove_locked and locked_tempo is not None) else state.get("tempo", 120.0))
-              energy = max(0.05, min(1.0, float(state.get("energy", 0.45))))
-              chord = str(state.get("chord", "C"))
+              tempo = float(dsp.get("tempo") or (locked_tempo if (groove_locked and locked_tempo is not None) else state.get("tempo", 120.0)))
+              energy = max(0.05, min(1.0, float(dsp.get("energy", state.get("energy", 0.45)))))
+              chord = str(dsp.get("chord") or state.get("chord", "C"))
               style = str(state.get("style", "Contemporary Worship"))
               section = str(state.get("section", "verse"))
               singing = bool(state.get("singing", False))
@@ -383,14 +502,10 @@ jobs:
               elif cue == "fill":
                   energy = max(energy, 0.75)
 
-              root_pc = parse_root_pc(chord, int(state.get("keyTonic", 0)))
-              matched = memory.match(tempo, energy, root_pc)
-              if matched and not cue and not groove_locked:
-                  tempo = 0.75 * tempo + 0.25 * float(matched.get("tempo_bpm", tempo))
-                  section = str(matched.get("section_guess", section))
-
+              root_pc = int(dsp.get("tonic_pc", parse_root_pc(chord, int(state.get("keyTonic", 0)))))
+              mode = str(dsp.get("mode", ""))
               presets = STYLE_PRESETS.get(style, STYLE_PRESETS["Contemporary Worship"])
-              is_minor = "min" in chord.lower() or chord.endswith("m")
+              is_minor = (mode == "minor") or ("min" in chord.lower() or chord.endswith("m"))
               third = 3 if is_minor else 4
               base_chord = 60 + root_pc
               voicing = [base_chord, base_chord + third, base_chord + 7]
@@ -436,7 +551,7 @@ jobs:
               }
               return {
                   "type": "plan",
-                  "plan_source": "local_engine",
+                  "plan_source": "librosa+music21",
                   "bar": bar,
                   "tempo": round(tempo, 1),
                   "section": section,
@@ -453,8 +568,8 @@ jobs:
               worker_url = DEFAULT_BYO_MRT3_URL or None
               return JSONResponse({
                   "ok": True,
-                  "patterns_file": PATTERNS_PATH.name,
-                  "patterns_loaded": len(memory.records),
+                  "engine": "librosa+music21",
+                  "pattern_memory": False,
                   "worker_configured": bool(worker_url),
                   "db_persistent": balances.persistent,
                   "active_sessions": len(SESSIONS),
@@ -514,7 +629,7 @@ jobs:
               await ws.accept()
               session_id = ws.query_params.get("session_id") or str(uuid.uuid4())
               user_id = ws.query_params.get("user_id") or "demo_user"
-              engine_mode = ws.query_params.get("engine_mode") or "byo_mrt3"
+              engine_mode = ws.query_params.get("engine_mode") or "local_fallback"
               worker_url = (ws.query_params.get("worker_url") or DEFAULT_BYO_MRT3_URL or "").strip() or None
               rec = SESSIONS.get(session_id)
               if not rec:
@@ -530,6 +645,8 @@ jobs:
                   )
                   SESSIONS[session_id] = rec
               latest_state: Dict[str, Any] = {"bar": 0, "tempo": 120.0, "chord": "C", "section": "verse", "energy": 0.45, "singing": False}
+              vocal_buf = LiveVocalBuffer(sample_rate=22050, max_seconds=4.0)
+              prev_arranger_plan: Optional[Dict[str, Any]] = None
               last_pcm_rms, last_pcm_sr, pcm_chunks = 0.0, 48000, 0
               try:
                   while True:
@@ -541,7 +658,9 @@ jobs:
                           raw = msg["bytes"]
                           if len(raw) >= 16 and raw[:4] == b"RAW1":
                               bar_u32, sr_u32, _flags = struct.unpack_from("<III", raw, 4)
-                              pcm = np.frombuffer(raw[16:], dtype="<i2").astype(np.float32) / 32768.0
+                              pcm_bytes = raw[16:]
+                              vocal_buf.push_pcm16(pcm_bytes, sr=int(sr_u32 or 22050))
+                              pcm = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0
                               if pcm.size > 0:
                                   last_pcm_rms = float(np.sqrt(np.mean(pcm * pcm)))
                                   last_pcm_sr = int(sr_u32 or 48000)
@@ -617,24 +736,26 @@ jobs:
                           rec.active_started_at = now
                       latest_state.update(payload)
                       cue = payload.get("cue") if payload.get("type") == "cue" else None
+                      dsp = await compute_live_analysis(vocal_buf, fallback_tonic=int(latest_state.get("keyTonic", 0)))
+                      if dsp:
+                          latest_state["tempo"] = dsp.get("tempo", latest_state.get("tempo", 120.0))
+                          latest_state["energy"] = dsp.get("energy", latest_state.get("energy", 0.45))
+                          latest_state["chord"] = dsp.get("chord", latest_state.get("chord", "C"))
                       tempo_in = float(latest_state.get("tempo", 120.0))
                       singing_in = bool(latest_state.get("singing", False))
                       tempo_reconstructed = _update_groove_lock(rec, now, tempo_in, singing_in)
-                      root_pc = parse_root_pc(str(latest_state.get("chord", "C")), int(latest_state.get("keyTonic", 0)))
-                      memory.record_live_bar(
-                          int(latest_state.get("bar", 0)),
-                          tempo_in,
-                          float(latest_state.get("energy", 0.45)),
-                          str(latest_state.get("section", "verse")),
-                          root_pc,
-                          min(1.0, float(pcm_chunks % 10) / 10.0),
-                      )
+                      arr_plan = build_arrangement_plan(session_id, latest_state, dsp, prev_plan=prev_arranger_plan)
+                      if rec.engine_mode == "byo_mrt3" and rec.worker_url:
+                          arr_plan = await try_neural_worker_plan(arr_plan, worker_url=rec.worker_url)
+                      prev_arranger_plan = arr_plan
+
                       plan = build_plan(
                           latest_state,
                           cue=cue,
                           groove_locked=rec.groove_locked,
                           locked_tempo=rec.locked_tempo,
                           tempo_reconstructed=tempo_reconstructed,
+                          dsp_override=dsp,
                       )
                       if rec.engine_mode == "byo_mrt3" and rec.worker_url:
                           worker_plan = await worker_adapter.plan(rec.worker_url, {
@@ -644,6 +765,7 @@ jobs:
                               "groove_locked": rec.groove_locked,
                               "locked_tempo": rec.locked_tempo,
                               "tempo_reconstructed": tempo_reconstructed,
+                              "arrangement": arr_plan,
                               "fallback_plan": plan,
                           })
                           if worker_plan is not None:
@@ -656,6 +778,7 @@ jobs:
                       plan["session_id"] = rec.session_id
                       plan["session_state"] = rec.state
                       plan["remaining_seconds"] = rec.remaining_seconds
+                      plan["arrangement"] = arr_plan
                       plan["telemetry"] = {"pcm_chunks": pcm_chunks, "pcm_rms": round(last_pcm_rms, 4), "sample_rate": last_pcm_sr}
                       await ws.send_text(json.dumps(plan))
                       await asyncio.sleep(0)
@@ -673,17 +796,18 @@ jobs:
           cat > AFRINODE_FULL_BAND_BASELINE.md <<'EOF'
           # AFRINODE AI Live Band — Baseline Audit
           - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth, LiveBandSessionController.
+          - Server Engine: Deterministic librosa + music21 DSP/theory arranger (server/live_dsp.py, server/arranger.py, server/app.py), zero PatternMemory.
           - Transport (Arranger): OkHttp WSS bridge on Android (system TLS), ixwebsocket on desktop/Linux.
-          - Engine Routing: BYO MRT3 (external A2A via WorkerAdapter), Paid Cloud Relay (metered), Local Fallback (SoundFontSynth + LOC).
+          - Engine Routing: Local Fallback (default), optional BYO neural worker via WorkerAdapter, Paid Cloud Relay (metered).
           EOF
 
           cat > AFRINODE_DEVELOPMENT_ROADMAP.md <<'EOF'
           # AFRINODE AI Live Band — Development Roadmap
-          - M1..M6 completed. Swappable engine adapter + GrooveLock + session/metering state machine wired in server/app.py and LiveBandSessionController.h.
+          - M1..M6 completed. Deterministic librosa+music21 engine + GrooveLock + session/metering state machine wired in server/app.py and LiveBandSessionController.h.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_PROGRESS.json <<'EOF'
-          {"project":"AFRINODE AI Live Band","version":"1.2.0","status":"ready"}
+          {"project":"AFRINODE AI Live Band","version":"1.3.0","status":"ready"}
           EOF
 
           cat > Source/LiveBandSessionController.h <<'EOF'
@@ -846,7 +970,7 @@ jobs:
                                       remainingSeconds.load());
               }
 
-              EngineMode activeMode = EngineMode::ByoMrt3;
+              EngineMode activeMode = EngineMode::LocalFallback;
               juce::String relayBaseUrl = "https://ai-live-d5us.onrender.com";
               juce::String currentUserId;
               juce::String byoWorkerUrl;
@@ -905,7 +1029,7 @@ jobs:
                       u = "ws://" + u.substring(7)
                   }
                   if (!u.contains("engine_mode=")) {
-                      u += (if (u.contains("?")) "&" else "?") + "engine_mode=byo_mrt3"
+                      u += (if (u.contains("?")) "&" else "?") + "engine_mode=local_fallback"
                   }
                   return u
               }
@@ -1325,7 +1449,7 @@ jobs:
                  #ifdef AFRINODE_DEFAULT_ENGINE_MODE
                   return juce::String(AFRINODE_DEFAULT_ENGINE_MODE).trim();
                  #else
-                  return juce::String("byo_mrt3");
+                  return juce::String("local_fallback");
                  #endif
               }
 
@@ -1401,7 +1525,7 @@ jobs:
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
-              const juce::String getApplicationVersion() override { return "1.2.0"; }
+              const juce::String getApplicationVersion() override { return "1.3.0"; }
               bool moreThanOneInstanceAllowed() override { return true; }
               void initialise(const juce::String&) override { mainWindow = std::make_unique<MainWindow>(getApplicationName()); }
               void shutdown() override { mainWindow = nullptr; }
@@ -2010,7 +2134,7 @@ jobs:
               int bar = 0; double tempo = 120.0; juce::String section, chord; uint64_t signature = 0;
               int remainingSeconds = 3600;
               juce::String sessionState;
-              juce::String planSource{"local_engine"};
+              juce::String planSource{"librosa+music21"};
               bool grooveLocked = false;
               double lockedTempo = 0.0;
               bool hasLockedTempo = false;
@@ -2054,7 +2178,7 @@ jobs:
               std::atomic<double> lastPingSentMs{0.0}, lockedTempo{0.0};
               std::atomic<int> remainingSeconds{3600};
               mutable juce::CriticalSection statusLock, plansLock;
-              juce::String statusDetail{"idle"}, lastPlanSource{"local_engine"};
+              juce::String statusDetail{"idle"}, lastPlanSource{"librosa+music21"};
               std::vector<std::shared_ptr<PlanPayload>> pendingPlans;
           };
           EOF
@@ -2250,7 +2374,7 @@ jobs:
               p->chord = parsed.getProperty("chord", "").toString();
               p->remainingSeconds = remainingSeconds.load();
               p->sessionState = parsed.getProperty("session_state", "").toString();
-              p->planSource = parsed.getProperty("plan_source", "local_engine").toString();
+              p->planSource = parsed.getProperty("plan_source", "librosa+music21").toString();
               p->grooveLocked = (bool)parsed.getProperty("groove_locked", grooveLocked.load());
               p->tempoReconstructed = (bool)parsed.getProperty("tempo_reconstructed", false);
               tempoReconstructed.store(p->tempoReconstructed);
@@ -2375,8 +2499,8 @@ jobs:
           EngineMode MainComponent::parseEngineMode(const juce::String& modeStr) const {
               auto m = modeStr.trim().toLowerCase();
               if (m == "paid_relay") return EngineMode::PaidCloudRelay;
-              if (m == "local_fallback") return EngineMode::LocalFallback;
-              return EngineMode::ByoMrt3;
+              if (m == "byo_mrt3") return EngineMode::ByoMrt3;
+              return EngineMode::LocalFallback;
           }
 
           MainComponent::MainComponent() : micLevelMeter(micLevelNormalized) {
@@ -2644,7 +2768,7 @@ jobs:
 
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 1.2.0 LANGUAGES C CXX)
+          project(AILiveBand VERSION 1.3.0 LANGUAGES C CXX)
 
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -2662,7 +2786,7 @@ jobs:
           endif()
 
           juce_add_binary_data(BinaryData SOURCES assets/SoundFont.sf2)
-          juce_add_gui_app(AILiveBand PRODUCT_NAME "AI Live Band" COMPANY_NAME "AILiveBand" VERSION "1.2.0" MICROPHONE_PERMISSION_ENABLED TRUE MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
+          juce_add_gui_app(AILiveBand PRODUCT_NAME "AI Live Band" COMPANY_NAME "AILiveBand" VERSION "1.3.0" MICROPHONE_PERMISSION_ENABLED TRUE MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
           juce_generate_juce_header(AILiveBand)
 
           if(NOT MSVC)
@@ -2720,7 +2844,7 @@ jobs:
           endif()
           set(_default_engine_mode "$ENV{AFRINODE_ENGINE_MODE}")
           if(_default_engine_mode STREQUAL "")
-              set(_default_engine_mode "byo_mrt3")
+              set(_default_engine_mode "local_fallback")
           endif()
           set(_default_byo_url "$ENV{AFRINODE_BYO_MRT3_URL}")
           set(_default_raw_audio "$ENV{AFRINODE_SEND_RAW_AUDIO}")
@@ -2748,7 +2872,7 @@ jobs:
 
           cat > AILiveBand.jucer <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.2.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.3.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
             <MAINGROUP id="m" name="AI Live Band">
               <GROUP id="g" name="Source">
                 <FILE id="f1" name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
@@ -2807,11 +2931,15 @@ jobs:
           </JUCERPROJECT>
           EOF
 
-      - name: Guard against retired server IP
+      - name: Guard against retired server IP and PatternMemory
         run: |
           set -euo pipefail
           if grep -rnE "13\.140\.90\.83" Source server android_bridge CMakeLists.txt AILiveBand.jucer 2>/dev/null; then
             echo "::error::Found retired IP 13.140.90.83 in generated sources."
+            exit 1
+          fi
+          if grep -rnE "PatternMemory|learned_live_patterns" server 2>/dev/null; then
+            echo "::error::Found forbidden PatternMemory or learned_live_patterns reference in server."
             exit 1
           fi
 
@@ -2854,7 +2982,7 @@ jobs:
             "android_bridge/cpp/AndroidWsBridge.h"
             "android_bridge/cpp/AndroidWsBridge.cpp"
             "assets/SoundFont.sf2" "CMakeLists.txt" "AILiveBand.jucer"
-            "server/app.py" "server/requirements.txt"
+            "server/app.py" "server/live_dsp.py" "server/arranger.py" "server/requirements.txt"
           )
           for f in "${required[@]}"; do
             test -f "$f" || { echo "::error::Missing required file: $f"; exit 1; }
