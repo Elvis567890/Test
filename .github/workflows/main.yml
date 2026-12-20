@@ -2637,10 +2637,16 @@ jobs:
         with:
           path: build-linux/_deps
           key: cmake-linux-${{ runner.os }}-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
-      - run: |
+      - name: Clean broken Microsoft apt repo and install Linux dependencies
+        run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ pkg-config zip libasound2-dev libjack-jackd2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev libssl-dev
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*mssql* /etc/apt/sources.list.d/*vscode* 2>/dev/null || true
+          if [ -f /etc/apt/sources.list ]; then
+            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+          fi
+          sudo find /etc/apt/sources.list.d -type f \( -name '*.list' -o -name '*.sources' \) -exec sudo grep -l 'packages\.microsoft\.com' {} + 2>/dev/null | xargs -r sudo rm -f
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ pkg-config zip libasound2-dev libjack-jackd2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev libssl-dev
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2701,10 +2707,16 @@ jobs:
         with:
           accept-android-sdk-licenses: true
           packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.3.13750724"
-      - run: |
+      - name: Clean broken Microsoft apt repo and install Android build tools
+        run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ pkg-config zip gradle libasound2-dev libjack-jackd2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev libssl-dev
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*mssql* /etc/apt/sources.list.d/*vscode* 2>/dev/null || true
+          if [ -f /etc/apt/sources.list ]; then
+            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+          fi
+          sudo find /etc/apt/sources.list.d -type f \( -name '*.list' -o -name '*.sources' \) -exec sudo grep -l 'packages\.microsoft\.com' {} + 2>/dev/null | xargs -r sudo rm -f
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ make pkg-config zip gradle
       - name: Fetch JUCE source for Projucer & Android export
         run: |
           set -euo pipefail
