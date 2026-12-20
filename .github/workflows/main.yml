@@ -2735,15 +2735,28 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
-      - name: Repair apt sources and install Android build tools
+      - name: Repair apt sources and install Android and Projucer host dependencies
         run: |
           set -euo pipefail
-          missing=()
+          missing_cmd=0
           for cmd in cmake ninja g++ make pkg-config zip; do
-            command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+            command -v "$cmd" >/dev/null 2>&1 || missing_cmd=1
           done
-          if [ "${#missing[@]}" -eq 0 ]; then
-            echo "All Android host build tools already present."
+
+          missing_hdr=0
+          for hdr in \
+            /usr/include/curl/curl.h \
+            /usr/include/freetype2/ft2build.h \
+            /usr/include/fontconfig/fontconfig.h \
+            /usr/include/alsa/asoundlib.h \
+            /usr/include/X11/Xlib.h \
+            /usr/include/GL/gl.h
+          do
+            [ -e "$hdr" ] || missing_hdr=1
+          done
+
+          if [ "$missing_cmd" -eq 0 ] && [ "$missing_hdr" -eq 0 ]; then
+            echo "All Android and Projucer host dependencies already present."
             exit 0
           fi
 
@@ -2761,16 +2774,15 @@ jobs:
             sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 --allow-releaseinfo-change
           fi
 
-          mapfile -t apt_pkgs < <(
-            for c in "${missing[@]}"; do
-              case "$c" in
-                ninja) echo "ninja-build" ;;
-                *) echo "$c" ;;
-              esac
-            done
+          PKGS=(
+            cmake ninja-build g++ make pkg-config zip
+            libasound2-dev libjack-jackd2-dev
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev
+            libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev
+            libcurl4-openssl-dev libssl-dev
           )
-          if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${apt_pkgs[@]}"; then
-            apt-cache policy "${apt_pkgs[@]}" || true
+          if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}"; then
+            apt-cache policy "${PKGS[@]}" || true
             sudo apt-get -s install -f || true
             exit 1
           fi
