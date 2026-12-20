@@ -594,7 +594,7 @@ jobs:
                       return true;
                   }
 
-                  const auto targetUrl = (activeMode == EngineMode::ByoMrt3) ? byoWorkerUrl : relayBaseUrl;
+                  const auto targetUrl = resolveTargetUrl();
                   if (targetUrl.isEmpty() || !primaryEngine->connect(targetUrl))
                   {
                       handleNetworkDrop();
@@ -645,12 +645,19 @@ jobs:
               bool isUsingFallback() const noexcept { return usingFallback.load(); }
 
           private:
+              juce::String resolveTargetUrl() const
+              {
+                  if (activeMode == EngineMode::ByoMrt3 && byoWorkerUrl.isNotEmpty())
+                      return byoWorkerUrl;
+                  return relayBaseUrl;
+              }
+
               void timerCallback() override
               {
                   if (state.load() == SessionState::PausedOnDrop && primaryEngine != nullptr)
                   {
                       if (retryCountdown > 0) { --retryCountdown; return; }
-                      const auto targetUrl = (activeMode == EngineMode::ByoMrt3) ? byoWorkerUrl : relayBaseUrl;
+                      const auto targetUrl = resolveTargetUrl();
                       if (targetUrl.isNotEmpty() && primaryEngine->connect(targetUrl))
                       {
                           usingFallback.store(false);
@@ -1900,9 +1907,9 @@ jobs:
           bool Arranger::connect(const juce::String& endpoint) {
               stop();
               juce::String baseUrl = endpoint.trim();
-              if (baseUrl.isEmpty()) baseUrl = AppConfig::serverUrl().trim();
+              if (baseUrl.isEmpty() || baseUrl.startsWith("local://"))
+                  baseUrl = AppConfig::serverUrl().trim();
               if (baseUrl.isEmpty()) { statusDetail = "no server URL"; return false; }
-              if (baseUrl.startsWith("local://")) return false;
               quotaExhausted.store(false);
               connectionState.store(ConnectionState::Connecting, std::memory_order_release);
               juce::String tok = AppConfig::accessToken().trim();
@@ -2053,6 +2060,7 @@ jobs:
               p->bar = (int)parsed.getProperty("bar", 0);
               p->tempo = (double)parsed.getProperty("tempo", 120.0);
               p->section = parsed.getProperty("section", "").toString();
+              if (p->section.isEmpty()) p->section = parsed.getProperty("feel", "verse").toString();
               p->chord = parsed.getProperty("chord", "").toString();
               p->remainingSeconds = remainingSeconds.load();
               p->sessionState = parsed.getProperty("session_state", "").toString();
@@ -2080,6 +2088,15 @@ jobs:
                               (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0)
                           };
                       }
+                  }
+              } else if (auto* roles = parsed.getProperty("activeRoles", {}).getArray()) {
+                  // Fallback mixer mapping for unified_alive_band_v2 responses that omit mixer
+                  p->mixer[1] = { true, 33, 0.78f, -0.1f, false, 0.2f };
+                  p->mixer[2] = { true, 0, 0.72f, -0.25f, false, 0.2f };
+                  p->mixer[9] = { true, 0, 0.80f, 0.0f, false, 0.2f };
+                  for (const auto& r : *roles) {
+                      auto name = r.toString().toLowerCase();
+                      if (name == "lead") p->mixer[5] = { true, 73, 0.70f, 0.15f, false, 0.2f };
                   }
               }
               const juce::ScopedLock sl(plansLock); pendingPlans.push_back(std::move(p));
@@ -2469,7 +2486,7 @@ jobs:
 
           set(_default_ws_url "$ENV{AFRINODE_SERVER_URL}")
           if(_default_ws_url STREQUAL "")
-              set(_default_ws_url "wss://ai-live-d5us.onrender.com/ws/session")
+              set(_default_ws_url "wss://ai-lib-d5us.onrender.com/ws/session")
           endif()
           set(_default_ws_token "$ENV{AFRINODE_ACCESS_TOKEN}")
           if(_default_ws_token STREQUAL "")
