@@ -1115,7 +1115,8 @@ jobs:
                       engine->pushMicFrame(micIn, numSamples, sampleRate);
                       if (engine->pullAccompanimentFrame(outL, outR, numSamples)) return;
                   }
-                  juce::FloatVectorOperations::clear(outL, numSamples); ju::FloatVectorOperations::clear(outR, numSamples);
+                  juce::FloatVectorOperations::clear(outL, numSamples);
+                  juce::FloatVectorOperations::clear(outR, numSamples);
               }
               void setRemainingSeconds(int sec) noexcept { remainingSeconds.store(sec); }
               SessionState getState() const noexcept { return state.load(); }
@@ -2117,11 +2118,25 @@ jobs:
           if(AFRINODE_LOW_RAM_SF2)
               target_compile_definitions(AILiveBand PRIVATE AFRINODE_LOW_RAM_SF2=1)
           endif()
-          set(_default_ws_url "$ENV{AFRINODE_SERVER_URL}"); if(_default_ws_url STREQUAL "") set(_default_ws_url "wss://ai-live-d5us.onrender.com/ws/session") endif()
-          set(_default_ws_token "$ENV{AFRINODE_ACCESS_TOKEN}"); if(_default_ws_token STREQUAL "") set(_default_ws_token "ai-live-band-2024") endif()
-          set(_default_engine_mode "$ENV{AFRINODE_ENGINE_MODE}"); if(_default_engine_mode STREQUAL "") set(_default_engine_mode "local_fallback") endif()
+          set(_default_ws_url "$ENV{AFRINODE_SERVER_URL}")
+          if(_default_ws_url STREQUAL "")
+              set(_default_ws_url "wss://ai-live-d5us.onrender.com/ws/session")
+          endif()
+          set(_default_ws_token "$ENV{AFRINODE_ACCESS_TOKEN}")
+          if(_default_ws_token STREQUAL "")
+              set(_default_ws_token "ai-live-band-2024")
+          endif()
+          set(_default_engine_mode "$ENV{AFRINODE_ENGINE_MODE}")
+          if(_default_engine_mode STREQUAL "")
+              set(_default_engine_mode "local_fallback")
+          endif()
           set(_default_byo_url "$ENV{AFRINODE_BYO_MRT3_URL}")
-          set(_default_raw_audio "$ENV{AFRINODE_SEND_RAW_AUDIO}"); if(_default_raw_audio STREQUAL "false") set(_raw_flag 0) else() set(_raw_flag 1) endif()
+          set(_default_raw_audio "$ENV{AFRINODE_SEND_RAW_AUDIO}")
+          if(_default_raw_audio STREQUAL "false")
+              set(_raw_flag 0)
+          else()
+              set(_raw_flag 1)
+          endif()
           if(AFRINODE_EMBED_DEV_DEFAULTS)
               target_compile_definitions(AILiveBand PRIVATE AFRINODE_DEFAULT_SERVER_URL="${_default_ws_url}" AFRINODE_BUILD_TOKEN="${_default_ws_token}" AFRINODE_DEFAULT_ENGINE_MODE="${_default_engine_mode}" AFRINODE_DEFAULT_BYO_MRT3_URL="${_default_byo_url}" AFRINODE_SEND_RAW_AUDIO_DEFAULT=${_raw_flag})
           endif()
