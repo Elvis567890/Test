@@ -117,20 +117,35 @@ jobs:
       - name: Write full application sources, server, session/metering layer, and baseline docs
         run: |
           set -euo pipefail
+          SAVED_PATTERNS=""
+          if [ -f "server/learned_live_patterns.json" ]; then
+            SAVED_PATTERNS="server/learned_live_patterns.json"
+            cp "server/learned_live_patterns.json" /tmp/learned_live_patterns.json
+          elif [ -f "learned_live_patterns.json" ]; then
+            SAVED_PATTERNS="learned_live_patterns.json"
+            cp "learned_live_patterns.json" /tmp/learned_live_patterns.json
+          fi
+
           rm -rf Source assets server android_bridge
           mkdir -p Source assets server .cache/sf2 android_bridge/java/com/ailive/band android_bridge/cpp
+
+          if [ -n "$SAVED_PATTERNS" ] && [ -f /tmp/learned_live_patterns.json ]; then
+            cp /tmp/learned_live_patterns.json server/learned_live_patterns.json
+          fi
 
           cat > server/requirements.txt <<'EOF'
           fastapi>=0.115.0
           uvicorn[standard]>=0.30.0
           numpy>=1.26.0
           pydantic>=2.7.0
+          httpx>=0.27.0
           EOF
 
           cat > server/app.py <<'EOF'
           import asyncio
           import json
           import os
+          import sqlite3
           import struct
           import time
           import uuid
@@ -138,13 +153,28 @@ jobs:
           from pathlib import Path
           from typing import Any, Dict, List, Optional
 
+          import httpx
           import numpy as np
           from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
           from fastapi.responses import JSONResponse
           from pydantic import BaseModel
 
           APP_TOKEN = os.getenv("AFRINODE_ACCESS_TOKEN", "ai-live-band-2024")
-          PATTERNS_PATH = Path(os.getenv("LIVE_PATTERNS_JSON", "learned_live_patterns.json"))
+          DEFAULT_BYO_MRT3_URL = os.getenv("AFRINODE_BYO_MRT3_URL", "").strip()
+          DB_PATH = Path(os.getenv("AFRINODE_DB_PATH", "/tmp/afrinode_sessions.db"))
+
+          def _resolve_patterns_path() -> Path:
+              env_p = os.getenv("LIVE_PATTERNS_JSON", "").strip()
+              if env_p:
+                  return Path(env_p)
+              for candidate in (Path("server/learned_live_patterns.json"), Path("learned_live_patterns.json")):
+                  if candidate.exists():
+                      return candidate
+              return Path("learned_live_patterns.json")
+
+          PATTERNS_PATH = _resolve_patterns_path()
+          GROOVE_LOCK_SEC = 2.5
+          TEMPO_RECONSTRUCT_BPM = 7.0
 
           NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
           STYLE_PRESETS: Dict[str, Dict[str, int]] = {
@@ -177,6 +207,10 @@ jobs:
               active_started_at: Optional[float] = None
               last_heartbeat_at: Optional[float] = None
               created_at: float
+              voiced_listen_sec: float = 0.0
+              groove_locked: bool = False
+              locked_tempo: Optional[float] = None
+              last_tick_at: Optional[float] = None
 
           class AuthRequest(BaseModel):
               user_id: str = "demo_user"
@@ -190,8 +224,68 @@ jobs:
               engine_mode: str
               worker_url: Optional[str] = None
 
-          USERS_BALANCE_SEC: Dict[str, int] = {"demo_user": 3600}
+          class BalanceStore:
+              def __init__(self, path: Path) -> None:
+                  self.path = path
+                  self.persistent = False
+                  self._conn: Optional[sqlite3.Connection] = None
+                  try:
+                      path.parent.mkdir(parents=True, exist_ok=True)
+                      self._conn = sqlite3.connect(str(path), check_same_thread=False)
+                      self._conn.execute(
+                          "CREATE TABLE IF NOT EXISTS balances (user_id TEXT PRIMARY KEY, remaining_seconds INTEGER NOT NULL)"
+                      )
+                      self._conn.commit()
+                      self.persistent = True
+                  except Exception:
+                      self._conn = None
+                  self._mem: Dict[str, int] = {"demo_user": 3600}
+
+              def get_balance(self, user_id: str) -> int:
+                  if self._conn is not None:
+                      cur = self._conn.execute("SELECT remaining_seconds FROM balances WHERE user_id = ?", (user_id,))
+                      row = cur.fetchone()
+                      if row is not None:
+                          return int(row[0])
+                  return int(self._mem.get(user_id, 3600))
+
+              def set_balance(self, user_id: str, seconds: int) -> None:
+                  val = max(0, int(seconds))
+                  self._mem[user_id] = val
+                  if self._conn is not None:
+                      self._conn.execute(
+                          "INSERT INTO balances(user_id, remaining_seconds) VALUES(?, ?) "
+                          "ON CONFLICT(user_id) DO UPDATE SET remaining_seconds = excluded.remaining_seconds",
+                          (user_id, val),
+                      )
+                      self._conn.commit()
+
+          balances = BalanceStore(DB_PATH)
           SESSIONS: Dict[str, SessionRecord] = {}
+
+          class WorkerAdapter:
+              def __init__(self, timeout_sec: float = 2.5) -> None:
+                  self.timeout_sec = timeout_sec
+
+              async def plan(self, worker_url: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                  url = (worker_url or "").strip()
+                  if not url:
+                      return None
+                  endpoint = url.rstrip("/")
+                  if not endpoint.endswith("/plan"):
+                      endpoint = f"{endpoint}/plan"
+                  try:
+                      async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+                          resp = await client.post(endpoint, json=payload)
+                          if resp.status_code == 200:
+                              data = resp.json()
+                              if isinstance(data, dict) and isinstance(data.get("events"), list):
+                                  return data
+                  except Exception:
+                      return None
+                  return None
+
+          worker_adapter = WorkerAdapter()
 
           def _accrue_active_time(rec: SessionRecord, now: float) -> None:
               if rec.state == SessionState.STREAMING and rec.active_started_at is not None:
@@ -203,6 +297,25 @@ jobs:
                   else:
                       rec.billed_seconds += elapsed
                   rec.active_started_at = now
+
+          def _update_groove_lock(rec: SessionRecord, now: float, tempo: float, singing: bool) -> bool:
+              dt = 0.0
+              if rec.last_tick_at is not None and now >= rec.last_tick_at:
+                  dt = min(1.5, now - rec.last_tick_at)
+              rec.last_tick_at = now
+
+              reconstructed = False
+              if singing:
+                  rec.voiced_listen_sec += max(0.05, dt if dt > 0.0 else 0.35)
+                  if not rec.groove_locked and rec.voiced_listen_sec >= GROOVE_LOCK_SEC:
+                      rec.groove_locked = True
+                      rec.locked_tempo = round(tempo, 1)
+                      reconstructed = True
+                  elif rec.groove_locked and rec.locked_tempo is not None:
+                      if abs(tempo - rec.locked_tempo) >= TEMPO_RECONSTRUCT_BPM:
+                          rec.locked_tempo = round(tempo, 1)
+                          reconstructed = True
+              return reconstructed
 
           class PatternMemory:
               def __init__(self, path: Path) -> None:
@@ -242,7 +355,7 @@ jobs:
                       self.records = self.records[-5000:]
 
           memory = PatternMemory(PATTERNS_PATH)
-          app = FastAPI(title="AFRINODE Live Band Backend", version="1.1.0")
+          app = FastAPI(title="AFRINODE Live Band Backend", version="1.2.0")
 
           def parse_root_pc(chord: str, fallback: int = 0) -> int:
               c = (chord or "").strip()
@@ -251,9 +364,9 @@ jobs:
               root_str = c[:2] if len(c) > 1 and c[1] == "#" else c[:1]
               return NOTE_NAMES.index(root_str) if root_str in NOTE_NAMES else fallback % 12
 
-          def build_plan(state: Dict[str, Any], cue: Optional[str] = None) -> Dict[str, Any]:
+          def build_plan(state: Dict[str, Any], cue: Optional[str] = None, groove_locked: bool = False, locked_tempo: Optional[float] = None, tempo_reconstructed: bool = False) -> Dict[str, Any]:
               bar = max(0, int(state.get("bar", 0))) + 1
-              tempo = float(state.get("tempo", 120.0))
+              tempo = float(locked_tempo if (groove_locked and locked_tempo is not None) else state.get("tempo", 120.0))
               energy = max(0.05, min(1.0, float(state.get("energy", 0.45))))
               chord = str(state.get("chord", "C"))
               style = str(state.get("style", "Contemporary Worship"))
@@ -272,7 +385,7 @@ jobs:
 
               root_pc = parse_root_pc(chord, int(state.get("keyTonic", 0)))
               matched = memory.match(tempo, energy, root_pc)
-              if matched and not cue:
+              if matched and not cue and not groove_locked:
                   tempo = 0.75 * tempo + 0.25 * float(matched.get("tempo_bpm", tempo))
                   section = str(matched.get("section_guess", section))
 
@@ -295,7 +408,7 @@ jobs:
                   while b < 4.0:
                       events.append({"bar": bar, "beat": b, "channel": 9, "note": 42, "velocity": 0.48 * energy, "duration": 0.2})
                       b += step
-                  if cue == "fill" or (bar + 1) % 4 == 0:
+                  if cue == "fill" or tempo_reconstructed or (bar + 1) % 4 == 0:
                       for i, tom in enumerate((45, 47, 43, 49)):
                           events.append({"bar": bar, "beat": 3.0 + i * 0.25, "channel": 9, "note": tom, "velocity": 0.82, "duration": 0.2})
 
@@ -323,35 +436,44 @@ jobs:
               }
               return {
                   "type": "plan",
+                  "plan_source": "local_engine",
                   "bar": bar,
                   "tempo": round(tempo, 1),
                   "section": section,
                   "chord": chord if chord != "-" else f"{NOTE_NAMES[root_pc]}{'m' if is_minor else ''}",
+                  "groove_locked": groove_locked,
+                  "locked_tempo": locked_tempo,
+                  "tempo_reconstructed": tempo_reconstructed,
                   "events": events,
                   "mixer": mixer,
               }
 
           @app.get("/health")
           async def health() -> JSONResponse:
+              worker_url = DEFAULT_BYO_MRT3_URL or None
               return JSONResponse({
                   "ok": True,
+                  "patterns_file": PATTERNS_PATH.name,
                   "patterns_loaded": len(memory.records),
+                  "worker_configured": bool(worker_url),
+                  "db_persistent": balances.persistent,
                   "active_sessions": len(SESSIONS),
                   "ts": time.time(),
               })
 
           @app.post("/session/auth", response_model=AuthResponse)
           async def auth_session(req: AuthRequest) -> AuthResponse:
-              balance = USERS_BALANCE_SEC.get(req.user_id, 3600)
+              balance = balances.get_balance(req.user_id)
               if req.engine_mode == "paid_relay" and balance <= 0:
                   raise HTTPException(status_code=402, detail="Insufficient minutes")
               sid = str(uuid.uuid4())
               now = time.time()
+              resolved_worker = (req.worker_url or DEFAULT_BYO_MRT3_URL or "").strip() or None
               rec = SessionRecord(
                   session_id=sid,
                   user_id=req.user_id,
                   engine_mode=req.engine_mode,
-                  worker_url=req.worker_url,
+                  worker_url=resolved_worker,
                   state=SessionState.AUTHED,
                   remaining_seconds=balance,
                   created_at=now,
@@ -375,7 +497,7 @@ jobs:
               rec.state = SessionState.SETTLED
               rec.active_started_at = None
               if rec.engine_mode == "paid_relay":
-                  USERS_BALANCE_SEC[rec.user_id] = max(0, rec.remaining_seconds)
+                  balances.set_balance(rec.user_id, rec.remaining_seconds)
               return JSONResponse({
                   "session_id": rec.session_id,
                   "state": rec.state,
@@ -393,7 +515,7 @@ jobs:
               session_id = ws.query_params.get("session_id") or str(uuid.uuid4())
               user_id = ws.query_params.get("user_id") or "demo_user"
               engine_mode = ws.query_params.get("engine_mode") or "byo_mrt3"
-              worker_url = ws.query_params.get("worker_url") or None
+              worker_url = (ws.query_params.get("worker_url") or DEFAULT_BYO_MRT3_URL or "").strip() or None
               rec = SESSIONS.get(session_id)
               if not rec:
                   now = time.time()
@@ -403,11 +525,11 @@ jobs:
                       engine_mode=engine_mode,
                       worker_url=worker_url,
                       state=SessionState.AUTHED,
-                      remaining_seconds=USERS_BALANCE_SEC.get(user_id, 3600),
+                      remaining_seconds=balances.get_balance(user_id),
                       created_at=now,
                   )
                   SESSIONS[session_id] = rec
-              latest_state: Dict[str, Any] = {"bar": 0, "tempo": 120.0, "chord": "C", "section": "verse", "energy": 0.45}
+              latest_state: Dict[str, Any] = {"bar": 0, "tempo": 120.0, "chord": "C", "section": "verse", "energy": 0.45, "singing": False}
               last_pcm_rms, last_pcm_sr, pcm_chunks = 0.0, 48000, 0
               try:
                   while True:
@@ -426,6 +548,8 @@ jobs:
                                   pcm_chunks += 1
                                   latest_state["bar"] = max(int(latest_state.get("bar", 0)), int(bar_u32))
                                   latest_state["energy"] = max(float(latest_state.get("energy", 0.0)), min(1.0, last_pcm_rms * 6.0))
+                                  if last_pcm_rms >= 0.012:
+                                      latest_state["singing"] = True
                                   if rec.state != SessionState.STREAMING:
                                       rec.state = SessionState.STREAMING
                                       rec.active_started_at = now
@@ -455,10 +579,16 @@ jobs:
                                   "state": rec.state,
                                   "remaining_seconds": rec.remaining_seconds,
                                   "billed_seconds": rec.billed_seconds,
+                                  "groove_locked": rec.groove_locked,
+                                  "locked_tempo": rec.locked_tempo,
                                   "server_ts": now,
                               }))
                           continue
                       if action == "start_stream":
+                          if payload.get("engine_mode"):
+                              rec.engine_mode = str(payload["engine_mode"])
+                          if payload.get("worker_url"):
+                              rec.worker_url = str(payload["worker_url"]).strip() or None
                           rec.state = SessionState.STREAMING
                           rec.active_started_at = now
                           rec.last_heartbeat_at = now
@@ -473,7 +603,7 @@ jobs:
                           rec.state = SessionState.SETTLED
                           rec.active_started_at = None
                           if rec.engine_mode == "paid_relay":
-                              USERS_BALANCE_SEC[rec.user_id] = max(0, rec.remaining_seconds)
+                              balances.set_balance(rec.user_id, rec.remaining_seconds)
                           await ws.send_text(json.dumps({
                               "type": "settled",
                               "session_id": rec.session_id,
@@ -487,16 +617,42 @@ jobs:
                           rec.active_started_at = now
                       latest_state.update(payload)
                       cue = payload.get("cue") if payload.get("type") == "cue" else None
+                      tempo_in = float(latest_state.get("tempo", 120.0))
+                      singing_in = bool(latest_state.get("singing", False))
+                      tempo_reconstructed = _update_groove_lock(rec, now, tempo_in, singing_in)
                       root_pc = parse_root_pc(str(latest_state.get("chord", "C")), int(latest_state.get("keyTonic", 0)))
                       memory.record_live_bar(
                           int(latest_state.get("bar", 0)),
-                          float(latest_state.get("tempo", 120.0)),
+                          tempo_in,
                           float(latest_state.get("energy", 0.45)),
                           str(latest_state.get("section", "verse")),
                           root_pc,
                           min(1.0, float(pcm_chunks % 10) / 10.0),
                       )
-                      plan = build_plan(latest_state, cue=cue)
+                      plan = build_plan(
+                          latest_state,
+                          cue=cue,
+                          groove_locked=rec.groove_locked,
+                          locked_tempo=rec.locked_tempo,
+                          tempo_reconstructed=tempo_reconstructed,
+                      )
+                      if rec.engine_mode == "byo_mrt3" and rec.worker_url:
+                          worker_plan = await worker_adapter.plan(rec.worker_url, {
+                              "session_id": rec.session_id,
+                              "state": latest_state,
+                              "cue": cue,
+                              "groove_locked": rec.groove_locked,
+                              "locked_tempo": rec.locked_tempo,
+                              "tempo_reconstructed": tempo_reconstructed,
+                              "fallback_plan": plan,
+                          })
+                          if worker_plan is not None:
+                              plan = worker_plan
+                              plan.setdefault("type", "plan")
+                              plan["plan_source"] = str(worker_plan.get("plan_source") or "worker_mrt3")
+                              plan.setdefault("groove_locked", rec.groove_locked)
+                              plan.setdefault("locked_tempo", rec.locked_tempo)
+                              plan.setdefault("tempo_reconstructed", tempo_reconstructed)
                       plan["session_id"] = rec.session_id
                       plan["session_state"] = rec.state
                       plan["remaining_seconds"] = rec.remaining_seconds
@@ -507,6 +663,8 @@ jobs:
                   pass
               finally:
                   _accrue_active_time(rec, time.time())
+                  if rec.engine_mode == "paid_relay":
+                      balances.set_balance(rec.user_id, rec.remaining_seconds)
                   if rec.state != SessionState.SETTLED:
                       rec.state = SessionState.PAUSED_ON_DROP
                       rec.active_started_at = None
@@ -516,16 +674,16 @@ jobs:
           # AFRINODE AI Live Band — Baseline Audit
           - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth, LiveBandSessionController.
           - Transport (Arranger): OkHttp WSS bridge on Android (system TLS), ixwebsocket on desktop/Linux.
-          - Engine Routing: BYO MRT3 (external A2A), Paid Cloud Relay (metered), Local Fallback (SoundFontSynth + LOC).
+          - Engine Routing: BYO MRT3 (external A2A via WorkerAdapter), Paid Cloud Relay (metered), Local Fallback (SoundFontSynth + LOC).
           EOF
 
           cat > AFRINODE_DEVELOPMENT_ROADMAP.md <<'EOF'
           # AFRINODE AI Live Band — Development Roadmap
-          - M1..M6 completed. Swappable engine adapter + session/metering state machine wired in server/app.py and LiveBandSessionController.h.
+          - M1..M6 completed. Swappable engine adapter + GrooveLock + session/metering state machine wired in server/app.py and LiveBandSessionController.h.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_PROGRESS.json <<'EOF'
-          {"project":"AFRINODE AI Live Band","version":"1.1.0","status":"ready"}
+          {"project":"AFRINODE AI Live Band","version":"1.2.0","status":"ready"}
           EOF
 
           cat > Source/LiveBandSessionController.h <<'EOF'
@@ -739,6 +897,19 @@ jobs:
                       .build()
               }
 
+              private fun normalizeWssUrl(rawUrl: String): String {
+                  var u = rawUrl.trim()
+                  if (u.startsWith("https://", ignoreCase = true)) {
+                      u = "wss://" + u.substring(8)
+                  } else if (u.startsWith("http://", ignoreCase = true)) {
+                      u = "ws://" + u.substring(7)
+                  }
+                  if (!u.contains("engine_mode=")) {
+                      u += (if (u.contains("?")) "&" else "?") + "engine_mode=byo_mrt3"
+                  }
+                  return u
+              }
+
               private fun sanitizeCloseCode(code: Int): Int {
                   return when {
                       code < 1000 -> 1000
@@ -779,7 +950,8 @@ jobs:
                   disconnect(useCancel = true)
                   closingGuard.set(false)
                   running.set(true)
-                  val req = Request.Builder().url(url).build()
+                  val normalized = normalizeWssUrl(url)
+                  val req = Request.Builder().url(normalized).build()
                   socket = client.newWebSocket(req, object : WebSocketListener() {
                       override fun onOpen(webSocket: WebSocket, response: Response) {
                           if (webSocket !== socket) return
@@ -1229,7 +1401,7 @@ jobs:
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
-              const juce::String getApplicationVersion() override { return "1.1.0"; }
+              const juce::String getApplicationVersion() override { return "1.2.0"; }
               bool moreThanOneInstanceAllowed() override { return true; }
               void initialise(const juce::String&) override { mainWindow = std::make_unique<MainWindow>(getApplicationName()); }
               void shutdown() override { mainWindow = nullptr; }
@@ -1838,6 +2010,11 @@ jobs:
               int bar = 0; double tempo = 120.0; juce::String section, chord; uint64_t signature = 0;
               int remainingSeconds = 3600;
               juce::String sessionState;
+              juce::String planSource{"local_engine"};
+              bool grooveLocked = false;
+              double lockedTempo = 0.0;
+              bool hasLockedTempo = false;
+              bool tempoReconstructed = false;
               struct Event { int bar = 0; double beat = 0.0; int channel = 0; int midi = 60; float velocity = 0.8f; double duration = 0.5; uint64_t eventSig = 0; };
               std::vector<Event> events;
               std::array<ChannelMix, 16> mixer{};
@@ -1862,18 +2039,22 @@ jobs:
               bool consumeJustOpened();
               int getRemainingSeconds() const { return remainingSeconds.load(std::memory_order_acquire); }
               bool isQuotaExhausted() const { return quotaExhausted.load(std::memory_order_acquire); }
+              bool isGrooveLocked() const { return grooveLocked.load(std::memory_order_acquire); }
+              double getServerLockedTempo() const { return lockedTempo.load(std::memory_order_acquire); }
+              bool isTempoReconstructed() const { return tempoReconstructed.load(std::memory_order_acquire); }
+              juce::String getLastPlanSource() const { const juce::ScopedLock sl(statusLock); return lastPlanSource; }
           private:
               void handleMessage(const std::string& text);
              #if !JUCE_ANDROID
               std::unique_ptr<ix::WebSocket> webSocket;
              #endif
               std::atomic<ConnectionState> connectionState{ConnectionState::Disconnected};
-              std::atomic<bool> justOpened{false}, quotaExhausted{false};
+              std::atomic<bool> justOpened{false}, quotaExhausted{false}, grooveLocked{false}, tempoReconstructed{false};
               std::atomic<float> rttMs{-1.0f};
-              std::atomic<double> lastPingSentMs{0.0};
+              std::atomic<double> lastPingSentMs{0.0}, lockedTempo{0.0};
               std::atomic<int> remainingSeconds{3600};
               mutable juce::CriticalSection statusLock, plansLock;
-              juce::String statusDetail{"idle"};
+              juce::String statusDetail{"idle"}, lastPlanSource{"local_engine"};
               std::vector<std::shared_ptr<PlanPayload>> pendingPlans;
           };
           EOF
@@ -2048,6 +2229,11 @@ jobs:
               if (!parsed.isObject()) return;
               if (parsed.hasProperty("remaining_seconds"))
                   remainingSeconds.store((int)parsed.getProperty("remaining_seconds", remainingSeconds.load()));
+              if (parsed.hasProperty("groove_locked"))
+                  grooveLocked.store((bool)parsed.getProperty("groove_locked", false));
+              auto lockedVar = parsed.getProperty("locked_tempo", juce::var());
+              if (!lockedVar.isVoid() && !lockedVar.isNil())
+                  lockedTempo.store((double)lockedVar);
               auto msgType = parsed.getProperty("type", "").toString();
               if (msgType == "quota_exhausted") {
                   quotaExhausted.store(true);
@@ -2064,6 +2250,18 @@ jobs:
               p->chord = parsed.getProperty("chord", "").toString();
               p->remainingSeconds = remainingSeconds.load();
               p->sessionState = parsed.getProperty("session_state", "").toString();
+              p->planSource = parsed.getProperty("plan_source", "local_engine").toString();
+              p->grooveLocked = (bool)parsed.getProperty("groove_locked", grooveLocked.load());
+              p->tempoReconstructed = (bool)parsed.getProperty("tempo_reconstructed", false);
+              tempoReconstructed.store(p->tempoReconstructed);
+              if (!lockedVar.isVoid() && !lockedVar.isNil()) {
+                  p->hasLockedTempo = true;
+                  p->lockedTempo = (double)lockedVar;
+              }
+              {
+                  const juce::ScopedLock sl(statusLock);
+                  lastPlanSource = p->planSource;
+              }
               if (auto* evs = parsed.getProperty("events", {}).getArray()) {
                   for (const auto& it : *evs) {
                       if (!it.isObject()) continue;
@@ -2090,7 +2288,6 @@ jobs:
                       }
                   }
               } else if (auto* roles = parsed.getProperty("activeRoles", {}).getArray()) {
-                  // Fallback mixer mapping for unified_alive_band_v2 responses that omit mixer
                   p->mixer[1] = { true, 33, 0.78f, -0.1f, false, 0.2f };
                   p->mixer[2] = { true, 0, 0.72f, -0.25f, false, 0.2f };
                   p->mixer[9] = { true, 0, 0.80f, 0.0f, false, 0.2f };
@@ -2152,6 +2349,10 @@ jobs:
               int consecutiveWsFailures = 0;
               bool sendRawAudioOverWs = true;
               int lastScheduledLocalBar = -1;
+              double voicedListenSec = 0.0;
+              double lastLockEvalMs = 0.0;
+              bool grooveLockedLocal = false;
+              double lockedTempoBpm = 0.0;
               juce::Label noteLabel, chordLabel, stateLabel, keyLabel, tempoLabel, instrumentsLabel, speakerHintLabel, rttLabel, latencyLabel, micSensitivityLabel, styleTitleLabel;
               juce::TextButton startButton{"Start"}, settingsButton{"Audio"}, vampButton{"Vamp"}, dropButton{"Drop"}, chorusButton{"Chorus"}, fillButton{"Fill"};
               juce::ToggleButton speakerModeToggle{"Speaker mode"}, followTempoToggle{"Follow singer tempo"};
@@ -2182,6 +2383,7 @@ jobs:
               sendRawAudioOverWs = AppConfig::sendRawAudio();
               sessionId = "sess_" + juce::Uuid().toString().substring(0, 12);
               sessionStartMs = juce::Time::getMillisecondCounterHiRes();
+              lastLockEvalMs = sessionStartMs;
               for (auto* l : {&noteLabel,&chordLabel,&stateLabel,&keyLabel,&tempoLabel,&instrumentsLabel,&speakerHintLabel,&rttLabel,&latencyLabel,&micSensitivityLabel,&styleTitleLabel}) addAndMakeVisible(*l);
               noteLabel.setText("Note: -", juce::dontSendNotification);
               chordLabel.setText("Chord: -", juce::dontSendNotification);
@@ -2279,13 +2481,29 @@ jobs:
 
           void MainComponent::timerCallback() {
               double nowMs = juce::Time::getMillisecondCounterHiRes();
+              double dtSec = juce::jlimit(0.0, 0.5, (nowMs - lastLockEvalMs) / 1000.0);
+              lastLockEvalMs = nowMs;
               micLevelNormalized = juce::jlimit(0.0, 1.0, (double)currentEnergy.load() * 6.0);
+
+              if (currentSinging.load()) {
+                  voicedListenSec += dtSec;
+                  double estTempo = tempoEstimator.estimate().bpm;
+                  if (!grooveLockedLocal && voicedListenSec >= 2.5) {
+                      grooveLockedLocal = true;
+                      lockedTempoBpm = estTempo;
+                  } else if (grooveLockedLocal && std::abs(estTempo - lockedTempoBpm) >= 7.0) {
+                      lockedTempoBpm = estTempo;
+                      scheduler.triggerLiveCue(LiveCue::FillNow);
+                  }
+              }
 
               if (arranger && arranger->consumeJustOpened()) {
                   reconnectBackoffMs = 3500.0; consecutiveWsFailures = 0;
                   juce::DynamicObject::Ptr startMsg = new juce::DynamicObject();
                   startMsg->setProperty("action", "start_stream");
                   startMsg->setProperty("session_id", sessionId);
+                  startMsg->setProperty("engine_mode", AppConfig::engineMode());
+                  startMsg->setProperty("worker_url", AppConfig::byoMrt3Url());
                   arranger->sendStateJson(juce::JSON::toString(juce::var(startMsg.get()), false));
               }
 
@@ -2333,6 +2551,11 @@ jobs:
                       if (!p) continue;
                       if (p->chord.isNotEmpty()) serverChordText = p->chord;
                       if (p->section.isNotEmpty()) serverSectionText = p->section;
+                      if (p->grooveLocked) {
+                          grooveLockedLocal = true;
+                          if (p->hasLockedTempo && p->lockedTempo > 0.0)
+                              lockedTempoBpm = p->lockedTempo;
+                      }
                       scheduler.setServerPlanFresh(p->bar, nowMs);
                       RawPlan raw; raw.bar = p->bar; raw.tempo = p->tempo;
                       std::strncpy(raw.section, p->section.toRawUTF8(), sizeof(raw.section) - 1); std::strncpy(raw.chord, p->chord.toRawUTF8(), sizeof(raw.chord) - 1);
@@ -2358,7 +2581,9 @@ jobs:
               auto snap = scheduler.getInstrumentSnapshot();
               for (int ch = 0; ch < 16; ++ch) if (snap.ch[ch].present && snap.ch[ch].preset >= 0) channelLabels[ch]->setText(juce::String(ch + 1) + ":" + GM_NAMES[juce::jlimit(0, 127, snap.ch[ch].preset)], juce::dontSendNotification);
               if (arranger) {
-                  stateLabel.setText("Status: " + arranger->getStatusDetail() + " | " + (srvOwns ? "SRV" : "LOC") + " Bar " + juce::String(curBar), juce::dontSendNotification);
+                  bool lockedNow = grooveLockedLocal || arranger->isGrooveLocked();
+                  juce::String lockTag = lockedNow ? "LOCK" : "LISTEN";
+                  stateLabel.setText("Status: " + arranger->getStatusDetail() + " | " + (srvOwns ? "SRV" : "LOC") + " | " + lockTag + " Bar " + juce::String(curBar), juce::dontSendNotification);
                   float rtt = arranger->getRttMs();
                   rttLabel.setText(rtt >= 0.0f ? "RTT: " + juce::String((int)rtt) + " ms" : "RTT: - ms", juce::dontSendNotification);
               }
@@ -2390,6 +2615,7 @@ jobs:
               if (!audioSessionActive.load()) return;
               deviceManager.removeAudioCallback(this); deviceManager.closeAudioDevice();
               audioSessionActive.store(false); startButton.setButtonText("Start"); scheduler.stop(); synth.allNotesOff();
+              voicedListenSec = 0.0; grooveLockedLocal = false; lockedTempoBpm = 0.0;
               if (arranger && arranger->isConnected()) {
                   juce::DynamicObject::Ptr settle = new juce::DynamicObject();
                   settle->setProperty("action", "settle"); settle->setProperty("session_id", sessionId);
@@ -2418,7 +2644,7 @@ jobs:
 
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 1.1.0 LANGUAGES C CXX)
+          project(AILiveBand VERSION 1.2.0 LANGUAGES C CXX)
 
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -2436,7 +2662,7 @@ jobs:
           endif()
 
           juce_add_binary_data(BinaryData SOURCES assets/SoundFont.sf2)
-          juce_add_gui_app(AILiveBand PRODUCT_NAME "AI Live Band" COMPANY_NAME "AILiveBand" VERSION "1.1.0" MICROPHONE_PERMISSION_ENABLED TRUE MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
+          juce_add_gui_app(AILiveBand PRODUCT_NAME "AI Live Band" COMPANY_NAME "AILiveBand" VERSION "1.2.0" MICROPHONE_PERMISSION_ENABLED TRUE MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
           juce_generate_juce_header(AILiveBand)
 
           if(NOT MSVC)
@@ -2486,7 +2712,7 @@ jobs:
 
           set(_default_ws_url "$ENV{AFRINODE_SERVER_URL}")
           if(_default_ws_url STREQUAL "")
-              set(_default_ws_url "wss://ai-lib-d5us.onrender.com/ws/session")
+              set(_default_ws_url "wss://ai-live-d5us.onrender.com/ws/session")
           endif()
           set(_default_ws_token "$ENV{AFRINODE_ACCESS_TOKEN}")
           if(_default_ws_token STREQUAL "")
@@ -2522,7 +2748,7 @@ jobs:
 
           cat > AILiveBand.jucer <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.1.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.2.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
             <MAINGROUP id="m" name="AI Live Band">
               <GROUP id="g" name="Source">
                 <FILE id="f1" name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
