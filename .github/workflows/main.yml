@@ -1963,10 +1963,22 @@ jobs:
           #include <ixwebsocket/IXNetSystem.h>
           #include <ixwebsocket/IXWebSocket.h>
           #endif
-          Arranger::Arranger() { #if !JUCE_ANDROID
-              ix::initNetSystem(); #endif }
-          Arranger::~Arranger() { stop(); #if !JUCE_ANDROID
-              ix::uninitNetSystem(); #endif }
+
+          Arranger::Arranger()
+          {
+          #if !JUCE_ANDROID
+              ix::initNetSystem();
+          #endif
+          }
+
+          Arranger::~Arranger()
+          {
+              stop();
+          #if !JUCE_ANDROID
+              ix::uninitNetSystem();
+          #endif
+          }
+
           bool Arranger::connect(const juce::String& endpoint) {
               stop(); juce::String baseUrl = endpoint.trim();
               if (baseUrl.isEmpty() || baseUrl.startsWith("local://")) baseUrl = AppConfig::serverUrl().trim();
@@ -1976,7 +1988,7 @@ jobs:
               if (tok.isNotEmpty() && !dial.contains("token=")) dial += juce::String(dial.contains("?") ? "&" : "?") + "token=" + juce::URL::addEscapeChars(tok, false);
               if (mode.isNotEmpty() && !dial.contains("engine_mode=")) dial += juce::String(dial.contains("?") ? "&" : "?") + "engine_mode=" + juce::URL::addEscapeChars(mode, false);
               if (byo.isNotEmpty() && !dial.contains("worker_url=")) dial += juce::String(dial.contains("?") ? "&" : "?") + "worker_url=" + juce::URL::addEscapeChars(byo, false);
-             #if JUCE_ANDROID
+          #if JUCE_ANDROID
               ai_live::AndroidWsBridge::instance().ensureJvmFromEnv(nullptr);
               ai_live::WsCallbacks cb;
               cb.onOpen = [this]() { connectionState.store(ConnectionState::Connected, std::memory_order_release); justOpened.store(true, std::memory_order_release); lastPingSentMs.store(juce::Time::getMillisecondCounterHiRes()); const juce::ScopedLock sl(statusLock); statusDetail = "connected"; };
@@ -1986,7 +1998,7 @@ jobs:
               ai_live::AndroidWsBridge::instance().setCallbacks(std::move(cb));
               if (!ai_live::AndroidWsBridge::instance().connect(dial.toStdString())) { connectionState.store(ConnectionState::Disconnected, std::memory_order_release); const juce::ScopedLock sl(statusLock); statusDetail = "ws error: bridge unavailable"; return false; }
               return true;
-             #else
+          #else
               webSocket = std::make_unique<ix::WebSocket>(); webSocket->setUrl(dial.toStdString()); webSocket->disableAutomaticReconnection(); webSocket->setPingInterval(15);
               webSocket->setOnMessageCallback([this](const ix::WebSocketMessagePtr& msg) {
                   if (!msg) return;
@@ -1996,13 +2008,19 @@ jobs:
                   else if (msg->type == ix::WebSocketMessageType::Message) handleMessage(msg->str);
               });
               webSocket->start(); return true;
-             #endif
+          #endif
           }
-          void Arranger::disconnect() { #if JUCE_ANDROID
-              ai_live::AndroidWsBridge::instance().disconnect(); #else
-              if (webSocket) { webSocket->stop(); webSocket.reset(); } #endif
+
+          void Arranger::disconnect()
+          {
+          #if JUCE_ANDROID
+              ai_live::AndroidWsBridge::instance().disconnect();
+          #else
+              if (webSocket) { webSocket->stop(); webSocket.reset(); }
+          #endif
               connectionState.store(ConnectionState::Disconnected, std::memory_order_release); rttMs.store(-1.0f);
           }
+
           void Arranger::start() { connect(AppConfig::serverUrl().trim()); }
           void Arranger::stop() { disconnect(); }
           void Arranger::pushMicFrame(const float* pcm, int numSamples, double sampleRate) {
@@ -2012,19 +2030,30 @@ jobs:
               AudioChunkHeaderMeta meta; meta.sampleRate = (int)sampleRate; sendAudioChunk(meta, tmp.data(), numSamples);
           }
           bool Arranger::pullAccompanimentFrame(float*, float*, int) { return false; }
-          void Arranger::sendStateJson(const juce::String& json) { if (!isConnected()) return; #if JUCE_ANDROID
-              ai_live::AndroidWsBridge::instance().sendText(json.toStdString()); #else
-              if (webSocket) webSocket->sendText(json.toStdString()); #endif }
+
+          void Arranger::sendStateJson(const juce::String& json)
+          {
+              if (!isConnected()) return;
+          #if JUCE_ANDROID
+              ai_live::AndroidWsBridge::instance().sendText(json.toStdString());
+          #else
+              if (webSocket) webSocket->sendText(json.toStdString());
+          #endif
+          }
+
           void Arranger::sendAudioChunk(const AudioChunkHeaderMeta& meta, const int16_t* samples, int numSamples) {
               if (!isConnected() || !samples || numSamples <= 0) return;
               std::string frame; frame.reserve(16 + (size_t)numSamples * 2); frame.append("RAW1", 4);
               uint32_t h[3] = { (uint32_t)std::max(0, meta.bar), (uint32_t)std::max(8000, meta.sampleRate), meta.consent ? 1u : 0u };
               for (uint32_t v : h) { unsigned char b[4] = { (unsigned char)v, (unsigned char)(v>>8), (unsigned char)(v>>16), (unsigned char)(v>>24) }; frame.append((const char*)b, 4); }
               frame.append((const char*)samples, (size_t)numSamples * 2);
-             #if JUCE_ANDROID
-              ai_live::AndroidWsBridge::instance().sendBinary(reinterpret_cast<const uint8_t*>(frame.data()), frame.size()); #else
-              if (webSocket) webSocket->sendBinary(frame); #endif
+          #if JUCE_ANDROID
+              ai_live::AndroidWsBridge::instance().sendBinary(reinterpret_cast<const uint8_t*>(frame.data()), frame.size());
+          #else
+              if (webSocket) webSocket->sendBinary(frame);
+          #endif
           }
+
           std::vector<std::shared_ptr<PlanPayload>> Arranger::drainPlans() { std::vector<std::shared_ptr<PlanPayload>> out; const juce::ScopedLock sl(plansLock); out.swap(pendingPlans); return out; }
           juce::String Arranger::getStatusDetail() const { const juce::ScopedLock sl(statusLock); return statusDetail; }
           bool Arranger::consumeJustOpened() { return justOpened.exchange(false, std::memory_order_acq_rel); }
@@ -2369,7 +2398,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v20-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v21-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
