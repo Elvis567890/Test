@@ -464,14 +464,15 @@ jobs:
           SESSIONS: Dict[str, SessionRecord] = {}
 
           class WorkerAdapter:
-              def __init__(self, timeout_sec: float = 2.5) -> None: self.timeout_sec = timeout_sec
+              def __init__(self, timeout_sec: float = 25.0) -> None:
+                  self.timeout = httpx.Timeout(connect=10.0, read=timeout_sec, write=10.0, pool=10.0)
               async def plan(self, worker_url: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                   url = (worker_url or "").strip()
                   if not url: return None
                   endpoint = url.rstrip("/")
                   if not endpoint.endswith("/plan"): endpoint = f"{endpoint}/plan"
                   try:
-                      async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+                      async with httpx.AsyncClient(timeout=self.timeout) as client:
                           resp = await client.post(endpoint, json=payload)
                           if resp.status_code == 200:
                               data = resp.json()
@@ -679,7 +680,19 @@ jobs:
                       prev_arranger_plan = arr_plan
                       plan = build_plan(latest_state, cue=cue, groove_locked=rec.groove_locked, locked_tempo=rec.locked_tempo, tempo_reconstructed=tempo_reconstructed, dsp_override=dsp)
                       if rec.engine_mode == "byo_mrt3" and rec.worker_url:
-                          worker_plan = await worker_adapter.plan(rec.worker_url, {"session_id": rec.session_id, "state": latest_state, "cue": cue, "groove_locked": rec.groove_locked, "locked_tempo": rec.locked_tempo, "tempo_reconstructed": tempo_reconstructed, "arrangement": arr_plan, "fallback_plan": plan})
+                          worker_payload = {
+                              "session_id": rec.session_id,
+                              "tempo_bpm": tempo_in,
+                              "energy": float(latest_state.get("energy", 0.45)),
+                              "state": latest_state,
+                              "cue": cue,
+                              "groove_locked": rec.groove_locked,
+                              "locked_tempo": rec.locked_tempo,
+                              "tempo_reconstructed": tempo_reconstructed,
+                              "arrangement": arr_plan,
+                              "fallback_plan": plan,
+                          }
+                          worker_plan = await worker_adapter.plan(rec.worker_url, worker_payload)
                           if worker_plan is not None:
                               plan = worker_plan; plan.setdefault("type", "plan"); plan["plan_source"] = str(worker_plan.get("plan_source") or "worker_mrt3")
                               plan.setdefault("groove_locked", rec.groove_locked); plan.setdefault("locked_tempo", rec.locked_tempo); plan.setdefault("tempo_reconstructed", tempo_reconstructed)
@@ -759,6 +772,118 @@ jobs:
                   static juce::PropertiesFile f(o); return f;
               }
           };
+          EOF
+
+          cat > Source/BandFrameTempoHelper.h <<'EOF'
+          #pragma once
+          #include <JuceHeader.h>
+          #include <cmath>
+
+          struct BandEvent
+          {
+              int pitch = 60;
+              int velocity = 80;
+              double timingSec = 0.0;
+              double durationSec = 0.25;
+              int channel = 1; // 1..16 in JUCE
+              int program = 0;
+          };
+
+          inline void scheduleBandFrame(juce::MidiBuffer& outBuffer,
+                                        const juce::Array<BandEvent>& events,
+                                        double planTempoBpm,
+                                        double liveTempoBpm,
+                                        double sampleRate)
+          {
+              const double safePlanBpm = (planTempoBpm > 1.0) ? planTempoBpm : 120.0;
+              const double safeLiveBpm = (liveTempoBpm > 1.0) ? liveTempoBpm : safePlanBpm;
+              const double tempoScale = safePlanBpm / safeLiveBpm;
+
+              for (const auto& ev : events)
+              {
+                  const int ch = juce::jlimit(1, 16, ev.channel);
+                  const double scaledStart = ev.timingSec * tempoScale;
+                  const double scaledDur = juce::jmax(0.02, ev.durationSec * tempoScale);
+
+                  const int onSample = juce::jmax(0, (int) std::llround(scaledStart * sampleRate));
+                  const int offSample = juce::jmax(onSample + 1, (int) std::llround((scaledStart + scaledDur) * sampleRate));
+
+                  outBuffer.addEvent(juce::MidiMessage::programChange(ch, juce::jlimit(0, 127, ev.program)), onSample);
+                  outBuffer.addEvent(juce::MidiMessage::noteOn(ch, juce::jlimit(0, 127, ev.pitch), (juce::uint8) juce::jlimit(1, 127, ev.velocity)), onSample);
+                  outBuffer.addEvent(juce::MidiMessage::noteOff(ch, juce::jlimit(0, 127, ev.pitch)), offSample);
+              }
+          }
+
+          inline void applyMixerChannel(juce::MidiBuffer& outBuffer,
+                                        int channel1To16,
+                                        int program,
+                                        float gain,
+                                        float pan,
+                                        int sampleRateOffset = 0)
+          {
+              const int ch = juce::jlimit(1, 16, channel1To16);
+              const int ccVolume = juce::jlimit(0, 127, (int) std::llround(juce::jlimit(0.0f, 1.0f, gain) * 127.0f));
+              const int ccPan = juce::jlimit(0, 127, (int) std::llround(((juce::jlimit(-1.0f, 1.0f, pan) + 1.0f) * 0.5f) * 127.0f));
+
+              outBuffer.addEvent(juce::MidiMessage::programChange(ch, juce::jlimit(0, 127, program)), sampleRateOffset);
+              outBuffer.addEvent(juce::MidiMessage::controllerEvent(ch, 7, ccVolume), sampleRateOffset);
+              outBuffer.addEvent(juce::MidiMessage::controllerEvent(ch, 10, ccPan), sampleRateOffset);
+          }
+          EOF
+
+          cat > Source/BandFrameParseSnippet.cpp <<'EOF'
+          #include "BandFrameTempoHelper.h"
+
+          // Inside your band_frame handler (using juce::var / DynamicObject):
+          inline void scheduleBandFrameJson(juce::MidiBuffer& midiOutBuffer,
+                                            const juce::DynamicObject* planObj,
+                                            double liveTempoBpm,
+                                            double currentSampleRate)
+          {
+              if (planObj == nullptr)
+                  return;
+
+              const double planBpm = planObj->getProperty("tempo_bpm").isVoid() ? 120.0 : (double) planObj->getProperty("tempo_bpm");
+              juce::Array<BandEvent> bandEvents;
+
+              if (auto* eventsArr = planObj->getProperty("events").getArray())
+              {
+                  for (const auto& item : *eventsArr)
+                  {
+                      if (auto* evObj = item.getDynamicObject())
+                      {
+                          BandEvent ev;
+                          ev.pitch       = (int) evObj->getProperty("pitch");
+                          ev.velocity    = (int) evObj->getProperty("velocity");
+                          ev.timingSec   = (double) evObj->getProperty("timing");
+                          ev.durationSec = (double) evObj->getProperty("duration");
+                          ev.channel     = (int) evObj->getProperty("channel") + 1; // 0-based JSON -> 1-based JUCE
+                          ev.program     = (int) evObj->getProperty("program");
+                          bandEvents.add(ev);
+                      }
+                  }
+              }
+
+              if (auto* mixerObj = planObj->getProperty("mixer").getDynamicObject())
+              {
+                  if (auto* chArr = mixerObj->getProperty("channels").getArray())
+                  {
+                      for (const auto& chItem : *chArr)
+                      {
+                          if (auto* chObj = chItem.getDynamicObject())
+                          {
+                              applyMixerChannel(midiOutBuffer,
+                                                (int) chObj->getProperty("channel") + 1,
+                                                (int) chObj->getProperty("program"),
+                                                (float) chObj->getProperty("gain"),
+                                                (float) chObj->getProperty("pan"));
+                          }
+                      }
+                  }
+              }
+
+              scheduleBandFrame(midiOutBuffer, bandEvents, planBpm, liveTempoBpm, currentSampleRate);
+          }
           EOF
 
           cat > Source/MidiPlanClient.h <<'EOF'
@@ -1273,7 +1398,7 @@ jobs:
 
           cat > AFRINODE_FULL_BAND_BASELINE.md <<'EOF'
           # AFRINODE AI Live Band — Baseline Audit
-          - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth, LiveBandSessionController, MidiPlanClient.
+          - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth, LiveBandSessionController, MidiPlanClient, BandFrameTempoHelper.
           - Server Engine: Deterministic librosa + music21 + neural DSP/theory arranger (server/live_dsp.py, server/neural_arranger.py, server/arranger.py, server/app.py), zero PatternMemory.
           - Transport (Arranger): OkHttp WSS bridge on Android (system TLS), ixwebsocket on desktop/Linux.
           - Engine Routing: Local Fallback (default), optional BYO neural worker via WorkerAdapter, Paid Cloud Relay (metered), plus shadow /plan contract checks against midi-h9mw.
@@ -2340,7 +2465,7 @@ jobs:
               set_source_files_properties(android_bridge/cpp/AndroidWsBridge.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-prototypes")
           endif()
           if(ANDROID)
-              target_sources(AILiveBand PRIVATE Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp Source/MidiPlanClient.cpp android_bridge/cpp/AndroidWsBridge.cpp)
+              target_sources(AILiveBand PRIVATE Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp Source/MidiPlanClient.cpp Source/BandFrameParseSnippet.cpp android_bridge/cpp/AndroidWsBridge.cpp)
               target_include_directories(AILiveBand PRIVATE android_bridge/cpp Source)
               find_library(log-lib log)
               target_link_libraries(AILiveBand PRIVATE ${log-lib})
@@ -2360,7 +2485,7 @@ jobs:
               set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
               FetchContent_Declare(ixwebsocket GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git GIT_TAG v11.4.4)
               FetchContent_MakeAvailable(ixwebsocket)
-              target_sources(AILiveBand PRIVATE Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp Source/MidiPlanClient.cpp)
+              target_sources(AILiveBand PRIVATE Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp Source/MidiPlanClient.cpp Source/BandFrameParseSnippet.cpp)
               target_include_directories(AILiveBand PRIVATE Source)
               target_link_libraries(AILiveBand PRIVATE ixwebsocket)
           endif()
@@ -2432,6 +2557,8 @@ jobs:
                 <FILE id="f26" name="LiveBandSessionController.h" compile="0" resource="0" file="Source/LiveBandSessionController.h"/>
                 <FILE id="f27" name="MidiPlanClient.h" compile="0" resource="0" file="Source/MidiPlanClient.h"/>
                 <FILE id="f28" name="MidiPlanClient.cpp" compile="1" resource="0" file="Source/MidiPlanClient.cpp"/>
+                <FILE id="f29" name="BandFrameTempoHelper.h" compile="0" resource="0" file="Source/BandFrameTempoHelper.h"/>
+                <FILE id="f30" name="BandFrameParseSnippet.cpp" compile="1" resource="0" file="Source/BandFrameParseSnippet.cpp"/>
               </GROUP>
               <GROUP id="g2" name="BinaryData">
                 <FILE id="f25" name="SoundFont.sf2" compile="0" resource="1" file="assets/SoundFont.sf2"/>
@@ -2509,6 +2636,7 @@ jobs:
             "Source/Arranger.cpp" "Source/Arranger.h"
             "Source/LiveBandSessionController.h"
             "Source/MidiPlanClient.h" "Source/MidiPlanClient.cpp"
+            "Source/BandFrameTempoHelper.h" "Source/BandFrameParseSnippet.cpp"
             "Source/SoundFontSynth.cpp" "Source/SoundFontSynth.h"
             "Source/Config.h" "Source/GMNames.h" "Source/tsf.h"
             "android_bridge/java/com/ailive/band/OkHttpWsBridge.kt"
