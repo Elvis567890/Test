@@ -723,6 +723,7 @@ jobs:
                               plan.setdefault("groove_locked", rec.groove_locked); plan.setdefault("locked_tempo", rec.locked_tempo); plan.setdefault("tempo_reconstructed", tempo_reconstructed)
                       plan["session_id"] = rec.session_id; plan["session_state"] = rec.state; plan["remaining_seconds"] = rec.remaining_seconds
                       plan["arrangement"] = arr_plan; plan["telemetry"] = {"pcm_chunks": pcm_chunks, "pcm_rms": round(last_pcm_rms, 4), "sample_rate": last_pcm_sr}
+                      logger.info("ws_session outgoing plan session_id=%s bar=%s chord=%s", session_id, plan.get("bar"), plan.get("chord"))
                       await ws.send_text(json.dumps(plan)); await asyncio.sleep(0)
               except WebSocketDisconnect:
                   logger.info("ws_session disconnected session_id=%s", session_id)
@@ -928,7 +929,8 @@ jobs:
                           auto* chObj = chItem.getDynamicObject();
                           if (chObj == nullptr)
                               continue;
-                          int ch = juce::jlimit(1, 16, (int) chObj->getProperty("channel") + 1);
+                          int rawCh = (int) chObj->getProperty("channel");
+                          int ch = juce::jlimit(1, 16, (rawCh >= 1 && rawCh <= 16) ? rawCh : rawCh + 1);
                           int prog = juce::jlimit(0, 127, (int) chObj->getProperty("program"));
                           float gain = chObj->hasProperty("gain") ? (float) (double) chObj->getProperty("gain")
                                        : (float) (double) chObj->getProperty("volume");
@@ -2257,7 +2259,7 @@ jobs:
           void Scheduler::setServerPlanFresh(int bar, double nowMs) { lastServerPlanBar.store(bar); lastServerPlanTimeMs.store(nowMs); }
           bool Scheduler::hasFreshServerPlan(int bar, double nowMs, double maxAgeMs) const {
               int sb = lastServerPlanBar.load(); double st = lastServerPlanTimeMs.load();
-              return sb >= 0 && st > 0.0 && sb >= bar - 1 && sb <= bar + 2 && (nowMs - st) <= maxAgeMs;
+              return sb >= 0 && st > 0.0 && (nowMs - st) <= maxAgeMs && (sb >= bar - 2 && sb <= bar + 3);
           }
           InstrumentSnapshot Scheduler::getInstrumentSnapshot() const { return instSnap[(size_t)instSnapIdx.load()]; }
           void Scheduler::processBlock(int numSamples, SoundFontSynth& synth) {
@@ -2382,6 +2384,7 @@ jobs:
           #include <array>
           #include <atomic>
           #include <cstdint>
+          #include <functional>
           #include <memory>
           #include <string>
           #include <vector>
@@ -2412,6 +2415,7 @@ jobs:
               int getRemainingSeconds() const { return remainingSeconds.load(std::memory_order_acquire); } bool isQuotaExhausted() const { return quotaExhausted.load(std::memory_order_acquire); }
               bool isGrooveLocked() const { return grooveLocked.load(std::memory_order_acquire); } double getServerLockedTempo() const { return lockedTempo.load(std::memory_order_acquire); }
               bool isTempoReconstructed() const { return tempoReconstructed.load(std::memory_order_acquire); } juce::String getLastPlanSource() const { const juce::ScopedLock sl(statusLock); return lastPlanSource; }
+              std::function<void(const juce::MidiBuffer&)> onBandFrameMidi;
           private:
               void handleMessage(const std::string& text);
              #if !JUCE_ANDROID
@@ -2567,8 +2571,18 @@ jobs:
                   }
                   auto mix = parsed.getProperty("mixer", {});
                   if (mix.isObject()) {
+                      for (int k = 1; k <= 16; ++k) {
+                          auto cm = mix.getProperty(juce::String(k), {});
+                          if (cm.isObject()) {
+                              int targetCh = juce::jlimit(0, 15, k - 1);
+                              float vol = cm.hasProperty("volume") ? (float)(double)cm.getProperty("volume", 0.8)
+                                        : (cm.hasProperty("gain") ? (float)(double)cm.getProperty("gain", 0.8) : 0.8f);
+                              p->mixer[(size_t)targetCh] = { true, (int)cm.getProperty("preset", -1), std::max(0.05f, vol), (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
+                          }
+                      }
                       for (int ch = 0; ch < 16; ++ch) {
-                          auto cm = mix.getProperty(juce::String(ch), {}); if (!cm.isObject() && ch > 0) cm = mix.getProperty(juce::String(ch + 1), {});
+                          if (p->mixer[(size_t)ch].present) continue;
+                          auto cm = mix.getProperty(juce::String(ch), {});
                           if (cm.isObject()) {
                               float vol = cm.hasProperty("volume") ? (float)(double)cm.getProperty("volume", 0.8)
                                         : (cm.hasProperty("gain") ? (float)(double)cm.getProperty("gain", 0.8) : 0.8f);
@@ -2580,7 +2594,8 @@ jobs:
                               for (const auto& chItem : *chArr) {
                                   auto* chObj = chItem.getDynamicObject();
                                   if (!chObj) continue;
-                                  int ch = juce::jlimit(0, 15, (int)chObj->getProperty("channel"));
+                                  int rawCh = (int)chObj->getProperty("channel");
+                                  int ch = juce::jlimit(0, 15, (rawCh >= 1 && rawCh <= 16) ? rawCh - 1 : rawCh);
                                   int prog = juce::jlimit(0, 127, (int)chObj->getProperty("program"));
                                   float gain = chObj->hasProperty("gain") ? (float)(double)chObj->getProperty("gain")
                                                                           : (float)(double)chObj->getProperty("volume");
@@ -2598,6 +2613,7 @@ jobs:
                           juce::MidiBuffer frameMidi;
                           const double liveBpm = lockedTempo.load() > 1.0 ? lockedTempo.load() : p->tempo;
                           scheduleBandFrameJson(frameMidi, planObj, liveBpm, 44100.0);
+                          if (onBandFrameMidi) onBandFrameMidi(frameMidi);
                       }
                   }
                   const juce::ScopedLock sl(plansLock); pendingPlans.push_back(std::move(p));
