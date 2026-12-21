@@ -1564,6 +1564,7 @@ jobs:
               private val lastSendMs = AtomicLong(0L)
               @Volatile private var appClassLoader: ClassLoader? = null
               @Volatile private var socket: WebSocket? = null
+              @Volatile private var lastConnectedUrl: String = ""
               private val client: OkHttpClient by lazy {
                   OkHttpClient.Builder().connectTimeout(25, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS).pingInterval(15, TimeUnit.SECONDS).retryOnConnectionFailure(true).build()
               }
@@ -1595,7 +1596,10 @@ jobs:
               }
               @JvmStatic fun connect(url: String) {
                   disconnect(useCancel = true); closingGuard.set(false); running.set(true)
-                  val req = Request.Builder().url(normalizeWssUrl(url)).build()
+                  val normalized = normalizeWssUrl(url)
+                  if (normalized.isNotEmpty()) lastConnectedUrl = normalized
+                  val target = if (normalized.isNotEmpty()) normalized else lastConnectedUrl
+                  val req = Request.Builder().url(target).build()
                   socket = client.newWebSocket(req, object : WebSocketListener() {
                       override fun onOpen(webSocket: WebSocket, response: Response) {
                           if (webSocket !== socket) return; closingGuard.set(false); lastSendMs.set(SystemClock.elapsedRealtime()); nativeOnWsOpen()
@@ -2486,58 +2490,64 @@ jobs:
           juce::String Arranger::getStatusDetail() const { const juce::ScopedLock sl(statusLock); return statusDetail; }
           bool Arranger::consumeJustOpened() { return justOpened.exchange(false, std::memory_order_acq_rel); }
           void Arranger::handleMessage(const std::string& text) {
-              auto parsed = juce::JSON::parse(juce::String::fromUTF8(text.c_str(), (int)text.size())); if (!parsed.isObject()) return;
-              if (parsed.hasProperty("remaining_seconds")) remainingSeconds.store((int)parsed.getProperty("remaining_seconds", remainingSeconds.load()));
-              if (parsed.hasProperty("groove_locked")) grooveLocked.store((bool)parsed.getProperty("groove_locked", false));
-              auto lockedVar = parsed.getProperty("locked_tempo", juce::var()); if (!lockedVar.isVoid()) lockedTempo.store((double)lockedVar);
-              auto msgType = parsed.getProperty("type", "").toString();
-              if (msgType == "quota_exhausted") { quotaExhausted.store(true); const juce::ScopedLock sl(statusLock); statusDetail = "quota_exhausted (fallback)"; return; }
-              if (msgType == "pong") return;
-              auto p = std::make_shared<PlanPayload>();
-              p->bar = (int)parsed.getProperty("bar", 0);
-              p->tempo = parsed.hasProperty("tempo") ? (double)parsed.getProperty("tempo", 120.0)
-                       : (parsed.hasProperty("tempo_bpm") ? (double)parsed.getProperty("tempo_bpm", 120.0) : 120.0);
-              p->section = parsed.getProperty("section", "").toString(); if (p->section.isEmpty()) p->section = parsed.getProperty("feel", "verse").toString();
-              p->chord = parsed.getProperty("chord", "").toString(); p->remainingSeconds = remainingSeconds.load();
-              p->sessionState = parsed.getProperty("session_state", "").toString(); p->planSource = parsed.getProperty("plan_source", "librosa+music21+neural").toString();
-              p->grooveLocked = (bool)parsed.getProperty("groove_locked", grooveLocked.load()); p->tempoReconstructed = (bool)parsed.getProperty("tempo_reconstructed", false);
-              tempoReconstructed.store(p->tempoReconstructed);
-              if (!lockedVar.isVoid()) { p->hasLockedTempo = true; p->lockedTempo = (double)lockedVar; }
-              { const juce::ScopedLock sl(statusLock); lastPlanSource = p->planSource; }
-              if (auto* evs = parsed.getProperty("events", {}).getArray()) {
-                  for (const auto& it : *evs) {
-                      if (!it.isObject()) continue; PlanPayload::Event ev;
-                      ev.bar = (int)it.getProperty("bar", p->bar);
-                      ev.beat = it.hasProperty("beat") ? (double)it.getProperty("beat", 0.0)
-                              : (it.hasProperty("timing") ? (double)it.getProperty("timing", 0.0) : 0.0);
-                      ev.channel = juce::jlimit(0, 15, (int)it.getProperty("channel", 0));
-                      ev.midi = (int)it.getProperty("note", it.getProperty("midi", it.getProperty("pitch", 60)));
-                      double velRaw = (double)it.getProperty("velocity", 0.8);
-                      ev.velocity = (velRaw > 1.0) ? (float)juce::jlimit(0.0, 1.0, velRaw / 127.0) : (float)juce::jlimit(0.0, 1.0, velRaw);
-                      ev.duration = (double)it.getProperty("duration", 0.5);
-                      p->events.push_back(ev);
-                  }
-              }
-              auto mix = parsed.getProperty("mixer", {});
-              if (mix.isObject()) {
-                  for (int ch = 0; ch < 16; ++ch) {
-                      auto cm = mix.getProperty(juce::String(ch), {}); if (!cm.isObject() && ch > 0) cm = mix.getProperty(juce::String(ch + 1), {});
-                      if (cm.isObject()) {
-                          float vol = cm.hasProperty("volume") ? (float)(double)cm.getProperty("volume", 0.8)
-                                    : (cm.hasProperty("gain") ? (float)(double)cm.getProperty("gain", 0.8) : 0.8f);
-                          p->mixer[(size_t)ch] = { true, (int)cm.getProperty("preset", -1), std::max(0.05f, vol), (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
+              try {
+                  auto parsed = juce::JSON::parse(juce::String::fromUTF8(text.c_str(), (int)text.size())); if (!parsed.isObject()) return;
+                  if (parsed.hasProperty("remaining_seconds")) remainingSeconds.store((int)parsed.getProperty("remaining_seconds", remainingSeconds.load()));
+                  if (parsed.hasProperty("groove_locked")) grooveLocked.store((bool)parsed.getProperty("groove_locked", false));
+                  auto lockedVar = parsed.getProperty("locked_tempo", juce::var()); if (!lockedVar.isVoid()) lockedTempo.store((double)lockedVar);
+                  auto msgType = parsed.getProperty("type", "").toString();
+                  if (msgType == "quota_exhausted") { quotaExhausted.store(true); const juce::ScopedLock sl(statusLock); statusDetail = "quota_exhausted (fallback)"; return; }
+                  if (msgType == "pong") return;
+                  auto p = std::make_shared<PlanPayload>();
+                  p->bar = (int)parsed.getProperty("bar", 0);
+                  p->tempo = parsed.hasProperty("tempo") ? (double)parsed.getProperty("tempo", 120.0)
+                           : (parsed.hasProperty("tempo_bpm") ? (double)parsed.getProperty("tempo_bpm", 120.0) : 120.0);
+                  p->section = parsed.getProperty("section", "").toString(); if (p->section.isEmpty()) p->section = parsed.getProperty("feel", "verse").toString();
+                  p->chord = parsed.getProperty("chord", "").toString(); p->remainingSeconds = remainingSeconds.load();
+                  p->sessionState = parsed.getProperty("session_state", "").toString(); p->planSource = parsed.getProperty("plan_source", "librosa+music21+neural").toString();
+                  p->grooveLocked = (bool)parsed.getProperty("groove_locked", grooveLocked.load()); p->tempoReconstructed = (bool)parsed.getProperty("tempo_reconstructed", false);
+                  tempoReconstructed.store(p->tempoReconstructed);
+                  if (!lockedVar.isVoid()) { p->hasLockedTempo = true; p->lockedTempo = (double)lockedVar; }
+                  { const juce::ScopedLock sl(statusLock); lastPlanSource = p->planSource; }
+                  if (auto* evs = parsed.getProperty("events", {}).getArray()) {
+                      for (const auto& it : *evs) {
+                          if (!it.isObject()) continue; PlanPayload::Event ev;
+                          ev.bar = (int)it.getProperty("bar", p->bar);
+                          ev.beat = it.hasProperty("beat") ? (double)it.getProperty("beat", 0.0)
+                                  : (it.hasProperty("timing") ? (double)it.getProperty("timing", 0.0) : 0.0);
+                          ev.channel = juce::jlimit(0, 15, (int)it.getProperty("channel", 0));
+                          ev.midi = (int)it.getProperty("note", it.getProperty("midi", it.getProperty("pitch", 60)));
+                          double velRaw = (double)it.getProperty("velocity", 0.8);
+                          ev.velocity = (velRaw > 1.0) ? (float)juce::jlimit(0.0, 1.0, velRaw / 127.0) : (float)juce::jlimit(0.0, 1.0, velRaw);
+                          ev.duration = (double)it.getProperty("duration", 0.5);
+                          p->events.push_back(ev);
                       }
                   }
-              } else if (auto* roles = parsed.getProperty("activeRoles", {}).getArray()) {
-                  p->mixer[1] = { true, 33, 0.78f, -0.1f, false, 0.2f }; p->mixer[2] = { true, 0, 0.72f, -0.25f, false, 0.2f }; p->mixer[9] = { true, 0, 0.80f, 0.0f, false, 0.2f };
-                  for (const auto& r : *roles) if (r.toString().toLowerCase() == "lead") p->mixer[5] = { true, 73, 0.70f, 0.15f, false, 0.2f };
+                  auto mix = parsed.getProperty("mixer", {});
+                  if (mix.isObject()) {
+                      for (int ch = 0; ch < 16; ++ch) {
+                          auto cm = mix.getProperty(juce::String(ch), {}); if (!cm.isObject() && ch > 0) cm = mix.getProperty(juce::String(ch + 1), {});
+                          if (cm.isObject()) {
+                              float vol = cm.hasProperty("volume") ? (float)(double)cm.getProperty("volume", 0.8)
+                                        : (cm.hasProperty("gain") ? (float)(double)cm.getProperty("gain", 0.8) : 0.8f);
+                              p->mixer[(size_t)ch] = { true, (int)cm.getProperty("preset", -1), std::max(0.05f, vol), (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
+                          }
+                      }
+                  } else if (auto* roles = parsed.getProperty("activeRoles", {}).getArray()) {
+                      p->mixer[1] = { true, 33, 0.78f, -0.1f, false, 0.2f }; p->mixer[2] = { true, 0, 0.72f, -0.25f, false, 0.2f }; p->mixer[9] = { true, 0, 0.80f, 0.0f, false, 0.2f };
+                      for (const auto& r : *roles) if (r.toString().toLowerCase() == "lead") p->mixer[5] = { true, 73, 0.70f, 0.15f, false, 0.2f };
+                  }
+                  if (msgType == "band_frame") {
+                      if (auto* planObj = parsed.getDynamicObject()) {
+                          juce::MidiBuffer frameMidi;
+                          const double liveBpm = lockedTempo.load() > 1.0 ? lockedTempo.load() : p->tempo;
+                          scheduleBandFrameJson(frameMidi, planObj, liveBpm, 44100.0);
+                      }
+                  }
+                  const juce::ScopedLock sl(plansLock); pendingPlans.push_back(std::move(p));
+              } catch (...) {
+                  // Guard malformed band_frame JSON so existing local playback stays intact.
               }
-              if (auto* planObj = parsed.getDynamicObject()) {
-                  juce::MidiBuffer frameMidi;
-                  const double liveBpm = lockedTempo.load() > 1.0 ? lockedTempo.load() : p->tempo;
-                  scheduleBandFrameJson(frameMidi, planObj, liveBpm, 44100.0);
-              }
-              const juce::ScopedLock sl(plansLock); pendingPlans.push_back(std::move(p));
           }
           EOF
 
