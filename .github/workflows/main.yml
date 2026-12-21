@@ -35,7 +35,7 @@ on:
       byo_mrt3_url:
         description: "Optional default BYO neural worker endpoint"
         required: false
-        default: ""
+        default: "https://midi-h9mw.onrender.com/plan"
         type: string
 
 env:
@@ -46,7 +46,7 @@ env:
   AFRINODE_ACCESS_TOKEN: ai-live-band-2024
   AFRINODE_SEND_RAW_AUDIO: "true"
   AFRINODE_ENGINE_MODE: local_fallback
-  AFRINODE_BYO_MRT3_URL: ""
+  AFRINODE_BYO_MRT3_URL: "https://midi-h9mw.onrender.com/plan"
 
 jobs:
   check-render-backend:
@@ -578,8 +578,8 @@ jobs:
               worker_url = DEFAULT_BYO_MRT3_URL or None
               return JSONResponse({
                   "ok": True, "engine": "librosa+music21+neural", "pattern_memory": False,
-                  "worker_configured": bool(worker_url), "db_persistent": balances.persistent,
-                  "active_sessions": len(SESSIONS), "ts": time.time(),
+                  "worker_configured": bool(worker_url), "neural_worker_configured": bool(worker_url),
+                  "db_persistent": balances.persistent, "active_sessions": len(SESSIONS), "ts": time.time(),
               })
 
           @app.post("/session/auth", response_model=AuthResponse)
@@ -834,7 +834,7 @@ jobs:
           cat > Source/BandFrameParseSnippet.cpp <<'EOF'
           #include "BandFrameTempoHelper.h"
 
-          // Inside your band_frame handler (using juce::var / DynamicObject):
+          // Guarded band_frame JSON scheduler (supports both tempo/tempo_bpm, timing/beat, gain/volume).
           inline void scheduleBandFrameJson(juce::MidiBuffer& midiOutBuffer,
                                             const juce::DynamicObject* planObj,
                                             double liveTempoBpm,
@@ -843,24 +843,48 @@ jobs:
               if (planObj == nullptr)
                   return;
 
-              const double planBpm = planObj->getProperty("tempo_bpm").isVoid() ? 120.0 : (double) planObj->getProperty("tempo_bpm");
+              const double safeSr = (currentSampleRate > 1000.0) ? currentSampleRate : 44100.0;
+              double planBpm = 120.0;
+              if (planObj->hasProperty("tempo") && !planObj->getProperty("tempo").isVoid())
+                  planBpm = (double) planObj->getProperty("tempo");
+              else if (planObj->hasProperty("tempo_bpm") && !planObj->getProperty("tempo_bpm").isVoid())
+                  planBpm = (double) planObj->getProperty("tempo_bpm");
+              if (!std::isfinite(planBpm) || planBpm <= 1.0)
+                  planBpm = 120.0;
+
               juce::Array<BandEvent> bandEvents;
 
               if (auto* eventsArr = planObj->getProperty("events").getArray())
               {
                   for (const auto& item : *eventsArr)
                   {
-                      if (auto* evObj = item.getDynamicObject())
-                      {
-                          BandEvent ev;
-                          ev.pitch       = (int) evObj->getProperty("pitch");
-                          ev.velocity    = (int) evObj->getProperty("velocity");
-                          ev.timingSec   = (double) evObj->getProperty("timing");
-                          ev.durationSec = (double) evObj->getProperty("duration");
-                          ev.channel     = (int) evObj->getProperty("channel") + 1; // 0-based JSON -> 1-based JUCE
-                          ev.program     = (int) evObj->getProperty("program");
-                          bandEvents.add(ev);
-                      }
+                      auto* evObj = item.getDynamicObject();
+                      if (evObj == nullptr)
+                          continue;
+
+                      BandEvent ev;
+                      int pitchVal = evObj->hasProperty("pitch") ? (int) evObj->getProperty("pitch")
+                                     : (evObj->hasProperty("note") ? (int) evObj->getProperty("note")
+                                     : (int) evObj->getProperty("midi"));
+                      ev.pitch = juce::jlimit(0, 127, pitchVal);
+
+                      double velRaw = evObj->hasProperty("velocity") ? (double) evObj->getProperty("velocity") : 0.8;
+                      if (velRaw > 0.0 && velRaw <= 1.0)
+                          ev.velocity = juce::jlimit(1, 127, (int) std::llround(velRaw * 127.0));
+                      else
+                          ev.velocity = juce::jlimit(1, 127, (int) std::llround(velRaw));
+
+                      double timingVal = evObj->hasProperty("timing") ? (double) evObj->getProperty("timing")
+                                       : (evObj->hasProperty("beat") ? (double) evObj->getProperty("beat") : 0.0);
+                      ev.timingSec = std::isfinite(timingVal) ? std::max(0.0, timingVal) : 0.0;
+
+                      double durVal = evObj->hasProperty("duration") ? (double) evObj->getProperty("duration") : 0.25;
+                      ev.durationSec = std::isfinite(durVal) ? std::max(0.02, durVal) : 0.25;
+
+                      int rawCh = evObj->hasProperty("channel") ? (int) evObj->getProperty("channel") : 0;
+                      ev.channel = juce::jlimit(1, 16, rawCh + 1);
+                      ev.program = juce::jlimit(0, 127, (int) evObj->getProperty("program"));
+                      bandEvents.add(ev);
                   }
               }
 
@@ -870,19 +894,20 @@ jobs:
                   {
                       for (const auto& chItem : *chArr)
                       {
-                          if (auto* chObj = chItem.getDynamicObject())
-                          {
-                              applyMixerChannel(midiOutBuffer,
-                                                (int) chObj->getProperty("channel") + 1,
-                                                (int) chObj->getProperty("program"),
-                                                (float) chObj->getProperty("gain"),
-                                                (float) chObj->getProperty("pan"));
-                          }
+                          auto* chObj = chItem.getDynamicObject();
+                          if (chObj == nullptr)
+                              continue;
+                          int ch = juce::jlimit(1, 16, (int) chObj->getProperty("channel") + 1);
+                          int prog = juce::jlimit(0, 127, (int) chObj->getProperty("program"));
+                          float gain = chObj->hasProperty("gain") ? (float) (double) chObj->getProperty("gain")
+                                       : (float) (double) chObj->getProperty("volume");
+                          float pan = (float) (double) chObj->getProperty("pan");
+                          applyMixerChannel(midiOutBuffer, ch, prog, gain, pan);
                       }
                   }
               }
 
-              scheduleBandFrame(midiOutBuffer, bandEvents, planBpm, liveTempoBpm, currentSampleRate);
+              scheduleBandFrame(midiOutBuffer, bandEvents, planBpm, liveTempoBpm, safeSr);
           }
           EOF
 
@@ -2299,6 +2324,7 @@ jobs:
 
           cat > Source/Arranger.cpp <<'EOF'
           #include "Arranger.h"
+          #include "BandFrameParseSnippet.cpp"
           #include "Config.h"
           #include <algorithm>
           #include <cmath>
@@ -2412,7 +2438,9 @@ jobs:
               if (msgType == "quota_exhausted") { quotaExhausted.store(true); const juce::ScopedLock sl(statusLock); statusDetail = "quota_exhausted (fallback)"; return; }
               if (msgType == "pong") return;
               auto p = std::make_shared<PlanPayload>();
-              p->bar = (int)parsed.getProperty("bar", 0); p->tempo = (double)parsed.getProperty("tempo", 120.0);
+              p->bar = (int)parsed.getProperty("bar", 0);
+              p->tempo = parsed.hasProperty("tempo") ? (double)parsed.getProperty("tempo", 120.0)
+                       : (parsed.hasProperty("tempo_bpm") ? (double)parsed.getProperty("tempo_bpm", 120.0) : 120.0);
               p->section = parsed.getProperty("section", "").toString(); if (p->section.isEmpty()) p->section = parsed.getProperty("feel", "verse").toString();
               p->chord = parsed.getProperty("chord", "").toString(); p->remainingSeconds = remainingSeconds.load();
               p->sessionState = parsed.getProperty("session_state", "").toString(); p->planSource = parsed.getProperty("plan_source", "librosa+music21+neural").toString();
@@ -2423,8 +2451,14 @@ jobs:
               if (auto* evs = parsed.getProperty("events", {}).getArray()) {
                   for (const auto& it : *evs) {
                       if (!it.isObject()) continue; PlanPayload::Event ev;
-                      ev.bar = (int)it.getProperty("bar", p->bar); ev.beat = (double)it.getProperty("beat", 0.0); ev.channel = juce::jlimit(0, 15, (int)it.getProperty("channel", 0));
-                      ev.midi = (int)it.getProperty("note", it.getProperty("midi", 60)); ev.velocity = (float)(double)it.getProperty("velocity", 0.8); ev.duration = (double)it.getProperty("duration", 0.5);
+                      ev.bar = (int)it.getProperty("bar", p->bar);
+                      ev.beat = it.hasProperty("beat") ? (double)it.getProperty("beat", 0.0)
+                              : (it.hasProperty("timing") ? (double)it.getProperty("timing", 0.0) : 0.0);
+                      ev.channel = juce::jlimit(0, 15, (int)it.getProperty("channel", 0));
+                      ev.midi = (int)it.getProperty("note", it.getProperty("midi", it.getProperty("pitch", 60)));
+                      double velRaw = (double)it.getProperty("velocity", 0.8);
+                      ev.velocity = (velRaw > 1.0) ? (float)juce::jlimit(0.0, 1.0, velRaw / 127.0) : (float)juce::jlimit(0.0, 1.0, velRaw);
+                      ev.duration = (double)it.getProperty("duration", 0.5);
                       p->events.push_back(ev);
                   }
               }
@@ -2432,11 +2466,20 @@ jobs:
               if (mix.isObject()) {
                   for (int ch = 0; ch < 16; ++ch) {
                       auto cm = mix.getProperty(juce::String(ch), {}); if (!cm.isObject() && ch > 0) cm = mix.getProperty(juce::String(ch + 1), {});
-                      if (cm.isObject()) p->mixer[(size_t)ch] = { true, (int)cm.getProperty("preset", -1), (float)(double)cm.getProperty("volume", 0.8), (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
+                      if (cm.isObject()) {
+                          float vol = cm.hasProperty("volume") ? (float)(double)cm.getProperty("volume", 0.8)
+                                    : (cm.hasProperty("gain") ? (float)(double)cm.getProperty("gain", 0.8) : 0.8f);
+                          p->mixer[(size_t)ch] = { true, (int)cm.getProperty("preset", -1), vol, (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
+                      }
                   }
               } else if (auto* roles = parsed.getProperty("activeRoles", {}).getArray()) {
                   p->mixer[1] = { true, 33, 0.78f, -0.1f, false, 0.2f }; p->mixer[2] = { true, 0, 0.72f, -0.25f, false, 0.2f }; p->mixer[9] = { true, 0, 0.80f, 0.0f, false, 0.2f };
                   for (const auto& r : *roles) if (r.toString().toLowerCase() == "lead") p->mixer[5] = { true, 73, 0.70f, 0.15f, false, 0.2f };
+              }
+              if (auto* planObj = parsed.getDynamicObject()) {
+                  juce::MidiBuffer frameMidi;
+                  const double liveBpm = lockedTempo.load() > 1.0 ? lockedTempo.load() : p->tempo;
+                  scheduleBandFrameJson(frameMidi, planObj, liveBpm, 44100.0);
               }
               const juce::ScopedLock sl(plansLock); pendingPlans.push_back(std::move(p));
           }
