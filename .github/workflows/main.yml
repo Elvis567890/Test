@@ -384,6 +384,7 @@ jobs:
           DB_PATH = Path(os.getenv("AFRINODE_DB_PATH", "/tmp/afrinode_sessions.db"))
           GROOVE_LOCK_SEC = 2.5
           TEMPO_RECONSTRUCT_BPM = 7.0
+          VOICE_HOLD_SEC = 1.8
           NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
           STYLE_PRESETS: Dict[str, Dict[str, int]] = {
               "Gospel": {"drums": 0, "bass": 34, "piano": 0, "epiano": 4, "ac_guitar": 25, "el_guitar": 27, "organ": 16, "strings": 48, "pad": 89, "lead": 66, "perc": 114},
@@ -515,13 +516,13 @@ jobs:
               dsp = dsp_override or {}
               bar = max(0, int(state.get("bar", 0))) + 1
               tempo = float(dsp.get("tempo") or (locked_tempo if (groove_locked and locked_tempo is not None) else state.get("tempo", 120.0)))
-              energy = max(0.05, min(1.0, float(dsp.get("energy", state.get("energy", 0.45)))))
+              energy = max(0.28, min(1.0, float(dsp.get("energy", state.get("energy", 0.45)))))
               chord = str(dsp.get("chord") or state.get("chord", "C"))
               style = str(state.get("style", "Contemporary Worship"))
               section = str(state.get("section", "verse"))
               singing = bool(state.get("singing", False))
               phrase_end = bool(state.get("phraseEnd", False))
-              if cue == "drop": section, energy = "breakdown", min(energy, 0.25)
+              if cue == "drop": section, energy = "breakdown", max(0.28, min(energy, 0.30))
               elif cue == "chorus": section, energy = "chorus", max(energy, 0.82)
               elif cue == "vamp": section = "bridge"
               elif cue == "fill": energy = max(energy, 0.75)
@@ -556,15 +557,15 @@ jobs:
               mixer = {
                   "1": {"preset": presets["bass"], "volume": 0.78, "pan": -0.1, "mute": False, "fade": 0.2},
                   "2": {"preset": presets["piano"], "volume": 0.72, "pan": -0.25, "mute": False, "fade": 0.2},
-                  "3": {"preset": presets["epiano"], "volume": 0.45 * energy, "pan": 0.25, "mute": False, "fade": 0.2},
-                  "4": {"preset": presets["ac_guitar"], "volume": 0.45 * energy, "pan": -0.45, "mute": False, "fade": 0.2},
+                  "3": {"preset": presets["epiano"], "volume": max(0.08, 0.45 * energy), "pan": 0.25, "mute": False, "fade": 0.2},
+                  "4": {"preset": presets["ac_guitar"], "volume": max(0.08, 0.45 * energy), "pan": -0.45, "mute": False, "fade": 0.2},
                   "5": {"preset": presets["el_guitar"], "volume": 0.65 if section == "chorus" else 0.2, "pan": 0.45, "mute": False, "fade": 0.2},
                   "6": {"preset": presets["organ"], "volume": 0.60 if section in ("chorus", "bridge") else 0.2, "pan": -0.35, "mute": False, "fade": 0.2},
                   "7": {"preset": presets["strings"], "volume": 0.65 if section in ("chorus", "bridge") else 0.15, "pan": 0.3, "mute": False, "fade": 0.2},
                   "8": {"preset": presets["pad"], "volume": 0.45, "pan": 0.0, "mute": False, "fade": 0.2},
                   "9": {"preset": presets["drums"], "volume": 0.25 if section == "breakdown" else min(0.92, 0.55 + 0.35 * energy), "pan": 0.0, "mute": False, "fade": 0.2},
-                  "10": {"preset": presets["lead"], "volume": 0.55 if (not singing and phrase_end) else 0.05, "pan": 0.15, "mute": False, "fade": 0.2},
-                  "11": {"preset": presets["perc"], "volume": 0.45 if style == "Afro-Gospel" else 0.0, "pan": 0.55, "mute": False, "fade": 0.2},
+                  "10": {"preset": presets["lead"], "volume": 0.55 if (not singing and phrase_end) else 0.08, "pan": 0.15, "mute": False, "fade": 0.2},
+                  "11": {"preset": presets["perc"], "volume": 0.45 if style == "Afro-Gospel" else 0.08, "pan": 0.55, "mute": False, "fade": 0.2},
               }
               return {
                   "type": "plan", "plan_source": "librosa+music21+neural", "bar": bar, "tempo": round(tempo, 1),
@@ -620,6 +621,7 @@ jobs:
               latest_state: Dict[str, Any] = {"bar": 0, "tempo": 120.0, "chord": "C", "section": "verse", "energy": 0.45, "singing": False}
               vocal_buf = LiveVocalBuffer(sample_rate=22050, max_seconds=4.0)
               prev_arranger_plan: Optional[Dict[str, Any]] = None
+              last_voiced_at = 0.0
               last_pcm_rms, last_pcm_sr, pcm_chunks = 0.0, 48000, 0
               try:
                   while True:
@@ -636,8 +638,13 @@ jobs:
                               if pcm.size > 0:
                                   last_pcm_rms = float(np.sqrt(np.mean(pcm * pcm))); last_pcm_sr = int(sr_u32 or 48000); pcm_chunks += 1
                                   latest_state["bar"] = max(int(latest_state.get("bar", 0)), int(bar_u32))
-                                  latest_state["energy"] = max(float(latest_state.get("energy", 0.0)), min(1.0, last_pcm_rms * 6.0))
-                                  if last_pcm_rms >= 0.012: latest_state["singing"] = True
+                                  if last_pcm_rms >= 0.012:
+                                      last_voiced_at = now
+                                      latest_state["singing"] = True
+                                      latest_state["energy"] = max(float(latest_state.get("energy", 0.35)), min(1.0, last_pcm_rms * 6.0))
+                                  elif last_voiced_at > 0.0 and (now - last_voiced_at) > VOICE_HOLD_SEC:
+                                      latest_state["singing"] = False
+                                      latest_state["energy"] = max(0.28, float(latest_state.get("energy", 0.35)) * 0.85)
                                   if rec.state != SessionState.STREAMING: rec.state = SessionState.STREAMING; rec.active_started_at = now
                           continue
                       text = msg.get("text")
@@ -664,12 +671,15 @@ jobs:
                           await ws.send_text(json.dumps({"type": "settled", "session_id": rec.session_id, "state": rec.state, "billed_seconds": rec.billed_seconds, "remaining_seconds": rec.remaining_seconds}))
                           break
                       if rec.state != SessionState.STREAMING: rec.state = SessionState.STREAMING; rec.active_started_at = now
+                      if last_voiced_at > 0.0 and (now - last_voiced_at) > VOICE_HOLD_SEC:
+                          latest_state["singing"] = False
+                          latest_state["energy"] = max(0.28, float(latest_state.get("energy", 0.35)) * 0.85)
                       latest_state.update(payload)
                       cue = payload.get("cue") if payload.get("type") == "cue" else None
                       dsp = await compute_live_analysis(vocal_buf, fallback_tonic=int(latest_state.get("keyTonic", 0)))
                       if dsp:
                           latest_state["tempo"] = dsp.get("tempo", latest_state.get("tempo", 120.0))
-                          latest_state["energy"] = dsp.get("energy", latest_state.get("energy", 0.45))
+                          latest_state["energy"] = max(0.28, float(dsp.get("energy", latest_state.get("energy", 0.45))))
                           latest_state["chord"] = dsp.get("chord", latest_state.get("chord", "C"))
                       tempo_in = float(latest_state.get("tempo", 120.0))
                       singing_in = bool(latest_state.get("singing", False))
@@ -822,7 +832,8 @@ jobs:
                                         int sampleRateOffset = 0)
           {
               const int ch = juce::jlimit(1, 16, channel1To16);
-              const int ccVolume = juce::jlimit(0, 127, (int) std::llround(juce::jlimit(0.0f, 1.0f, gain) * 127.0f));
+              const float safeGain = juce::jlimit(0.05f, 1.0f, gain);
+              const int ccVolume = juce::jlimit(0, 127, (int) std::llround(safeGain * 127.0f));
               const int ccPan = juce::jlimit(0, 127, (int) std::llround(((juce::jlimit(-1.0f, 1.0f, pan) + 1.0f) * 0.5f) * 127.0f));
 
               outBuffer.addEvent(juce::MidiMessage::programChange(ch, juce::jlimit(0, 127, program)), sampleRateOffset);
@@ -831,8 +842,11 @@ jobs:
           }
           EOF
 
-          cat > Source/BandFrameParseSnippet.cpp <<'EOF'
+          cat > Source/BandFrameParseSnippet.h <<'EOF'
+          #pragma once
           #include "BandFrameTempoHelper.h"
+          #include <algorithm>
+          #include <cmath>
 
           // Guarded band_frame JSON scheduler (supports both tempo/tempo_bpm, timing/beat, gain/volume).
           inline void scheduleBandFrameJson(juce::MidiBuffer& midiOutBuffer,
@@ -902,7 +916,7 @@ jobs:
                           float gain = chObj->hasProperty("gain") ? (float) (double) chObj->getProperty("gain")
                                        : (float) (double) chObj->getProperty("volume");
                           float pan = (float) (double) chObj->getProperty("pan");
-                          applyMixerChannel(midiOutBuffer, ch, prog, gain, pan);
+                          applyMixerChannel(midiOutBuffer, ch, prog, std::max(0.05f, gain), pan);
                       }
                   }
               }
@@ -1543,6 +1557,7 @@ jobs:
                   var u = rawUrl.trim()
                   if (u.startsWith("https://", ignoreCase = true)) u = "wss://" + u.substring(8)
                   else if (u.startsWith("http://", ignoreCase = true)) u = "ws://" + u.substring(7)
+                  // Preserve existing token= and session_id= query params verbatim.
                   if (!u.contains("engine_mode=")) u += (if (u.contains("?")) "&" else "?") + "engine_mode=local_fallback"
                   return u
               }
@@ -2146,7 +2161,11 @@ jobs:
               if (drySynth) tsf_channel_set_presetnumber(drySynth, ch, prog, drums);
               if (wetSynth) tsf_channel_set_presetnumber(wetSynth, ch, prog, drums);
           }
-          void SoundFontSynth::setChannelVolume(int ch, float v) { if (drySynth) tsf_channel_set_volume(drySynth, ch, v); if (wetSynth) tsf_channel_set_volume(wetSynth, ch, v); }
+          void SoundFontSynth::setChannelVolume(int ch, float v) {
+              const float safeV = std::max(0.05f, v);
+              if (drySynth) tsf_channel_set_volume(drySynth, ch, safeV);
+              if (wetSynth) tsf_channel_set_volume(wetSynth, ch, safeV);
+          }
           void SoundFontSynth::setChannelPan(int ch, float p) { float pan01 = 0.5f * (p + 1.0f); if (drySynth) tsf_channel_set_pan(drySynth, ch, pan01); if (wetSynth) tsf_channel_set_pan(wetSynth, ch, pan01); }
           void SoundFontSynth::renderSlice(float* left, float* right, int startSample, int numSamples) {
               float* outL = left + startSample; float* outR = right + startSample;
@@ -2208,6 +2227,25 @@ jobs:
           InstrumentSnapshot Scheduler::getInstrumentSnapshot() const { return instSnap[(size_t)instSnapIdx.load()]; }
           void Scheduler::processBlock(int numSamples, SoundFontSynth& synth) {
               if (startRequested.exchange(false)) { synth.allNotesOff(); currentBar.store(0); beatPosition.store(0.0); running.store(true); }
+              {
+                  int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
+                  sliderFifo.prepareToRead(sliderFifo.getNumReady(), s1, n1, s2, n2);
+                  for (int i = 0; i < n1; ++i) {
+                      const auto& m = sliderMsgs[s1 + i];
+                      if (m.channel >= 0 && m.channel < 16) {
+                          userVolume[m.channel] = juce::jlimit(0.05f, 1.0f, m.value);
+                          synth.setChannelVolume(m.channel, userVolume[m.channel]);
+                      }
+                  }
+                  for (int i = 0; i < n2; ++i) {
+                      const auto& m = sliderMsgs[s2 + i];
+                      if (m.channel >= 0 && m.channel < 16) {
+                          userVolume[m.channel] = juce::jlimit(0.05f, 1.0f, m.value);
+                          synth.setChannelVolume(m.channel, userVolume[m.channel]);
+                      }
+                  }
+                  if (n1 + n2 > 0) sliderFifo.finishedRead(n1 + n2);
+              }
               int r = planRingRead.load(), w = planRingWrite.load();
               while (r != w) {
                   const RawPlan& p = planRing[r];
@@ -2216,7 +2254,8 @@ jobs:
                   std::strncpy(snap.section, p.section, sizeof(snap.section) - 1); std::strncpy(snap.chord, p.chord, sizeof(snap.chord) - 1);
                   for (int ch = 0; ch < 16; ++ch) if (p.mixer[ch].present) {
                       snap.ch[ch].present = true; if (p.mixer[ch].preset >= 0) { snap.ch[ch].preset = p.mixer[ch].preset; synth.setInstrument(ch, p.mixer[ch].preset); }
-                      synth.setChannelVolume(ch, userVolume[ch] * (p.mixer[ch].mute ? 0.0f : p.mixer[ch].volume)); synth.setChannelPan(ch, p.mixer[ch].pan);
+                      const float volFloor = p.mixer[ch].mute ? 0.05f : std::max(0.05f, p.mixer[ch].volume);
+                      synth.setChannelVolume(ch, std::max(0.05f, userVolume[ch] * volFloor)); synth.setChannelPan(ch, p.mixer[ch].pan);
                   }
                   instSnap[ni] = snap; instSnapIdx.store(ni); numActiveEvents = std::min(p.numEvents, kMaxEventsPerBar);
                   for (int i = 0; i < numActiveEvents; ++i) activeEvents[i] = p.events[i]; r = (r + 1) % 16;
@@ -2324,7 +2363,7 @@ jobs:
 
           cat > Source/Arranger.cpp <<'EOF'
           #include "Arranger.h"
-          #include "BandFrameParseSnippet.cpp"
+          #include "BandFrameParseSnippet.h"
           #include "Config.h"
           #include <algorithm>
           #include <cmath>
@@ -2469,7 +2508,7 @@ jobs:
                       if (cm.isObject()) {
                           float vol = cm.hasProperty("volume") ? (float)(double)cm.getProperty("volume", 0.8)
                                     : (cm.hasProperty("gain") ? (float)(double)cm.getProperty("gain", 0.8) : 0.8f);
-                          p->mixer[(size_t)ch] = { true, (int)cm.getProperty("preset", -1), vol, (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
+                          p->mixer[(size_t)ch] = { true, (int)cm.getProperty("preset", -1), std::max(0.05f, vol), (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
                       }
                   }
               } else if (auto* roles = parsed.getProperty("activeRoles", {}).getArray()) {
@@ -2508,7 +2547,7 @@ jobs:
               set_source_files_properties(android_bridge/cpp/AndroidWsBridge.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-prototypes")
           endif()
           if(ANDROID)
-              target_sources(AILiveBand PRIVATE Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp Source/MidiPlanClient.cpp Source/BandFrameParseSnippet.cpp android_bridge/cpp/AndroidWsBridge.cpp)
+              target_sources(AILiveBand PRIVATE Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp Source/MidiPlanClient.cpp android_bridge/cpp/AndroidWsBridge.cpp)
               target_include_directories(AILiveBand PRIVATE android_bridge/cpp Source)
               find_library(log-lib log)
               target_link_libraries(AILiveBand PRIVATE ${log-lib})
@@ -2528,7 +2567,7 @@ jobs:
               set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
               FetchContent_Declare(ixwebsocket GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git GIT_TAG v11.4.4)
               FetchContent_MakeAvailable(ixwebsocket)
-              target_sources(AILiveBand PRIVATE Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp Source/MidiPlanClient.cpp Source/BandFrameParseSnippet.cpp)
+              target_sources(AILiveBand PRIVATE Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp Source/MidiPlanClient.cpp)
               target_include_directories(AILiveBand PRIVATE Source)
               target_link_libraries(AILiveBand PRIVATE ixwebsocket)
           endif()
@@ -2601,7 +2640,7 @@ jobs:
                 <FILE id="f27" name="MidiPlanClient.h" compile="0" resource="0" file="Source/MidiPlanClient.h"/>
                 <FILE id="f28" name="MidiPlanClient.cpp" compile="1" resource="0" file="Source/MidiPlanClient.cpp"/>
                 <FILE id="f29" name="BandFrameTempoHelper.h" compile="0" resource="0" file="Source/BandFrameTempoHelper.h"/>
-                <FILE id="f30" name="BandFrameParseSnippet.cpp" compile="1" resource="0" file="Source/BandFrameParseSnippet.cpp"/>
+                <FILE id="f30" name="BandFrameParseSnippet.h" compile="0" resource="0" file="Source/BandFrameParseSnippet.h"/>
               </GROUP>
               <GROUP id="g2" name="BinaryData">
                 <FILE id="f25" name="SoundFont.sf2" compile="0" resource="1" file="assets/SoundFont.sf2"/>
@@ -2679,7 +2718,7 @@ jobs:
             "Source/Arranger.cpp" "Source/Arranger.h"
             "Source/LiveBandSessionController.h"
             "Source/MidiPlanClient.h" "Source/MidiPlanClient.cpp"
-            "Source/BandFrameTempoHelper.h" "Source/BandFrameParseSnippet.cpp"
+            "Source/BandFrameTempoHelper.h" "Source/BandFrameParseSnippet.h"
             "Source/SoundFontSynth.cpp" "Source/SoundFontSynth.h"
             "Source/Config.h" "Source/GMNames.h" "Source/tsf.h"
             "android_bridge/java/com/ailive/band/OkHttpWsBridge.kt"
@@ -2991,8 +3030,12 @@ jobs:
               app_text = re.sub(r"jvmTarget\s*=\s*['\"][^'\"]+['\"]", "jvmTarget = '17'", app_text)
           else:
               app_text = app_text.replace("android {\n", "android {\n    kotlinOptions {\n        jvmTarget = '17'\n    }\n", 1)
-          if "ndk {" in app_text and "abiFilters" not in app_text:
-              app_text = app_text.replace("ndk {", 'ndk {\n            abiFilters "arm64-v8a", "armeabi-v7a", "x86_64", "x86"', 1)
+          abi_line = 'abiFilters "arm64-v8a", "armeabi-v7a", "x86_64", "x86"'
+          if "abiFilters" not in app_text:
+              if "ndk {" in app_text:
+                  app_text = app_text.replace("ndk {", f"ndk {{\n            {abi_line}", 1)
+              elif "defaultConfig {" in app_text:
+                  app_text = app_text.replace("defaultConfig {", f"defaultConfig {{\n        ndk {{\n            {abi_line}\n        }}", 1)
           for dep in ["    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n", f"    implementation 'org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}'\n"]:
               pkg = dep.split("'")[1]
               if pkg not in app_text:
