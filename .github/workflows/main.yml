@@ -160,6 +160,11 @@ jobs:
               onset_env = librosa.onset.onset_strength(y=y, sr=sr)
               tempo_arr = librosa.beat.tempo(onset_envelope=onset_env, sr=sr)
               tempo = float(tempo_arr[0]) if len(tempo_arr) else 120.0
+              if rms < 0.015:
+                  return {
+                      "tempo": round(float(np.clip(tempo, 45.0, 220.0)), 1),
+                      "energy": min(1.0, rms * 6.0),
+                  }
               chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
               top_pcs = np.argsort(chroma.mean(axis=1))[-3:][::-1]
               notes = [f"{NOTE_NAMES[int(pc) % 12]}4" for pc in top_pcs]
@@ -385,6 +390,7 @@ jobs:
           GROOVE_LOCK_SEC = 2.5
           TEMPO_RECONSTRUCT_BPM = 7.0
           VOICE_HOLD_SEC = 1.8
+          DSP_DEBOUNCE_SEC = 1.5
           NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
           STYLE_PRESETS: Dict[str, Dict[str, int]] = {
               "Gospel": {"drums": 0, "bass": 34, "piano": 0, "epiano": 4, "ac_guitar": 25, "el_guitar": 27, "organ": 16, "strings": 48, "pad": 89, "lead": 66, "perc": 114},
@@ -418,9 +424,10 @@ jobs:
               try:
                   info = await asyncio.wait_for(asyncio.to_thread(analyze_raw1_pcm, pcm, sr), timeout=0.35)
                   if not info: return {}
-                  tonic_pc, mode = estimate_key_music21(info.get("chord", "C"), fallback_tonic)
-                  info["tonic_pc"] = tonic_pc
-                  info["mode"] = mode
+                  if "chord" in info:
+                      tonic_pc, mode = estimate_key_music21(info.get("chord", "C"), fallback_tonic)
+                      info["tonic_pc"] = tonic_pc
+                      info["mode"] = mode
                   return info
               except Exception:
                   return {}
@@ -621,6 +628,8 @@ jobs:
               latest_state: Dict[str, Any] = {"bar": 0, "tempo": 120.0, "chord": "C", "section": "verse", "energy": 0.45, "singing": False}
               vocal_buf = LiveVocalBuffer(sample_rate=22050, max_seconds=4.0)
               prev_arranger_plan: Optional[Dict[str, Any]] = None
+              cached_dsp: Dict[str, Any] = {}
+              last_dsp_at = 0.0
               last_voiced_at = 0.0
               last_pcm_rms, last_pcm_sr, pcm_chunks = 0.0, 48000, 0
               try:
@@ -676,11 +685,17 @@ jobs:
                           latest_state["energy"] = max(0.28, float(latest_state.get("energy", 0.35)) * 0.85)
                       latest_state.update(payload)
                       cue = payload.get("cue") if payload.get("type") == "cue" else None
-                      dsp = await compute_live_analysis(vocal_buf, fallback_tonic=int(latest_state.get("keyTonic", 0)))
+                      if (now - last_dsp_at) >= DSP_DEBOUNCE_SEC:
+                          fresh_dsp = await compute_live_analysis(vocal_buf, fallback_tonic=int(latest_state.get("keyTonic", 0)))
+                          last_dsp_at = now
+                          if fresh_dsp:
+                              cached_dsp = fresh_dsp
+                      dsp = cached_dsp
                       if dsp:
                           latest_state["tempo"] = dsp.get("tempo", latest_state.get("tempo", 120.0))
                           latest_state["energy"] = max(0.28, float(dsp.get("energy", latest_state.get("energy", 0.45))))
-                          latest_state["chord"] = dsp.get("chord", latest_state.get("chord", "C"))
+                          if "chord" in dsp:
+                              latest_state["chord"] = dsp["chord"]
                       tempo_in = float(latest_state.get("tempo", 120.0))
                       singing_in = bool(latest_state.get("singing", False))
                       tempo_reconstructed = _update_groove_lock(rec, now, tempo_in, singing_in)
@@ -715,6 +730,387 @@ jobs:
                   _accrue_active_time(rec, time.time())
                   if rec.engine_mode == "paid_relay": balances.set_balance(rec.user_id, rec.remaining_seconds)
                   if rec.state != SessionState.SETTLED: rec.state = SessionState.PAUSED_ON_DROP; rec.active_started_at = None
+          EOF
+
+          cat > Source/MainComponent.cpp <<'EOF'
+          #include "MainComponent.h"
+          #include "Config.h"
+          #include "GMNames.h"
+          #include <algorithm>
+          #include <cmath>
+
+          namespace {
+          class LocalFallbackAdapter final : public EngineAdapter {
+          public:
+              LocalFallbackAdapter(BandEngine& engine, Scheduler& sched, SoundFontSynth& sfSynth, const juce::ComboBox& styleBox,
+                                   const std::atomic<float>& energy, const std::atomic<int>& liveMidi, const std::atomic<bool>& singing)
+                  : bandEngine(engine), scheduler(sched), synth(sfSynth), styleComboBox(styleBox),
+                    currentEnergy(energy), currentLiveMidi(liveMidi), currentSinging(singing) {}
+              bool connect(const juce::String&) override { lastBar = -1; return true; }
+              void disconnect() override {}
+              void pushMicFrame(const float*, int, double) override {}
+              bool pullAccompanimentFrame(float* outL, float* outR, int numSamples) override {
+                  if (!outL || !outR || numSamples <= 0) return false;
+                  const int curBar = scheduler.getCurrentBar();
+                  if (curBar != lastBar) {
+                      lastBar = curBar;
+                      SingerContext ctx{ scheduler.getTempo(), 0, false, "Cmaj", SongSection::Verse, currentEnergy.load(), currentSinging.load(), currentLiveMidi.load(), false, 0.5f, true };
+                      scheduler.queuePlan(bandEngine.generateBarPlan(curBar + 1, BandEngine::parseStyle(styleComboBox.getText()), ctx));
+                  }
+                  scheduler.processBlockStereo(outL, outR, numSamples, synth);
+                  return true;
+              }
+          private:
+              BandEngine& bandEngine; Scheduler& scheduler; SoundFontSynth& synth; const juce::ComboBox& styleComboBox;
+              const std::atomic<float>& currentEnergy; const std::atomic<int>& currentLiveMidi; const std::atomic<bool>& currentSinging;
+              int lastBar = -1;
+          };
+          } // namespace
+
+          EngineMode MainComponent::parseEngineMode(const juce::String& modeStr) const {
+              auto m = modeStr.trim().toLowerCase();
+              if (m == "paid_relay") return EngineMode::PaidCloudRelay;
+              if (m == "byo_mrt3") return EngineMode::ByoMrt3;
+              return EngineMode::LocalFallback;
+          }
+
+          MainComponent::MainComponent() : micLevelMeter(micLevelNormalized) {
+              sendRawAudioOverWs = AppConfig::sendRawAudio();
+              sessionId = "sess_" + juce::Uuid().toString().substring(0, 12);
+              sessionStartMs = juce::Time::getMillisecondCounterHiRes(); lastLockEvalMs = sessionStartMs;
+              for (auto* l : {&noteLabel,&chordLabel,&stateLabel,&keyLabel,&tempoLabel,&instrumentsLabel,&speakerHintLabel,&rttLabel,&latencyLabel,&micSensitivityLabel,&styleTitleLabel}) addAndMakeVisible(*l);
+              noteLabel.setText("Note: -", juce::dontSendNotification); chordLabel.setText("Chord: -", juce::dontSendNotification);
+              stateLabel.setText("Status: Idle", juce::dontSendNotification); keyLabel.setText("Key: C", juce::dontSendNotification);
+              tempoLabel.setText("Tempo: 120 BPM", juce::dontSendNotification); instrumentsLabel.setText("Mixer", juce::dontSendNotification);
+              speakerHintLabel.setText("Use headphones or speaker mode", juce::dontSendNotification); rttLabel.setText("RTT: - ms", juce::dontSendNotification);
+              latencyLabel.setText("Latency: 0 ms", juce::dontSendNotification); micSensitivityLabel.setText("Mic Gate", juce::dontSendNotification);
+              styleTitleLabel.setText("Style", juce::dontSendNotification);
+              for (auto* b : {&startButton,&settingsButton,&vampButton,&dropButton,&chorusButton,&fillButton}) addAndMakeVisible(*b);
+              addAndMakeVisible(speakerModeToggle); addAndMakeVisible(followTempoToggle); addAndMakeVisible(styleComboBox);
+              addAndMakeVisible(tempoSlider); addAndMakeVisible(micSensitivitySlider); addAndMakeVisible(micLevelMeter);
+              styleComboBox.addItemList({"Auto Groove","Gospel","Contemporary Worship","Traditional Worship","Afro-Gospel","Reggae","Ballad","Pop","Rock","Slow Worship"}, 1);
+              styleComboBox.setSelectedId(3, juce::dontSendNotification);
+              tempoSlider.setRange(40.0, 240.0, 1.0); tempoSlider.setValue(120.0, juce::dontSendNotification);
+              tempoSlider.onValueChange = [this]() { scheduler.setTempo(tempoSlider.getValue()); tempoLabel.setText("Tempo: " + juce::String((int)tempoSlider.getValue()) + " BPM", juce::dontSendNotification); };
+              micSensitivitySlider.setRange(0.002, 0.15, 0.001); micSensitivitySlider.setValue(0.012, juce::dontSendNotification);
+              micSensitivitySlider.onValueChange = [this]() { if (detector) detector->setVoicedThreshold((float)micSensitivitySlider.getValue()); };
+              followTempoToggle.onClick = [this]() { scheduler.setFollowServerTempo(followTempoToggle.getToggleState()); };
+              startButton.onClick = [this]() { audioSessionActive.load() ? stopAudio() : startAudio(); };
+              settingsButton.onClick = [this]() { showAudioSettings(); };
+              vampButton.onClick = [this]() { dispatchCue(LiveCue::Vamp, "vamp"); };
+              dropButton.onClick = [this]() { dispatchCue(LiveCue::Drop, "drop"); };
+              chorusButton.onClick = [this]() { dispatchCue(LiveCue::Chorus, "chorus"); };
+              fillButton.onClick = [this]() { dispatchCue(LiveCue::FillNow, "fill"); };
+              for (int ch = 0; ch < 16; ++ch) {
+                  auto* s = new juce::Slider(juce::Slider::LinearVertical, juce::Slider::NoTextBox);
+                  s->setRange(0.0, 1.0, 0.01); s->setValue(0.8, juce::dontSendNotification);
+                  s->onValueChange = [this, ch, s]() { scheduler.queueSliderChange(ch, (float)s->getValue()); };
+                  channelSliders.add(s); addAndMakeVisible(s);
+                  auto* l = new juce::Label(); l->setText("Ch" + juce::String(ch + 1), juce::dontSendNotification);
+                  l->setJustificationType(juce::Justification::centred); channelLabels.add(l); addAndMakeVisible(l);
+              }
+              sessionController.configure(parseEngineMode(AppConfig::engineMode()), AppConfig::serverUrl(), sessionId, AppConfig::byoMrt3Url());
+              arranger = std::make_unique<Arranger>();
+              localFallbackAdapter = std::make_unique<LocalFallbackAdapter>(bandEngine, scheduler, synth, styleComboBox, currentEnergy, currentLiveMidi, currentSinging);
+              sessionController.startSession(arranger.get(), localFallbackAdapter.get());
+              setSize(360, 720); startTimerHz(30);
+          }
+
+          MainComponent::~MainComponent() { stopTimer(); stopAudio(); sessionController.settleSession(); if (arranger) arranger->stop(); }
+          void MainComponent::paint(juce::Graphics& g) { g.fillAll(juce::Colour(0xff14161a)); }
+          void MainComponent::resized() {
+              auto area = getLocalBounds().reduced(8);
+              auto r1 = area.removeFromTop(36); startButton.setBounds(r1.removeFromLeft(80).reduced(2)); settingsButton.setBounds(r1.removeFromLeft(76).reduced(2)); speakerModeToggle.setBounds(r1.reduced(2));
+              auto r2 = area.removeFromTop(34); int cw = std::max(56, area.getWidth() / 4);
+              vampButton.setBounds(r2.removeFromLeft(cw).reduced(2)); dropButton.setBounds(r2.removeFromLeft(cw).reduced(2)); chorusButton.setBounds(r2.removeFromLeft(cw).reduced(2)); fillButton.setBounds(r2.reduced(2));
+              auto r3 = area.removeFromTop(34); followTempoToggle.setBounds(r3.removeFromLeft(160).reduced(2)); styleTitleLabel.setBounds(r3.removeFromLeft(44).reduced(2)); styleComboBox.setBounds(r3.reduced(2));
+              noteLabel.setBounds(area.removeFromTop(22)); chordLabel.setBounds(area.removeFromTop(22)); keyLabel.setBounds(area.removeFromTop(22));
+              tempoLabel.setBounds(area.removeFromTop(22)); rttLabel.setBounds(area.removeFromTop(22)); latencyLabel.setBounds(area.removeFromTop(22));
+              micLevelMeter.setBounds(area.removeFromTop(24).reduced(2)); micSensitivitySlider.setBounds(area.removeFromTop(26).reduced(2)); tempoSlider.setBounds(area.removeFromTop(26).reduced(2));
+              stateLabel.setBounds(area.removeFromTop(22)); speakerHintLabel.setBounds(area.removeFromTop(20)); instrumentsLabel.setBounds(area.removeFromTop(20));
+              int cols = 4, rows = 4, colW = std::max(44, area.getWidth() / cols), rowH = std::max(72, area.getHeight() / rows);
+              for (int i = 0; i < channelSliders.size(); ++i) {
+                  auto cell = juce::Rectangle<int>(area.getX() + (i % cols) * colW, area.getY() + (i / cols) * rowH, colW, rowH).reduced(3);
+                  channelLabels[i]->setBounds(cell.removeFromBottom(18)); channelSliders[i]->setBounds(cell);
+              }
+          }
+          void MainComponent::dispatchCue(LiveCue cue, const juce::String& cueName) { scheduler.triggerLiveCue(cue); sendState(false, (float)micLevelNormalized, currentLiveMidi.load(), currentSinging.load(), cueName); }
+          void MainComponent::triggerShadowMidiPlanCheck(double tempoBpm, int bars, int seed) {
+              if (midiPlanProbeInFlight.exchange(true)) return;
+              const auto url = AppConfig::midiPlanUrl();
+              juce::Component::SafePointer<MainComponent> self(this);
+              juce::Thread::launch([self, url, tempoBpm, bars, seed]() {
+                  const auto res = fetchAndValidateMidiPlan(url, tempoBpm, bars, seed, 32, 15000);
+                  juce::MessageManager::callAsync([self, res]() {
+                      if (!self) return;
+                      self->midiPlanProbeInFlight.store(false);
+                      if (res.httpOk && res.report.ok)
+                          DBG("midi-h9mw shadow ok: events=" + juce::String((int) res.report.events.size()) + " warnings=" + juce::String(res.report.warnings.size()));
+                      else
+                          DBG("midi-h9mw shadow warn: status=" + juce::String(res.httpStatus) + " " + res.report.warnings.joinIntoString(" | "));
+                  });
+              });
+          }
+          void MainComponent::audioDeviceIOCallbackWithContext(const float* const* in, int numIn, float* const* out, int numOut, int numSamples, const juce::AudioIODeviceCallbackContext&) {
+              if (numSamples <= 0) return; float sum = 0.0f;
+              if (in && numIn > 0 && in[0]) {
+                  for (int i = 0; i < numSamples; ++i) sum += in[0][i] * in[0][i];
+                  int s1 = 0, n1 = 0, s2 = 0, n2 = 0; rawAudioFifo.prepareToWrite(numSamples, s1, n1, s2, n2);
+                  if (n1 > 0) std::copy_n(in[0], n1, rawAudioRing.data() + s1); if (n2 > 0) std::copy_n(in[0] + n1, n2, rawAudioRing.data() + s2);
+                  if (n1 + n2 > 0) rawAudioFifo.finishedWrite(n1 + n2); if (detector) detector->feed(in[0], numSamples);
+              }
+              currentEnergy.store(std::sqrt(sum / (float)numSamples)); PitchDetector::Frame f = detector ? detector->latestFrame() : PitchDetector::Frame{};
+              currentFreq.store(f.frequency); currentLiveMidi.store(f.voiced ? f.midi : -1); currentSinging.store(f.voiced && f.midi >= 0);
+              noteTracker.processBlockFrames(f, scheduler.getBeatPosition(), scheduler.getCurrentBar(), numSamples, currentSampleRate.load());
+              if (out && numOut >= 2 && out[0] && out[1]) scheduler.processBlockStereo(out[0], out[1], numSamples, synth);
+          }
+          void MainComponent::audioDeviceAboutToStart(juce::AudioIODevice* d) {
+              double sr = d ? d->getCurrentSampleRate() : 44100.0; int bs = d ? d->getCurrentBufferSizeSamples() : 512;
+              currentSampleRate.store(sr); measuredOutputDelayMs.store((float)((bs * 1000.0) / std::max(1.0, sr)));
+              synth.initialize(sr); synth.prepareLimiterForBlock(bs); scheduler.setSampleRate(sr);
+              detector = std::make_unique<PitchDetector>(); detector->prepare(sr); detector->setVoicedThreshold((float)micSensitivitySlider.getValue());
+              noteTracker.resetAudioClock();
+          }
+          void MainComponent::audioDeviceStopped() { scheduler.stop(); synth.allNotesOff(); }
+          void MainComponent::timerCallback() {
+              double nowMs = juce::Time::getMillisecondCounterHiRes(); double dtSec = juce::jlimit(0.0, 0.5, (nowMs - lastLockEvalMs) / 1000.0);
+              lastLockEvalMs = nowMs; micLevelNormalized = juce::jlimit(0.0, 1.0, (double)currentEnergy.load() * 6.0);
+              int curBar = scheduler.getCurrentBar();
+              bool srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 8000.0);
+              if (currentSinging.load()) {
+                  voicedListenSec += dtSec; double estTempo = tempoEstimator.estimate().bpm;
+                  if (!grooveLockedLocal && voicedListenSec >= 2.5) {
+                      grooveLockedLocal = true; lockedTempoBpm = estTempo;
+                      if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, 7); }
+                  } else if (grooveLockedLocal && std::abs(estTempo - lockedTempoBpm) >= 7.0) {
+                      lockedTempoBpm = estTempo;
+                      if (!srvOwns) scheduler.triggerLiveCue(LiveCue::FillNow);
+                      if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, 7); }
+                  }
+              }
+              if (arranger && arranger->consumeJustOpened()) {
+                  reconnectBackoffMs = 3500.0; consecutiveWsFailures = 0;
+                  juce::DynamicObject::Ptr startMsg = new juce::DynamicObject();
+                  startMsg->setProperty("action", "start_stream"); startMsg->setProperty("session_id", sessionId);
+                  startMsg->setProperty("engine_mode", AppConfig::engineMode()); startMsg->setProperty("worker_url", AppConfig::byoMrt3Url());
+                  arranger->sendStateJson(juce::JSON::toString(juce::var(startMsg.get()), false));
+              }
+              if (arranger && arranger->getConnectionState() == Arranger::ConnectionState::Disconnected) {
+                  sessionController.handleNetworkDrop(); juce::String st = arranger->getStatusDetail();
+                  const bool transientNetErr = st.contains("EOFException") || st.contains("SocketTimeoutException") || st.contains("502") || st.contains("503");
+                  double effectiveDelay = st.startsWith("closed (1000") ? std::max(reconnectBackoffMs, 6000.0) : reconnectBackoffMs;
+                  if (transientNetErr) effectiveDelay = std::max(effectiveDelay, 10000.0);
+                  if ((nowMs - lastReconnectAttemptMs) >= effectiveDelay) {
+                      lastReconnectAttemptMs = nowMs; ++consecutiveWsFailures;
+                      double baseBackoff = transientNetErr ? 10000.0 : 4000.0;
+                      reconnectBackoffMs = juce::jmin(30000.0, baseBackoff * std::pow(2.0, (double)juce::jmin(consecutiveWsFailures - 1, 2)));
+                      arranger->start();
+                  }
+              }
+              if (arranger && arranger->isConnected() && (nowMs - lastHeartbeatMs) >= 10000.0 && (nowMs - lastSendMs) >= 12000.0) {
+                  lastHeartbeatMs = nowMs; juce::DynamicObject::Ptr hb = new juce::DynamicObject();
+                  hb->setProperty("action", "heartbeat"); hb->setProperty("session_id", sessionId);
+                  arranger->sendStateJson(juce::JSON::toString(juce::var(hb.get()), false));
+              }
+              if (sendRawAudioOverWs && arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && (nowMs - lastAudioSendMs) >= 650.0) {
+                  lastAudioSendMs = nowMs; int ready = rawAudioFifo.getNumReady();
+                  if (ready > 0) {
+                      const int maxSamplesPerFrame = 2048; int toRead = std::min(ready, maxSamplesPerFrame);
+                      int s1 = 0, n1 = 0, s2 = 0, n2 = 0; rawAudioFifo.prepareToRead(toRead, s1, n1, s2, n2); int tot = n1 + n2;
+                      if ((int)pcmScratch.size() < tot) pcmScratch.resize((size_t)tot);
+                      for (int i = 0; i < n1; ++i) pcmScratch[(size_t)i] = (int16_t)std::lrint(juce::jlimit(-1.0f, 1.0f, rawAudioRing[(size_t)(s1 + i)]) * 32767.0f);
+                      for (int i = 0; i < n2; ++i) pcmScratch[(size_t)(n1 + i)] = (int16_t)std::lrint(juce::jlimit(-1.0f, 1.0f, rawAudioRing[(size_t)(s2 + i)]) * 32767.0f);
+                      rawAudioFifo.finishedRead(tot);
+                      int leftover = rawAudioFifo.getNumReady();
+                      if (leftover > maxSamplesPerFrame * 2) { int drop = leftover - maxSamplesPerFrame; int d1 = 0, dn1 = 0, d2 = 0, dn2 = 0; rawAudioFifo.prepareToRead(drop, d1, dn1, d2, dn2); rawAudioFifo.finishedRead(dn1 + dn2); }
+                      AudioChunkHeaderMeta meta; meta.sessionId = sessionId; meta.seq = ++audioSeq; meta.bar = scheduler.getCurrentBar(); meta.sampleRate = (int)currentSampleRate.load();
+                      arranger->sendAudioChunk(meta, pcmScratch.data(), tot);
+                  }
+              }
+              if (arranger) {
+                  sessionController.setRemainingSeconds(arranger->getRemainingSeconds());
+                  for (auto& p : arranger->drainPlans()) {
+                      if (!p) continue;
+                      if (p->chord.isNotEmpty()) serverChordText = p->chord;
+                      if (p->section.isNotEmpty()) serverSectionText = p->section;
+                      if (p->grooveLocked) { grooveLockedLocal = true; if (p->hasLockedTempo && p->lockedTempo > 0.0) lockedTempoBpm = p->lockedTempo; }
+                      scheduler.setServerPlanFresh(p->bar, nowMs);
+                      RawPlan raw; raw.bar = p->bar; raw.tempo = p->tempo;
+                      std::strncpy(raw.section, p->section.toRawUTF8(), sizeof(raw.section) - 1); std::strncpy(raw.chord, p->chord.toRawUTF8(), sizeof(raw.chord) - 1);
+                      raw.numEvents = std::min((int)p->events.size(), kMaxEventsPerBar);
+                      for (int i = 0; i < raw.numEvents; ++i) raw.events[i] = { p->events[(size_t)i].bar, p->events[(size_t)i].beat, p->events[(size_t)i].channel, p->events[(size_t)i].midi, p->events[(size_t)i].velocity, p->events[(size_t)i].duration, p->events[(size_t)i].eventSig };
+                      for (int ch = 0; ch < 16; ++ch) raw.mixer[ch] = p->mixer[(size_t)ch];
+                      scheduler.queuePlan(raw);
+                  }
+              }
+              for (auto& n : noteTracker.drainEvents()) { chordInference.addNote(n.midi); keyEstimator.addNoteDuration(n.midi, n.durationBeats); tempoEstimator.addOnset(n.onsetTimeSec); pendingNotesForSend.push_back(n); }
+              bool phraseEnd = noteTracker.drainPhraseEnd();
+              noteLabel.setText("Note: " + PitchDetector::freqToNote(currentFreq.load()), juce::dontSendNotification);
+              chordLabel.setText("Chord: " + (serverChordText.isNotEmpty() ? serverChordText : chordInference.getChord()), juce::dontSendNotification);
+              auto kr = keyEstimator.estimate();
+              keyLabel.setText("Key: " + juce::String(GM_KEYS[kr.tonic]) + (kr.isMinor ? "m" : ""), juce::dontSendNotification);
+              srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 8000.0);
+              if (audioSessionActive.load() && !srvOwns && curBar != lastScheduledLocalBar) {
+                  lastScheduledLocalBar = curBar;
+                  SingerContext ctx{ scheduler.getTempo(), kr.tonic, kr.isMinor, chordInference.getChord(), SongSection::Verse, (float)micLevelNormalized, currentSinging.load(), currentLiveMidi.load(), phraseEnd, 0.5f, true };
+                  scheduler.queuePlan(bandEngine.generateBarPlan(curBar + 1, BandEngine::parseStyle(styleComboBox.getText()), ctx));
+              }
+              auto snap = scheduler.getInstrumentSnapshot();
+              for (int ch = 0; ch < 16; ++ch) if (snap.ch[ch].present && snap.ch[ch].preset >= 0) channelLabels[ch]->setText(juce::String(ch + 1) + ":" + GM_NAMES[juce::jlimit(0, 127, snap.ch[ch].preset)], juce::dontSendNotification);
+              if (arranger) {
+                  bool lockedNow = grooveLockedLocal || arranger->isGrooveLocked();
+                  const char* sfTag = synth.isSoundFontLoaded() ? "SF:OK" : "SF:FAIL";
+                  stateLabel.setText("Status: " + arranger->getStatusDetail() + " | " + sfTag + " | " + (srvOwns ? "SRV" : "LOC") + " | " + (lockedNow ? "LOCK" : "LISTEN") + " Bar " + juce::String(curBar), juce::dontSendNotification);
+                  float rtt = arranger->getRttMs();
+                  rttLabel.setText(rtt >= 0.0f ? "RTT: " + juce::String((int)rtt) + " ms" : "RTT: - ms", juce::dontSendNotification);
+              }
+              latencyLabel.setText("Latency: " + juce::String((int)measuredOutputDelayMs.load()) + " ms", juce::dontSendNotification);
+              if ((phraseEnd || !pendingNotesForSend.empty() || audioSessionActive.load()) && (nowMs - lastSendMs) >= 350.0) { sendState(phraseEnd, (float)micLevelNormalized, currentLiveMidi.load(), currentSinging.load()); lastSendMs = nowMs; }
+          }
+          void MainComponent::startAudio() {
+              if (audioSessionActive.load()) return;
+              if (!juce::RuntimePermissions::isGranted(juce::RuntimePermissions::recordAudio)) {
+                  juce::Component::SafePointer<MainComponent> self(this);
+                  juce::RuntimePermissions::request(juce::RuntimePermissions::recordAudio, [self](bool ok) { if (self) self->launchAudioSession(ok); });
+                  return;
+              }
+              launchAudioSession(true);
+          }
+          void MainComponent::launchAudioSession(bool enableMic) {
+              auto err = deviceManager.initialise(enableMic ? 1 : 0, 2, nullptr, true);
+              if (err.isNotEmpty() && enableMic) { err = deviceManager.initialise(0, 2, nullptr, true); enableMic = false; }
+              if (err.isNotEmpty()) { stateLabel.setText("Audio err: " + err, juce::dontSendNotification); return; }
+              deviceManager.addAudioCallback(this); audioSessionActive.store(true); startButton.setButtonText("Stop"); scheduler.start();
+          }
+          void MainComponent::stopAudio() {
+              if (!audioSessionActive.load()) return;
+              deviceManager.removeAudioCallback(this); deviceManager.closeAudioDevice();
+              audioSessionActive.store(false); startButton.setButtonText("Start"); scheduler.stop(); synth.allNotesOff();
+              voicedListenSec = 0.0; grooveLockedLocal = false; lockedTempoBpm = 0.0;
+              if (arranger && arranger->isConnected()) {
+                  juce::DynamicObject::Ptr settle = new juce::DynamicObject();
+                  settle->setProperty("action", "settle"); settle->setProperty("session_id", sessionId);
+                  arranger->sendStateJson(juce::JSON::toString(juce::var(settle.get()), false));
+              }
+          }
+          void MainComponent::showAudioSettings() {
+              auto* sel = new juce::AudioDeviceSelectorComponent(deviceManager, 1, 2, 1, 2, false, false, true, false);
+              sel->setSize(500, 400); juce::DialogWindow::LaunchOptions opts; opts.content.setNonOwned(sel); opts.dialogTitle = "Audio Settings"; opts.componentToCentreAround = this; opts.launchAsync();
+          }
+          void MainComponent::sendState(bool phraseEnd, float energyNorm, int liveMidiNow, bool singingNow, const juce::String& cueName) {
+              if (!arranger || !arranger->isConnected()) return;
+              juce::DynamicObject::Ptr root = new juce::DynamicObject();
+              root->setProperty("session_id", sessionId); root->setProperty("bar", scheduler.getCurrentBar()); root->setProperty("beat", scheduler.getBeatPosition());
+              root->setProperty("tempo", scheduler.getTempo()); root->setProperty("energy", (double)energyNorm); root->setProperty("singing", singingNow);
+              root->setProperty("liveMidi", liveMidiNow); root->setProperty("chord", chordInference.getChord()); root->setProperty("style", styleComboBox.getText());
+              root->setProperty("phraseEnd", phraseEnd);
+              if (cueName.isNotEmpty()) { root->setProperty("cue", cueName); root->setProperty("type", "cue"); }
+              pendingNotesForSend.clear(); arranger->sendStateJson(juce::JSON::toString(juce::var(root.get()), false));
+          }
+          EOF
+
+          cat > android_bridge/java/com/ailive/band/OkHttpWsBridge.kt <<'EOF'
+          package com.ailive.band
+
+          import android.content.Context
+          import android.os.SystemClock
+          import android.util.Log
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.Response
+          import okhttp3.WebSocket
+          import okhttp3.WebSocketListener
+          import okio.ByteString.Companion.toByteString
+          import java.util.concurrent.TimeUnit
+          import java.util.concurrent.atomic.AtomicBoolean
+          import java.util.concurrent.atomic.AtomicLong
+
+          object OkHttpWsBridge {
+              private const val TAG = "AiLiveWsBridge"
+              private val running = AtomicBoolean(false)
+              private val closingGuard = AtomicBoolean(false)
+              private val lastSendMs = AtomicLong(0L)
+              @Volatile private var appClassLoader: ClassLoader? = null
+              @Volatile private var socket: WebSocket? = null
+              private val client: OkHttpClient by lazy {
+                  OkHttpClient.Builder().connectTimeout(25, TimeUnit.SECONDS).readTimeout(35, TimeUnit.SECONDS).pingInterval(20, TimeUnit.SECONDS).retryOnConnectionFailure(true).build()
+              }
+              private fun normalizeWssUrl(rawUrl: String): String {
+                  var u = rawUrl.trim()
+                  if (u.startsWith("https://", ignoreCase = true)) u = "wss://" + u.substring(8)
+                  else if (u.startsWith("http://", ignoreCase = true)) u = "ws://" + u.substring(7)
+                  if (!u.contains("engine_mode=", ignoreCase = true)) u += (if (u.contains("?")) "&" else "?") + "engine_mode=local_fallback"
+                  return u
+              }
+              private fun sanitizeCloseCode(code: Int): Int = when {
+                  code < 1000 -> 1000
+                  code == 1004 || code == 1005 || code == 1006 || code == 1015 -> 1000
+                  code in 1012..1014 -> 1001
+                  else -> code
+              }
+              private fun rootCause(t: Throwable): Throwable {
+                  var cur = t; var depth = 0
+                  while (cur.cause != null && cur.cause !== cur && depth < 8) { cur = cur.cause!!; depth++ }
+                  return cur
+              }
+              @JvmStatic fun isReady(): Boolean = true
+              @JvmStatic @JvmOverloads fun initBridge(context: Context? = null) {
+                  try {
+                      val cl = context?.applicationContext?.classLoader ?: OkHttpWsBridge::class.java.classLoader
+                      appClassLoader = cl; System.loadLibrary("juce_jni")
+                      if (cl != null) nativeSetClassLoader(cl)
+                      nativeInitBridge()
+                  } catch (t: Throwable) { Log.e(TAG, "initBridge failed", t) }
+              }
+              @JvmStatic fun connect(url: String) {
+                  disconnect(useCancel = true); closingGuard.set(false); running.set(true)
+                  val req = Request.Builder().url(normalizeWssUrl(url)).build()
+                  socket = client.newWebSocket(req, object : WebSocketListener() {
+                      override fun onOpen(webSocket: WebSocket, response: Response) {
+                          if (webSocket !== socket) return; closingGuard.set(false); lastSendMs.set(SystemClock.elapsedRealtime()); nativeOnWsOpen()
+                      }
+                      override fun onMessage(webSocket: WebSocket, text: String) {
+                          if (webSocket !== socket) return; val now = SystemClock.elapsedRealtime(); val sent = lastSendMs.get()
+                          val rtt = if (sent > 0L) (now - sent).coerceAtMost(9999L).toInt() else -1; nativeOnWsMessage(text, rtt)
+                      }
+                      override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                          val safeCode = sanitizeCloseCode(code); val safeReason = reason.take(120).ifBlank { "closing" }
+                          if (closingGuard.compareAndSet(false, true)) { try { webSocket.close(safeCode, safeReason) } catch (_: IllegalArgumentException) { webSocket.cancel() } }
+                      }
+                      override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                          closingGuard.set(true); running.set(false); if (socket === webSocket) socket = null
+                          nativeOnWsClosed(sanitizeCloseCode(code), reason.ifBlank { "closed" })
+                      }
+                      override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                          closingGuard.set(true); running.set(false); if (socket === webSocket) socket = null
+                          val httpCode = response?.code ?: 0; val cause = rootCause(t)
+                          val msg = cause.message ?: t.message ?: response?.message ?: "wss connection failed"
+                          val detail = if (httpCode > 0) "HTTP $httpCode ${cause.javaClass.simpleName}: $msg" else "${cause.javaClass.simpleName}: $msg"
+                          Log.e(TAG, "onFailure $detail", t); nativeOnWsError(detail)
+                      }
+                  })
+              }
+              @JvmStatic fun sendText(text: String): Boolean {
+                  val ws = socket ?: return false; if (!running.get() || closingGuard.get()) return false
+                  lastSendMs.set(SystemClock.elapsedRealtime()); return ws.send(text)
+              }
+              @JvmStatic fun sendBinary(bytes: ByteArray): Boolean {
+                  val ws = socket ?: return false; if (!running.get() || closingGuard.get()) return false
+                  return ws.send(bytes.toByteString())
+              }
+              @JvmStatic @JvmOverloads fun disconnect(useCancel: Boolean = false) {
+                  val ws = socket ?: return; socket = null; running.set(false)
+                  if (!closingGuard.compareAndSet(false, true)) return
+                  if (useCancel) { ws.cancel(); return }
+                  try { ws.close(1000, "client_disconnect") } catch (_: IllegalArgumentException) { ws.cancel() }
+              }
+              @JvmStatic external fun nativeSetClassLoader(classLoader: ClassLoader)
+              @JvmStatic external fun nativeInitBridge()
+              @JvmStatic external fun nativeOnWsOpen()
+              @JvmStatic external fun nativeOnWsMessage(jsonText: String, rttMs: Int)
+              @JvmStatic external fun nativeOnWsClosed(code: Int, reason: String)
+              @JvmStatic external fun nativeOnWsError(reason: String)
+          }
           EOF
 
           cat > Source/Config.h <<'EOF'
@@ -1162,280 +1558,6 @@ jobs:
           };
           EOF
 
-          cat > Source/MainComponent.cpp <<'EOF'
-          #include "MainComponent.h"
-          #include "Config.h"
-          #include "GMNames.h"
-          #include <algorithm>
-          #include <cmath>
-
-          namespace {
-          class LocalFallbackAdapter final : public EngineAdapter {
-          public:
-              LocalFallbackAdapter(BandEngine& engine, Scheduler& sched, SoundFontSynth& sfSynth, const juce::ComboBox& styleBox,
-                                   const std::atomic<float>& energy, const std::atomic<int>& liveMidi, const std::atomic<bool>& singing)
-                  : bandEngine(engine), scheduler(sched), synth(sfSynth), styleComboBox(styleBox),
-                    currentEnergy(energy), currentLiveMidi(liveMidi), currentSinging(singing) {}
-              bool connect(const juce::String&) override { lastBar = -1; return true; }
-              void disconnect() override {}
-              void pushMicFrame(const float*, int, double) override {}
-              bool pullAccompanimentFrame(float* outL, float* outR, int numSamples) override {
-                  if (!outL || !outR || numSamples <= 0) return false;
-                  const int curBar = scheduler.getCurrentBar();
-                  if (curBar != lastBar) {
-                      lastBar = curBar;
-                      SingerContext ctx{ scheduler.getTempo(), 0, false, "Cmaj", SongSection::Verse, currentEnergy.load(), currentSinging.load(), currentLiveMidi.load(), false, 0.5f, true };
-                      scheduler.queuePlan(bandEngine.generateBarPlan(curBar + 1, BandEngine::parseStyle(styleComboBox.getText()), ctx));
-                  }
-                  scheduler.processBlockStereo(outL, outR, numSamples, synth);
-                  return true;
-              }
-          private:
-              BandEngine& bandEngine; Scheduler& scheduler; SoundFontSynth& synth; const juce::ComboBox& styleComboBox;
-              const std::atomic<float>& currentEnergy; const std::atomic<int>& currentLiveMidi; const std::atomic<bool>& currentSinging;
-              int lastBar = -1;
-          };
-          } // namespace
-
-          EngineMode MainComponent::parseEngineMode(const juce::String& modeStr) const {
-              auto m = modeStr.trim().toLowerCase();
-              if (m == "paid_relay") return EngineMode::PaidCloudRelay;
-              if (m == "byo_mrt3") return EngineMode::ByoMrt3;
-              return EngineMode::LocalFallback;
-          }
-
-          MainComponent::MainComponent() : micLevelMeter(micLevelNormalized) {
-              sendRawAudioOverWs = AppConfig::sendRawAudio();
-              sessionId = "sess_" + juce::Uuid().toString().substring(0, 12);
-              sessionStartMs = juce::Time::getMillisecondCounterHiRes(); lastLockEvalMs = sessionStartMs;
-              for (auto* l : {&noteLabel,&chordLabel,&stateLabel,&keyLabel,&tempoLabel,&instrumentsLabel,&speakerHintLabel,&rttLabel,&latencyLabel,&micSensitivityLabel,&styleTitleLabel}) addAndMakeVisible(*l);
-              noteLabel.setText("Note: -", juce::dontSendNotification); chordLabel.setText("Chord: -", juce::dontSendNotification);
-              stateLabel.setText("Status: Idle", juce::dontSendNotification); keyLabel.setText("Key: C", juce::dontSendNotification);
-              tempoLabel.setText("Tempo: 120 BPM", juce::dontSendNotification); instrumentsLabel.setText("Mixer", juce::dontSendNotification);
-              speakerHintLabel.setText("Use headphones or speaker mode", juce::dontSendNotification); rttLabel.setText("RTT: - ms", juce::dontSendNotification);
-              latencyLabel.setText("Latency: 0 ms", juce::dontSendNotification); micSensitivityLabel.setText("Mic Gate", juce::dontSendNotification);
-              styleTitleLabel.setText("Style", juce::dontSendNotification);
-              for (auto* b : {&startButton,&settingsButton,&vampButton,&dropButton,&chorusButton,&fillButton}) addAndMakeVisible(*b);
-              addAndMakeVisible(speakerModeToggle); addAndMakeVisible(followTempoToggle); addAndMakeVisible(styleComboBox);
-              addAndMakeVisible(tempoSlider); addAndMakeVisible(micSensitivitySlider); addAndMakeVisible(micLevelMeter);
-              styleComboBox.addItemList({"Auto Groove","Gospel","Contemporary Worship","Traditional Worship","Afro-Gospel","Reggae","Ballad","Pop","Rock","Slow Worship"}, 1);
-              styleComboBox.setSelectedId(3, juce::dontSendNotification);
-              tempoSlider.setRange(40.0, 240.0, 1.0); tempoSlider.setValue(120.0, juce::dontSendNotification);
-              tempoSlider.onValueChange = [this]() { scheduler.setTempo(tempoSlider.getValue()); tempoLabel.setText("Tempo: " + juce::String((int)tempoSlider.getValue()) + " BPM", juce::dontSendNotification); };
-              micSensitivitySlider.setRange(0.002, 0.15, 0.001); micSensitivitySlider.setValue(0.012, juce::dontSendNotification);
-              micSensitivitySlider.onValueChange = [this]() { if (detector) detector->setVoicedThreshold((float)micSensitivitySlider.getValue()); };
-              followTempoToggle.onClick = [this]() { scheduler.setFollowServerTempo(followTempoToggle.getToggleState()); };
-              startButton.onClick = [this]() { audioSessionActive.load() ? stopAudio() : startAudio(); };
-              settingsButton.onClick = [this]() { showAudioSettings(); };
-              vampButton.onClick = [this]() { dispatchCue(LiveCue::Vamp, "vamp"); };
-              dropButton.onClick = [this]() { dispatchCue(LiveCue::Drop, "drop"); };
-              chorusButton.onClick = [this]() { dispatchCue(LiveCue::Chorus, "chorus"); };
-              fillButton.onClick = [this]() { dispatchCue(LiveCue::FillNow, "fill"); };
-              for (int ch = 0; ch < 16; ++ch) {
-                  auto* s = new juce::Slider(juce::Slider::LinearVertical, juce::Slider::NoTextBox);
-                  s->setRange(0.0, 1.0, 0.01); s->setValue(0.8, juce::dontSendNotification);
-                  s->onValueChange = [this, ch, s]() { scheduler.queueSliderChange(ch, (float)s->getValue()); };
-                  channelSliders.add(s); addAndMakeVisible(s);
-                  auto* l = new juce::Label(); l->setText("Ch" + juce::String(ch + 1), juce::dontSendNotification);
-                  l->setJustificationType(juce::Justification::centred); channelLabels.add(l); addAndMakeVisible(l);
-              }
-              sessionController.configure(parseEngineMode(AppConfig::engineMode()), AppConfig::serverUrl(), sessionId, AppConfig::byoMrt3Url());
-              arranger = std::make_unique<Arranger>();
-              localFallbackAdapter = std::make_unique<LocalFallbackAdapter>(bandEngine, scheduler, synth, styleComboBox, currentEnergy, currentLiveMidi, currentSinging);
-              sessionController.startSession(arranger.get(), localFallbackAdapter.get());
-              setSize(360, 720); startTimerHz(30);
-          }
-
-          MainComponent::~MainComponent() { stopTimer(); stopAudio(); sessionController.settleSession(); if (arranger) arranger->stop(); }
-          void MainComponent::paint(juce::Graphics& g) { g.fillAll(juce::Colour(0xff14161a)); }
-          void MainComponent::resized() {
-              auto area = getLocalBounds().reduced(8);
-              auto r1 = area.removeFromTop(36); startButton.setBounds(r1.removeFromLeft(80).reduced(2)); settingsButton.setBounds(r1.removeFromLeft(76).reduced(2)); speakerModeToggle.setBounds(r1.reduced(2));
-              auto r2 = area.removeFromTop(34); int cw = std::max(56, area.getWidth() / 4);
-              vampButton.setBounds(r2.removeFromLeft(cw).reduced(2)); dropButton.setBounds(r2.removeFromLeft(cw).reduced(2)); chorusButton.setBounds(r2.removeFromLeft(cw).reduced(2)); fillButton.setBounds(r2.reduced(2));
-              auto r3 = area.removeFromTop(34); followTempoToggle.setBounds(r3.removeFromLeft(160).reduced(2)); styleTitleLabel.setBounds(r3.removeFromLeft(44).reduced(2)); styleComboBox.setBounds(r3.reduced(2));
-              noteLabel.setBounds(area.removeFromTop(22)); chordLabel.setBounds(area.removeFromTop(22)); keyLabel.setBounds(area.removeFromTop(22));
-              tempoLabel.setBounds(area.removeFromTop(22)); rttLabel.setBounds(area.removeFromTop(22)); latencyLabel.setBounds(area.removeFromTop(22));
-              micLevelMeter.setBounds(area.removeFromTop(24).reduced(2)); micSensitivitySlider.setBounds(area.removeFromTop(26).reduced(2)); tempoSlider.setBounds(area.removeFromTop(26).reduced(2));
-              stateLabel.setBounds(area.removeFromTop(22)); speakerHintLabel.setBounds(area.removeFromTop(20)); instrumentsLabel.setBounds(area.removeFromTop(20));
-              int cols = 4, rows = 4, colW = std::max(44, area.getWidth() / cols), rowH = std::max(72, area.getHeight() / rows);
-              for (int i = 0; i < channelSliders.size(); ++i) {
-                  auto cell = juce::Rectangle<int>(area.getX() + (i % cols) * colW, area.getY() + (i / cols) * rowH, colW, rowH).reduced(3);
-                  channelLabels[i]->setBounds(cell.removeFromBottom(18)); channelSliders[i]->setBounds(cell);
-              }
-          }
-          void MainComponent::dispatchCue(LiveCue cue, const juce::String& cueName) { scheduler.triggerLiveCue(cue); sendState(false, (float)micLevelNormalized, currentLiveMidi.load(), currentSinging.load(), cueName); }
-          void MainComponent::triggerShadowMidiPlanCheck(double tempoBpm, int bars, int seed) {
-              if (midiPlanProbeInFlight.exchange(true)) return;
-              const auto url = AppConfig::midiPlanUrl();
-              juce::Component::SafePointer<MainComponent> self(this);
-              juce::Thread::launch([self, url, tempoBpm, bars, seed]() {
-                  const auto res = fetchAndValidateMidiPlan(url, tempoBpm, bars, seed, 32, 15000);
-                  juce::MessageManager::callAsync([self, res]() {
-                      if (!self) return;
-                      self->midiPlanProbeInFlight.store(false);
-                      if (res.httpOk && res.report.ok)
-                          DBG("midi-h9mw shadow ok: events=" + juce::String((int) res.report.events.size()) + " warnings=" + juce::String(res.report.warnings.size()));
-                      else
-                          DBG("midi-h9mw shadow warn: status=" + juce::String(res.httpStatus) + " " + res.report.warnings.joinIntoString(" | "));
-                  });
-              });
-          }
-          void MainComponent::audioDeviceIOCallbackWithContext(const float* const* in, int numIn, float* const* out, int numOut, int numSamples, const juce::AudioIODeviceCallbackContext&) {
-              if (numSamples <= 0) return; float sum = 0.0f;
-              if (in && numIn > 0 && in[0]) {
-                  for (int i = 0; i < numSamples; ++i) sum += in[0][i] * in[0][i];
-                  int s1 = 0, n1 = 0, s2 = 0, n2 = 0; rawAudioFifo.prepareToWrite(numSamples, s1, n1, s2, n2);
-                  if (n1 > 0) std::copy_n(in[0], n1, rawAudioRing.data() + s1); if (n2 > 0) std::copy_n(in[0] + n1, n2, rawAudioRing.data() + s2);
-                  if (n1 + n2 > 0) rawAudioFifo.finishedWrite(n1 + n2); if (detector) detector->feed(in[0], numSamples);
-              }
-              currentEnergy.store(std::sqrt(sum / (float)numSamples)); PitchDetector::Frame f = detector ? detector->latestFrame() : PitchDetector::Frame{};
-              currentFreq.store(f.frequency); currentLiveMidi.store(f.voiced ? f.midi : -1); currentSinging.store(f.voiced && f.midi >= 0);
-              noteTracker.processBlockFrames(f, scheduler.getBeatPosition(), scheduler.getCurrentBar(), numSamples, currentSampleRate.load());
-              if (out && numOut >= 2 && out[0] && out[1]) scheduler.processBlockStereo(out[0], out[1], numSamples, synth);
-          }
-          void MainComponent::audioDeviceAboutToStart(juce::AudioIODevice* d) {
-              double sr = d ? d->getCurrentSampleRate() : 44100.0; int bs = d ? d->getCurrentBufferSizeSamples() : 512;
-              currentSampleRate.store(sr); measuredOutputDelayMs.store((float)((bs * 1000.0) / std::max(1.0, sr)));
-              synth.initialize(sr); synth.prepareLimiterForBlock(bs); scheduler.setSampleRate(sr);
-              detector = std::make_unique<PitchDetector>(); detector->prepare(sr); detector->setVoicedThreshold((float)micSensitivitySlider.getValue());
-              noteTracker.resetAudioClock();
-          }
-          void MainComponent::audioDeviceStopped() { scheduler.stop(); synth.allNotesOff(); }
-          void MainComponent::timerCallback() {
-              double nowMs = juce::Time::getMillisecondCounterHiRes(); double dtSec = juce::jlimit(0.0, 0.5, (nowMs - lastLockEvalMs) / 1000.0);
-              lastLockEvalMs = nowMs; micLevelNormalized = juce::jlimit(0.0, 1.0, (double)currentEnergy.load() * 6.0);
-              int curBar = scheduler.getCurrentBar();
-              bool srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 8000.0);
-              if (currentSinging.load()) {
-                  voicedListenSec += dtSec; double estTempo = tempoEstimator.estimate().bpm;
-                  if (!grooveLockedLocal && voicedListenSec >= 2.5) {
-                      grooveLockedLocal = true; lockedTempoBpm = estTempo;
-                      if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, 7); }
-                  } else if (grooveLockedLocal && std::abs(estTempo - lockedTempoBpm) >= 7.0) {
-                      lockedTempoBpm = estTempo;
-                      if (!srvOwns) scheduler.triggerLiveCue(LiveCue::FillNow);
-                      if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, 7); }
-                  }
-              }
-              if (arranger && arranger->consumeJustOpened()) {
-                  reconnectBackoffMs = 3500.0; consecutiveWsFailures = 0;
-                  juce::DynamicObject::Ptr startMsg = new juce::DynamicObject();
-                  startMsg->setProperty("action", "start_stream"); startMsg->setProperty("session_id", sessionId);
-                  startMsg->setProperty("engine_mode", AppConfig::engineMode()); startMsg->setProperty("worker_url", AppConfig::byoMrt3Url());
-                  arranger->sendStateJson(juce::JSON::toString(juce::var(startMsg.get()), false));
-              }
-              if (arranger && arranger->getConnectionState() == Arranger::ConnectionState::Disconnected) {
-                  sessionController.handleNetworkDrop(); juce::String st = arranger->getStatusDetail();
-                  double effectiveDelay = st.startsWith("closed (1000") ? std::max(reconnectBackoffMs, 6000.0) : reconnectBackoffMs;
-                  if ((nowMs - lastReconnectAttemptMs) >= effectiveDelay) {
-                      lastReconnectAttemptMs = nowMs; ++consecutiveWsFailures;
-                      reconnectBackoffMs = juce::jmin(30000.0, 4000.0 * std::pow(2.0, (double)juce::jmin(consecutiveWsFailures - 1, 3)));
-                      arranger->start();
-                  }
-              }
-              if (arranger && arranger->isConnected() && (nowMs - lastHeartbeatMs) >= 10000.0) {
-                  lastHeartbeatMs = nowMs; juce::DynamicObject::Ptr hb = new juce::DynamicObject();
-                  hb->setProperty("action", "heartbeat"); hb->setProperty("session_id", sessionId);
-                  arranger->sendStateJson(juce::JSON::toString(juce::var(hb.get()), false));
-              }
-              if (sendRawAudioOverWs && arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && (nowMs - lastAudioSendMs) >= 250.0) {
-                  lastAudioSendMs = nowMs; int ready = rawAudioFifo.getNumReady();
-                  if (ready > 0) {
-                      const int maxSamplesPerFrame = 4096; int toRead = std::min(ready, maxSamplesPerFrame);
-                      int s1 = 0, n1 = 0, s2 = 0, n2 = 0; rawAudioFifo.prepareToRead(toRead, s1, n1, s2, n2); int tot = n1 + n2;
-                      if ((int)pcmScratch.size() < tot) pcmScratch.resize((size_t)tot);
-                      for (int i = 0; i < n1; ++i) pcmScratch[(size_t)i] = (int16_t)std::lrint(juce::jlimit(-1.0f, 1.0f, rawAudioRing[(size_t)(s1 + i)]) * 32767.0f);
-                      for (int i = 0; i < n2; ++i) pcmScratch[(size_t)(n1 + i)] = (int16_t)std::lrint(juce::jlimit(-1.0f, 1.0f, rawAudioRing[(size_t)(s2 + i)]) * 32767.0f);
-                      rawAudioFifo.finishedRead(tot);
-                      int leftover = rawAudioFifo.getNumReady();
-                      if (leftover > maxSamplesPerFrame * 2) { int drop = leftover - maxSamplesPerFrame; int d1 = 0, dn1 = 0, d2 = 0, dn2 = 0; rawAudioFifo.prepareToRead(drop, d1, dn1, d2, dn2); rawAudioFifo.finishedRead(dn1 + dn2); }
-                      AudioChunkHeaderMeta meta; meta.sessionId = sessionId; meta.seq = ++audioSeq; meta.bar = scheduler.getCurrentBar(); meta.sampleRate = (int)currentSampleRate.load();
-                      arranger->sendAudioChunk(meta, pcmScratch.data(), tot);
-                  }
-              }
-              if (arranger) {
-                  sessionController.setRemainingSeconds(arranger->getRemainingSeconds());
-                  for (auto& p : arranger->drainPlans()) {
-                      if (!p) continue;
-                      if (p->chord.isNotEmpty()) serverChordText = p->chord;
-                      if (p->section.isNotEmpty()) serverSectionText = p->section;
-                      if (p->grooveLocked) { grooveLockedLocal = true; if (p->hasLockedTempo && p->lockedTempo > 0.0) lockedTempoBpm = p->lockedTempo; }
-                      scheduler.setServerPlanFresh(p->bar, nowMs);
-                      RawPlan raw; raw.bar = p->bar; raw.tempo = p->tempo;
-                      std::strncpy(raw.section, p->section.toRawUTF8(), sizeof(raw.section) - 1); std::strncpy(raw.chord, p->chord.toRawUTF8(), sizeof(raw.chord) - 1);
-                      raw.numEvents = std::min((int)p->events.size(), kMaxEventsPerBar);
-                      for (int i = 0; i < raw.numEvents; ++i) raw.events[i] = { p->events[(size_t)i].bar, p->events[(size_t)i].beat, p->events[(size_t)i].channel, p->events[(size_t)i].midi, p->events[(size_t)i].velocity, p->events[(size_t)i].duration, p->events[(size_t)i].eventSig };
-                      for (int ch = 0; ch < 16; ++ch) raw.mixer[ch] = p->mixer[(size_t)ch];
-                      scheduler.queuePlan(raw);
-                  }
-              }
-              for (auto& n : noteTracker.drainEvents()) { chordInference.addNote(n.midi); keyEstimator.addNoteDuration(n.midi, n.durationBeats); tempoEstimator.addOnset(n.onsetTimeSec); pendingNotesForSend.push_back(n); }
-              bool phraseEnd = noteTracker.drainPhraseEnd();
-              noteLabel.setText("Note: " + PitchDetector::freqToNote(currentFreq.load()), juce::dontSendNotification);
-              chordLabel.setText("Chord: " + (serverChordText.isNotEmpty() ? serverChordText : chordInference.getChord()), juce::dontSendNotification);
-              auto kr = keyEstimator.estimate();
-              keyLabel.setText("Key: " + juce::String(GM_KEYS[kr.tonic]) + (kr.isMinor ? "m" : ""), juce::dontSendNotification);
-              srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 8000.0);
-              if (audioSessionActive.load() && !srvOwns && curBar != lastScheduledLocalBar) {
-                  lastScheduledLocalBar = curBar;
-                  SingerContext ctx{ scheduler.getTempo(), kr.tonic, kr.isMinor, chordInference.getChord(), SongSection::Verse, (float)micLevelNormalized, currentSinging.load(), currentLiveMidi.load(), phraseEnd, 0.5f, true };
-                  scheduler.queuePlan(bandEngine.generateBarPlan(curBar + 1, BandEngine::parseStyle(styleComboBox.getText()), ctx));
-              }
-              auto snap = scheduler.getInstrumentSnapshot();
-              for (int ch = 0; ch < 16; ++ch) if (snap.ch[ch].present && snap.ch[ch].preset >= 0) channelLabels[ch]->setText(juce::String(ch + 1) + ":" + GM_NAMES[juce::jlimit(0, 127, snap.ch[ch].preset)], juce::dontSendNotification);
-              if (arranger) {
-                  bool lockedNow = grooveLockedLocal || arranger->isGrooveLocked();
-                  const char* sfTag = synth.isSoundFontLoaded() ? "SF:OK" : "SF:FAIL";
-                  stateLabel.setText("Status: " + arranger->getStatusDetail() + " | " + sfTag + " | " + (srvOwns ? "SRV" : "LOC") + " | " + (lockedNow ? "LOCK" : "LISTEN") + " Bar " + juce::String(curBar), juce::dontSendNotification);
-                  float rtt = arranger->getRttMs();
-                  rttLabel.setText(rtt >= 0.0f ? "RTT: " + juce::String((int)rtt) + " ms" : "RTT: - ms", juce::dontSendNotification);
-              }
-              latencyLabel.setText("Latency: " + juce::String((int)measuredOutputDelayMs.load()) + " ms", juce::dontSendNotification);
-              if ((phraseEnd || !pendingNotesForSend.empty() || audioSessionActive.load()) && (nowMs - lastSendMs) >= 350.0) { sendState(phraseEnd, (float)micLevelNormalized, currentLiveMidi.load(), currentSinging.load()); lastSendMs = nowMs; }
-          }
-          void MainComponent::startAudio() {
-              if (audioSessionActive.load()) return;
-              if (!juce::RuntimePermissions::isGranted(juce::RuntimePermissions::recordAudio)) {
-                  juce::Component::SafePointer<MainComponent> self(this);
-                  juce::RuntimePermissions::request(juce::RuntimePermissions::recordAudio, [self](bool ok) { if (self) self->launchAudioSession(ok); });
-                  return;
-              }
-              launchAudioSession(true);
-          }
-          void MainComponent::launchAudioSession(bool enableMic) {
-              auto err = deviceManager.initialise(enableMic ? 1 : 0, 2, nullptr, true);
-              if (err.isNotEmpty() && enableMic) { err = deviceManager.initialise(0, 2, nullptr, true); enableMic = false; }
-              if (err.isNotEmpty()) { stateLabel.setText("Audio err: " + err, juce::dontSendNotification); return; }
-              deviceManager.addAudioCallback(this); audioSessionActive.store(true); startButton.setButtonText("Stop"); scheduler.start();
-          }
-          void MainComponent::stopAudio() {
-              if (!audioSessionActive.load()) return;
-              deviceManager.removeAudioCallback(this); deviceManager.closeAudioDevice();
-              audioSessionActive.store(false); startButton.setButtonText("Start"); scheduler.stop(); synth.allNotesOff();
-              voicedListenSec = 0.0; grooveLockedLocal = false; lockedTempoBpm = 0.0;
-              if (arranger && arranger->isConnected()) {
-                  juce::DynamicObject::Ptr settle = new juce::DynamicObject();
-                  settle->setProperty("action", "settle"); settle->setProperty("session_id", sessionId);
-                  arranger->sendStateJson(juce::JSON::toString(juce::var(settle.get()), false));
-              }
-          }
-          void MainComponent::showAudioSettings() {
-              auto* sel = new juce::AudioDeviceSelectorComponent(deviceManager, 1, 2, 1, 2, false, false, true, false);
-              sel->setSize(500, 400); juce::DialogWindow::LaunchOptions opts; opts.content.setNonOwned(sel); opts.dialogTitle = "Audio Settings"; opts.componentToCentreAround = this; opts.launchAsync();
-          }
-          void MainComponent::sendState(bool phraseEnd, float energyNorm, int liveMidiNow, bool singingNow, const juce::String& cueName) {
-              if (!arranger || !arranger->isConnected()) return;
-              juce::DynamicObject::Ptr root = new juce::DynamicObject();
-              root->setProperty("session_id", sessionId); root->setProperty("bar", scheduler.getCurrentBar()); root->setProperty("beat", scheduler.getBeatPosition());
-              root->setProperty("tempo", scheduler.getTempo()); root->setProperty("energy", (double)energyNorm); root->setProperty("singing", singingNow);
-              root->setProperty("liveMidi", liveMidiNow); root->setProperty("chord", chordInference.getChord()); root->setProperty("style", styleComboBox.getText());
-              root->setProperty("phraseEnd", phraseEnd);
-              if (cueName.isNotEmpty()) { root->setProperty("cue", cueName); root->setProperty("type", "cue"); }
-              pendingNotesForSend.clear(); arranger->sendStateJson(juce::JSON::toString(juce::var(root.get()), false));
-          }
-          EOF
-
           cat > AFRINODE_FULL_BAND_BASELINE.md <<'EOF'
           # AFRINODE AI Live Band — Baseline Audit
           - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth, LiveBandSessionController, MidiPlanClient, BandFrameTempoHelper.
@@ -1526,110 +1648,6 @@ jobs:
               std::atomic<SessionState> state { SessionState::Idle }; std::atomic<bool> usingFallback { true }; std::atomic<int> remainingSeconds { 3600 };
               int backoffSeconds = 1; int retryCountdown = 0;
           };
-          EOF
-
-          cat > android_bridge/java/com/ailive/band/OkHttpWsBridge.kt <<'EOF'
-          package com.ailive.band
-
-          import android.content.Context
-          import android.os.SystemClock
-          import android.util.Log
-          import okhttp3.OkHttpClient
-          import okhttp3.Request
-          import okhttp3.Response
-          import okhttp3.WebSocket
-          import okhttp3.WebSocketListener
-          import okio.ByteString.Companion.toByteString
-          import java.util.concurrent.TimeUnit
-          import java.util.concurrent.atomic.AtomicBoolean
-          import java.util.concurrent.atomic.AtomicLong
-
-          object OkHttpWsBridge {
-              private const val TAG = "AiLiveWsBridge"
-              private val running = AtomicBoolean(false)
-              private val closingGuard = AtomicBoolean(false)
-              private val lastSendMs = AtomicLong(0L)
-              @Volatile private var appClassLoader: ClassLoader? = null
-              @Volatile private var socket: WebSocket? = null
-              private val client: OkHttpClient by lazy {
-                  OkHttpClient.Builder().connectTimeout(25, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS).pingInterval(15, TimeUnit.SECONDS).retryOnConnectionFailure(true).build()
-              }
-              private fun normalizeWssUrl(rawUrl: String): String {
-                  var u = rawUrl.trim()
-                  if (u.startsWith("https://", ignoreCase = true)) u = "wss://" + u.substring(8)
-                  else if (u.startsWith("http://", ignoreCase = true)) u = "ws://" + u.substring(7)
-                  if (!u.contains("engine_mode=")) u += (if (u.contains("?")) "&" else "?") + "engine_mode=local_fallback"
-                  return u
-              }
-              private fun sanitizeCloseCode(code: Int): Int = when {
-                  code < 1000 -> 1000
-                  code == 1004 || code == 1005 || code == 1006 || code == 1015 -> 1000
-                  code in 1012..1014 -> 1001
-                  else -> code
-              }
-              private fun rootCause(t: Throwable): Throwable {
-                  var cur = t; var depth = 0
-                  while (cur.cause != null && cur.cause !== cur && depth < 8) { cur = cur.cause!!; depth++ }
-                  return cur
-              }
-              @JvmStatic fun isReady(): Boolean = true
-              @JvmStatic @JvmOverloads fun initBridge(context: Context? = null) {
-                  try {
-                      val cl = context?.applicationContext?.classLoader ?: OkHttpWsBridge::class.java.classLoader
-                      appClassLoader = cl; System.loadLibrary("juce_jni")
-                      if (cl != null) nativeSetClassLoader(cl)
-                      nativeInitBridge()
-                  } catch (t: Throwable) { Log.e(TAG, "initBridge failed", t) }
-              }
-              @JvmStatic fun connect(url: String) {
-                  disconnect(useCancel = true); closingGuard.set(false); running.set(true)
-                  val req = Request.Builder().url(normalizeWssUrl(url)).build()
-                  socket = client.newWebSocket(req, object : WebSocketListener() {
-                      override fun onOpen(webSocket: WebSocket, response: Response) {
-                          if (webSocket !== socket) return; closingGuard.set(false); lastSendMs.set(SystemClock.elapsedRealtime()); nativeOnWsOpen()
-                      }
-                      override fun onMessage(webSocket: WebSocket, text: String) {
-                          if (webSocket !== socket) return; val now = SystemClock.elapsedRealtime(); val sent = lastSendMs.get()
-                          val rtt = if (sent > 0L) (now - sent).coerceAtMost(9999L).toInt() else -1; nativeOnWsMessage(text, rtt)
-                      }
-                      override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                          val safeCode = sanitizeCloseCode(code); val safeReason = reason.take(120).ifBlank { "closing" }
-                          if (closingGuard.compareAndSet(false, true)) { try { webSocket.close(safeCode, safeReason) } catch (_: IllegalArgumentException) { webSocket.cancel() } }
-                      }
-                      override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                          closingGuard.set(true); running.set(false); if (socket === webSocket) socket = null
-                          nativeOnWsClosed(sanitizeCloseCode(code), reason.ifBlank { "closed" })
-                      }
-                      override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                          closingGuard.set(true); running.set(false); if (socket === webSocket) socket = null
-                          val httpCode = response?.code ?: 0; val cause = rootCause(t)
-                          val msg = cause.message ?: t.message ?: response?.message ?: "wss connection failed"
-                          val detail = if (httpCode > 0) "HTTP $httpCode ${cause.javaClass.simpleName}: $msg" else "${cause.javaClass.simpleName}: $msg"
-                          Log.e(TAG, "onFailure $detail", t); nativeOnWsError(detail)
-                      }
-                  })
-              }
-              @JvmStatic fun sendText(text: String): Boolean {
-                  val ws = socket ?: return false; if (!running.get() || closingGuard.get()) return false
-                  lastSendMs.set(SystemClock.elapsedRealtime()); return ws.send(text)
-              }
-              @JvmStatic fun sendBinary(bytes: ByteArray): Boolean {
-                  val ws = socket ?: return false; if (!running.get() || closingGuard.get()) return false
-                  return ws.send(bytes.toByteString())
-              }
-              @JvmStatic @JvmOverloads fun disconnect(useCancel: Boolean = false) {
-                  val ws = socket ?: return; socket = null; running.set(false)
-                  if (!closingGuard.compareAndSet(false, true)) return
-                  if (useCancel) { ws.cancel(); return }
-                  try { ws.close(1000, "client_disconnect") } catch (_: IllegalArgumentException) { ws.cancel() }
-              }
-              @JvmStatic external fun nativeSetClassLoader(classLoader: ClassLoader)
-              @JvmStatic external fun nativeInitBridge()
-              @JvmStatic external fun nativeOnWsOpen()
-              @JvmStatic external fun nativeOnWsMessage(jsonText: String, rttMs: Int)
-              @JvmStatic external fun nativeOnWsClosed(code: Int, reason: String)
-              @JvmStatic external fun nativeOnWsError(reason: String)
-          }
           EOF
 
           cat > android_bridge/cpp/AndroidWsBridge.h <<'EOF'
