@@ -12,6 +12,11 @@ on:
         required: false
         default: "wss://ai-live-d5us.onrender.com/ws/session"
         type: string
+      midi_plan_url:
+        description: "Optional isolated MIDI /plan endpoint embedded at build time"
+        required: false
+        default: "https://midi-h9mw.onrender.com/plan"
+        type: string
       access_token:
         description: "Default access token embedded at build time"
         required: false
@@ -37,6 +42,7 @@ env:
   JUCE_TAG: 8.0.4
   KOTLIN_VERSION: 1.9.24
   AFRINODE_SERVER_URL: wss://ai-live-d5us.onrender.com/ws/session
+  AFRINODE_MIDI_PLAN_URL: https://midi-h9mw.onrender.com/plan
   AFRINODE_ACCESS_TOKEN: ai-live-band-2024
   AFRINODE_SEND_RAW_AUDIO: "true"
   AFRINODE_ENGINE_MODE: local_fallback
@@ -69,6 +75,10 @@ jobs:
             echo "::warning::Render /health did not return 200 within probe window (may still be cold-starting or sleeping)."
           fi
 
+          MIDI_HEALTH_URL="${AFRINODE_MIDI_PLAN_URL%/plan}/health"
+          echo "Checking isolated MIDI health: $MIDI_HEALTH_URL"
+          curl -fsS -m 20 "$MIDI_HEALTH_URL" || echo "::warning::midi-h9mw /health probe skipped/sleeping."
+
   prepare-sources:
     runs-on: ubuntu-latest
     outputs:
@@ -91,12 +101,16 @@ jobs:
         run: |
           set -euo pipefail
           URL="${{ inputs.server_url }}"
+          MIDI_URL="${{ inputs.midi_plan_url }}"
           TOK="${{ inputs.access_token }}"
           RAW_AUDIO="${{ inputs.send_raw_audio }}"
           MODE="${{ inputs.engine_mode }}"
           BYO_URL="${{ inputs.byo_mrt3_url }}"
           if [ -n "$URL" ]; then
             echo "AFRINODE_SERVER_URL=$URL" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$MIDI_URL" ]; then
+            echo "AFRINODE_MIDI_PLAN_URL=$MIDI_URL" >> "$GITHUB_ENV"
           fi
           if [ -n "$TOK" ]; then
             echo "AFRINODE_ACCESS_TOKEN=$TOK" >> "$GITHUB_ENV"
@@ -694,6 +708,14 @@ jobs:
                   juce::String stored = load().getValue("serverUrl_v2", "").trim(); if (stored.isNotEmpty()) return stored;
                   return juce::String("wss://ai-live-d5us.onrender.com/ws/session");
               }
+              static juce::String midiPlanUrl() {
+                  if (const char* envUrl = std::getenv("AFRINODE_MIDI_PLAN_URL")) { juce::String u = juce::String::fromUTF8(envUrl).trim(); if (u.isNotEmpty()) return u; }
+                 #ifdef AFRINODE_DEFAULT_MIDI_PLAN_URL
+                  juce::String defUrl = juce::String(AFRINODE_DEFAULT_MIDI_PLAN_URL).trim(); if (defUrl.isNotEmpty()) return defUrl;
+                 #endif
+                  juce::String stored = load().getValue("midiPlanUrl_v1", "").trim(); if (stored.isNotEmpty()) return stored;
+                  return juce::String("https://midi-h9mw.onrender.com/plan");
+              }
               static juce::String accessToken() {
                   if (const char* envTok = std::getenv("AFRINODE_ACCESS_TOKEN")) { juce::String t = juce::String::fromUTF8(envTok).trim(); if (t.isNotEmpty()) return t; }
                  #ifdef AFRINODE_BUILD_TOKEN
@@ -739,6 +761,179 @@ jobs:
           };
           EOF
 
+          cat > Source/MidiPlanClient.h <<'EOF'
+          #pragma once
+          #include <JuceHeader.h>
+          #include <vector>
+
+          struct MidiPlanEvent
+          {
+              int pitch = 60;
+              int velocity = 80;
+              double timing = 0.0;
+              double duration = 0.25;
+              int channel = 0;
+              int rawChannel = 0;
+              int program = 0;
+              int tokenId = -1;
+          };
+
+          struct MidiPlanValidationReport
+          {
+              bool ok = false;
+              bool brainLoaded = false;
+              juce::String decodeStatus;
+              double serverElapsedMs = -1.0;
+              int mixerDrumsChannel = 9;
+              juce::Array<int> mixerChannels;
+              juce::StringArray warnings;
+              std::vector<MidiPlanEvent> events;
+          };
+
+          struct MidiPlanFetchResult
+          {
+              bool httpOk = false;
+              int httpStatus = 0;
+              juce::String rawBody;
+              MidiPlanValidationReport report;
+          };
+
+          MidiPlanValidationReport validateAndNormalizeMidiPlanJson (const juce::String& jsonText);
+          MidiPlanFetchResult fetchAndValidateMidiPlan (const juce::String& endpointUrl,
+                                                      double tempoBpm = 120.0,
+                                                      int bars = 2,
+                                                      int seed = 7,
+                                                      int maxTokens = 32,
+                                                      int timeoutMs = 15000);
+          EOF
+
+          cat > Source/MidiPlanClient.cpp <<'EOF'
+          #include "MidiPlanClient.h"
+          #include <algorithm>
+          #include <cmath>
+
+          MidiPlanValidationReport validateAndNormalizeMidiPlanJson (const juce::String& jsonText)
+          {
+              MidiPlanValidationReport report;
+              auto parsed = juce::JSON::parse (jsonText);
+              auto* root = parsed.getDynamicObject();
+              if (root == nullptr)
+              {
+                  report.warnings.add ("midi-h9mw: root JSON is not an object.");
+                  return report;
+              }
+
+              report.decodeStatus = root->getProperty ("decode_status").toString();
+              report.brainLoaded  = (bool) root->getProperty ("brain_loaded");
+              if (root->hasProperty ("elapsed_ms"))
+                  report.serverElapsedMs = (double) root->getProperty ("elapsed_ms");
+              else
+                  report.warnings.add ("midi-h9mw: missing elapsed_ms.");
+
+              if (report.decodeStatus != "ok" || ! report.brainLoaded)
+                  report.warnings.add ("midi-h9mw: status=" + report.decodeStatus);
+
+              if (auto* mixer = root->getProperty ("mixer").getDynamicObject())
+              {
+                  report.mixerDrumsChannel = (int) mixer->getProperty ("gm_drums_channel");
+                  if (auto* channels = mixer->getProperty ("channels").getArray())
+                  {
+                      for (const auto& chVar : *channels)
+                          if (auto* chObj = chVar.getDynamicObject())
+                              report.mixerChannels.addIfNotAlreadyThere ((int) chObj->getProperty ("channel"));
+                  }
+              }
+              else
+              {
+                  report.warnings.add ("midi-h9mw: missing top-level mixer object.");
+              }
+
+              if (auto* events = root->getProperty ("events").getArray())
+              {
+                  report.events.reserve ((size_t) events->size());
+                  for (int i = 0; i < events->size(); ++i)
+                  {
+                      auto* evObj = events->getReference (i).getDynamicObject();
+                      if (evObj == nullptr) continue;
+
+                      MidiPlanEvent ev;
+                      ev.pitch      = juce::jlimit (21, 108, (int) evObj->getProperty ("pitch"));
+                      ev.velocity   = juce::jlimit (1, 127, (int) evObj->getProperty ("velocity"));
+                      ev.timing     = std::max (0.0, (double) evObj->getProperty ("timing"));
+                      ev.duration   = std::max (0.02, (double) evObj->getProperty ("duration"));
+                      ev.rawChannel = (int) evObj->getProperty ("channel");
+                      ev.program    = juce::jlimit (0, 127, (int) evObj->getProperty ("program"));
+                      ev.tokenId    = (int) evObj->getProperty ("token_id");
+
+                      int mappedChannel = juce::jlimit (0, 15, ev.rawChannel);
+                      if (! report.mixerChannels.isEmpty() && ! report.mixerChannels.contains (mappedChannel))
+                      {
+                          report.warnings.add ("midi-h9mw: event " + juce::String (i)
+                                               + " channel " + juce::String (mappedChannel)
+                                               + " not in mixer.channels; clamped to 0.");
+                          mappedChannel = 0;
+                      }
+                      ev.channel = mappedChannel;
+                      report.events.push_back (ev);
+                  }
+              }
+              else
+              {
+                  report.warnings.add ("midi-h9mw: missing events array.");
+              }
+
+              report.ok = (! report.events.empty() && report.brainLoaded && report.decodeStatus == "ok");
+              return report;
+          }
+
+          MidiPlanFetchResult fetchAndValidateMidiPlan (const juce::String& endpointUrl,
+                                                      double tempoBpm,
+                                                      int bars,
+                                                      int seed,
+                                                      int maxTokens,
+                                                      int timeoutMs)
+          {
+              MidiPlanFetchResult result;
+              const auto trimmedUrl = endpointUrl.trim();
+              if (trimmedUrl.isEmpty())
+              {
+                  result.report.warnings.add ("midi-h9mw: endpoint URL empty.");
+                  return result;
+              }
+
+              juce::DynamicObject::Ptr reqObj = new juce::DynamicObject();
+              reqObj->setProperty ("tempo_bpm", tempoBpm);
+              reqObj->setProperty ("bars", bars);
+              reqObj->setProperty ("seed", seed);
+              reqObj->setProperty ("max_tokens", maxTokens);
+
+              const auto payloadJson = juce::JSON::toString (juce::var (reqObj.get()), false);
+              const juce::URL postUrl = juce::URL (trimmedUrl).withPOSTData (payloadJson);
+
+              int statusCode = 0;
+              auto options = juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inAddress)
+                                   .withExtraHeaders ("Content-Type: application/json\r\n")
+                                   .withConnectionTimeoutMs (timeoutMs)
+                                   .withHttpRequestCmd ("POST")
+                                   .withStatusCode (&statusCode);
+
+              if (auto stream = postUrl.createInputStream (options))
+              {
+                  result.rawBody = stream->readEntireStreamAsString();
+                  result.httpStatus = statusCode;
+                  result.httpOk = (statusCode >= 200 && statusCode < 300 && result.rawBody.isNotEmpty());
+                  if (result.httpOk)
+                      result.report = validateAndNormalizeMidiPlanJson (result.rawBody);
+              }
+              else
+              {
+                  result.httpStatus = statusCode;
+              }
+
+              return result;
+          }
+          EOF
+
           cat > Source/MainComponent.h <<'EOF'
           #pragma once
           #include <JuceHeader.h>
@@ -752,6 +947,7 @@ jobs:
           #include "Arranger.h"
           #include "SoundFontSynth.h"
           #include "LiveBandSessionController.h"
+          #include "MidiPlanClient.h"
           #include <array>
           #include <atomic>
           #include <memory>
@@ -770,6 +966,7 @@ jobs:
               void showAudioSettings();
               void sendState(bool phraseEnd, float energyNorm, int liveMidiNow, bool singingNow, const juce::String& cueName = {});
               void dispatchCue(LiveCue cue, const juce::String& cueName);
+              void triggerShadowMidiPlanCheck(double tempoBpm, int bars, int seed);
               EngineMode parseEngineMode(const juce::String& modeStr) const;
 
               juce::AudioDeviceManager deviceManager;
@@ -787,6 +984,8 @@ jobs:
               double reconnectBackoffMs = 3500.0; int consecutiveWsFailures = 0; bool sendRawAudioOverWs = true;
               int lastScheduledLocalBar = -1; double voicedListenSec = 0.0; double lastLockEvalMs = 0.0;
               bool grooveLockedLocal = false; double lockedTempoBpm = 0.0;
+              std::atomic<bool> midiPlanProbeInFlight{false};
+              double lastMidiPlanProbeMs = 0.0;
               juce::Label noteLabel, chordLabel, stateLabel, keyLabel, tempoLabel, instrumentsLabel, speakerHintLabel, rttLabel, latencyLabel, micSensitivityLabel, styleTitleLabel;
               juce::TextButton startButton{"Start"}, settingsButton{"Audio"}, vampButton{"Vamp"}, dropButton{"Drop"}, chorusButton{"Chorus"}, fillButton{"Fill"};
               juce::ToggleButton speakerModeToggle{"Speaker mode"}, followTempoToggle{"Follow singer tempo"};
@@ -902,6 +1101,22 @@ jobs:
               }
           }
           void MainComponent::dispatchCue(LiveCue cue, const juce::String& cueName) { scheduler.triggerLiveCue(cue); sendState(false, (float)micLevelNormalized, currentLiveMidi.load(), currentSinging.load(), cueName); }
+          void MainComponent::triggerShadowMidiPlanCheck(double tempoBpm, int bars, int seed) {
+              if (midiPlanProbeInFlight.exchange(true)) return;
+              const auto url = AppConfig::midiPlanUrl();
+              juce::Component::SafePointer<MainComponent> self(this);
+              juce::Thread::launch([self, url, tempoBpm, bars, seed]() {
+                  const auto res = fetchAndValidateMidiPlan(url, tempoBpm, bars, seed, 32, 15000);
+                  juce::MessageManager::callAsync([self, res]() {
+                      if (!self) return;
+                      self->midiPlanProbeInFlight.store(false);
+                      if (res.httpOk && res.report.ok)
+                          DBG("midi-h9mw shadow ok: events=" + juce::String((int) res.report.events.size()) + " warnings=" + juce::String(res.report.warnings.size()));
+                      else
+                          DBG("midi-h9mw shadow warn: status=" + juce::String(res.httpStatus) + " " + res.report.warnings.joinIntoString(" | "));
+                  });
+              });
+          }
           void MainComponent::audioDeviceIOCallbackWithContext(const float* const* in, int numIn, float* const* out, int numOut, int numSamples, const juce::AudioIODeviceCallbackContext&) {
               if (numSamples <= 0) return; float sum = 0.0f;
               if (in && numIn > 0 && in[0]) {
@@ -930,8 +1145,14 @@ jobs:
               bool srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 2500.0);
               if (currentSinging.load()) {
                   voicedListenSec += dtSec; double estTempo = tempoEstimator.estimate().bpm;
-                  if (!grooveLockedLocal && voicedListenSec >= 2.5) { grooveLockedLocal = true; lockedTempoBpm = estTempo; }
-                  else if (grooveLockedLocal && std::abs(estTempo - lockedTempoBpm) >= 7.0) { lockedTempoBpm = estTempo; if (!srvOwns) scheduler.triggerLiveCue(LiveCue::FillNow); }
+                  if (!grooveLockedLocal && voicedListenSec >= 2.5) {
+                      grooveLockedLocal = true; lockedTempoBpm = estTempo;
+                      if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, 7); }
+                  } else if (grooveLockedLocal && std::abs(estTempo - lockedTempoBpm) >= 7.0) {
+                      lockedTempoBpm = estTempo;
+                      if (!srvOwns) scheduler.triggerLiveCue(LiveCue::FillNow);
+                      if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, 7); }
+                  }
               }
               if (arranger && arranger->consumeJustOpened()) {
                   reconnectBackoffMs = 3500.0; consecutiveWsFailures = 0;
@@ -1052,15 +1273,15 @@ jobs:
 
           cat > AFRINODE_FULL_BAND_BASELINE.md <<'EOF'
           # AFRINODE AI Live Band — Baseline Audit
-          - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth, LiveBandSessionController.
+          - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth, LiveBandSessionController, MidiPlanClient.
           - Server Engine: Deterministic librosa + music21 + neural DSP/theory arranger (server/live_dsp.py, server/neural_arranger.py, server/arranger.py, server/app.py), zero PatternMemory.
           - Transport (Arranger): OkHttp WSS bridge on Android (system TLS), ixwebsocket on desktop/Linux.
-          - Engine Routing: Local Fallback (default), optional BYO neural worker via WorkerAdapter, Paid Cloud Relay (metered).
+          - Engine Routing: Local Fallback (default), optional BYO neural worker via WorkerAdapter, Paid Cloud Relay (metered), plus shadow /plan contract checks against midi-h9mw.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_ROADMAP.md <<'EOF'
           # AFRINODE AI Live Band — Development Roadmap
-          - M1..M6 completed. Deterministic librosa+music21+neural engine + GrooveLock + session/metering state machine wired in server/app.py and LiveBandSessionController.h.
+          - M1..M6 completed. Deterministic librosa+music21+neural engine + GrooveLock + session/metering state machine wired in server/app.py and LiveBandSessionController.h; shadow midi-h9mw contract adapter added in Source/MidiPlanClient.*.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_PROGRESS.json <<'EOF'
@@ -2119,7 +2340,7 @@ jobs:
               set_source_files_properties(android_bridge/cpp/AndroidWsBridge.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-prototypes")
           endif()
           if(ANDROID)
-              target_sources(AILiveBand PRIVATE Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp android_bridge/cpp/AndroidWsBridge.cpp)
+              target_sources(AILiveBand PRIVATE Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp Source/MidiPlanClient.cpp android_bridge/cpp/AndroidWsBridge.cpp)
               target_include_directories(AILiveBand PRIVATE android_bridge/cpp Source)
               find_library(log-lib log)
               target_link_libraries(AILiveBand PRIVATE ${log-lib})
@@ -2139,7 +2360,7 @@ jobs:
               set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
               FetchContent_Declare(ixwebsocket GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git GIT_TAG v11.4.4)
               FetchContent_MakeAvailable(ixwebsocket)
-              target_sources(AILiveBand PRIVATE Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp)
+              target_sources(AILiveBand PRIVATE Source/Main.cpp Source/MainComponent.cpp Source/PitchDetector.cpp Source/NoteTracker.cpp Source/Scheduler.cpp Source/BandEngine.cpp Source/ChordInference.cpp Source/KeyEstimator.cpp Source/TempoEstimator.cpp Source/Arranger.cpp Source/SoundFontSynth.cpp Source/MidiPlanClient.cpp)
               target_include_directories(AILiveBand PRIVATE Source)
               target_link_libraries(AILiveBand PRIVATE ixwebsocket)
           endif()
@@ -2150,6 +2371,10 @@ jobs:
           set(_default_ws_url "$ENV{AFRINODE_SERVER_URL}")
           if(_default_ws_url STREQUAL "")
               set(_default_ws_url "wss://ai-live-d5us.onrender.com/ws/session")
+          endif()
+          set(_default_midi_plan_url "$ENV{AFRINODE_MIDI_PLAN_URL}")
+          if(_default_midi_plan_url STREQUAL "")
+              set(_default_midi_plan_url "https://midi-h9mw.onrender.com/plan")
           endif()
           set(_default_ws_token "$ENV{AFRINODE_ACCESS_TOKEN}")
           if(_default_ws_token STREQUAL "")
@@ -2167,7 +2392,7 @@ jobs:
               set(_raw_flag 1)
           endif()
           if(AFRINODE_EMBED_DEV_DEFAULTS)
-              target_compile_definitions(AILiveBand PRIVATE AFRINODE_DEFAULT_SERVER_URL="${_default_ws_url}" AFRINODE_BUILD_TOKEN="${_default_ws_token}" AFRINODE_DEFAULT_ENGINE_MODE="${_default_engine_mode}" AFRINODE_DEFAULT_BYO_MRT3_URL="${_default_byo_url}" AFRINODE_SEND_RAW_AUDIO_DEFAULT=${_raw_flag})
+              target_compile_definitions(AILiveBand PRIVATE AFRINODE_DEFAULT_SERVER_URL="${_default_ws_url}" AFRINODE_DEFAULT_MIDI_PLAN_URL="${_default_midi_plan_url}" AFRINODE_BUILD_TOKEN="${_default_ws_token}" AFRINODE_DEFAULT_ENGINE_MODE="${_default_engine_mode}" AFRINODE_DEFAULT_BYO_MRT3_URL="${_default_byo_url}" AFRINODE_SEND_RAW_AUDIO_DEFAULT=${_raw_flag})
           endif()
           if(WIN32)
               target_compile_definitions(AILiveBand PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
@@ -2205,6 +2430,8 @@ jobs:
                 <FILE id="f23" name="GMNames.h" compile="0" resource="0" file="Source/GMNames.h"/>
                 <FILE id="f24" name="tsf.h" compile="0" resource="0" file="Source/tsf.h"/>
                 <FILE id="f26" name="LiveBandSessionController.h" compile="0" resource="0" file="Source/LiveBandSessionController.h"/>
+                <FILE id="f27" name="MidiPlanClient.h" compile="0" resource="0" file="Source/MidiPlanClient.h"/>
+                <FILE id="f28" name="MidiPlanClient.cpp" compile="1" resource="0" file="Source/MidiPlanClient.cpp"/>
               </GROUP>
               <GROUP id="g2" name="BinaryData">
                 <FILE id="f25" name="SoundFont.sf2" compile="0" resource="1" file="assets/SoundFont.sf2"/>
@@ -2281,6 +2508,7 @@ jobs:
             "Source/TempoEstimator.cpp" "Source/TempoEstimator.h"
             "Source/Arranger.cpp" "Source/Arranger.h"
             "Source/LiveBandSessionController.h"
+            "Source/MidiPlanClient.h" "Source/MidiPlanClient.cpp"
             "Source/SoundFontSynth.cpp" "Source/SoundFontSynth.h"
             "Source/Config.h" "Source/GMNames.h" "Source/tsf.h"
             "android_bridge/java/com/ailive/band/OkHttpWsBridge.kt"
@@ -2554,9 +2782,9 @@ jobs:
           RAW_FLAG=1
           if [ "${AFRINODE_SEND_RAW_AUDIO}" = "false" ]; then RAW_FLAG=0; fi
 
-          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$APP_SRC_CPP" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" "$RAW_FLAG" "$AFRINODE_ENGINE_MODE" "$AFRINODE_BYO_MRT3_URL" <<'PYEOF'
+          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$APP_SRC_CPP" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" "$RAW_FLAG" "$AFRINODE_ENGINE_MODE" "$AFRINODE_BYO_MRT3_URL" "$AFRINODE_MIDI_PLAN_URL" <<'PYEOF'
           import os, sys
-          cmake_path, bridge_cpp_dir, ws_url, ws_token, raw_flag, engine_mode, byo_url = sys.argv[1:8]
+          cmake_path, bridge_cpp_dir, ws_url, ws_token, raw_flag, engine_mode, byo_url, midi_url = sys.argv[1:9]
           bridge_cpp_dir = os.path.abspath(bridge_cpp_dir).replace("\\", "/")
           content = open(cmake_path, "r", encoding="utf-8").read()
           if "AFRINODE_OKHTTP_BRIDGE_INJECTED" not in content:
@@ -2566,7 +2794,7 @@ jobs:
                   f'target_include_directories(juce_jni PRIVATE "{bridge_cpp_dir}")',
                   'find_library(log-lib log)',
                   'target_link_libraries(juce_jni ${log-lib})',
-                  f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_DEFAULT_ENGINE_MODE="{engine_mode}" AFRINODE_DEFAULT_BYO_MRT3_URL="{byo_url}" AFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag} AFRINODE_LOW_RAM_SF2=1)',
+                  f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_DEFAULT_MIDI_PLAN_URL="{midi_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_DEFAULT_ENGINE_MODE="{engine_mode}" AFRINODE_DEFAULT_BYO_MRT3_URL="{byo_url}" AFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag} AFRINODE_LOW_RAM_SF2=1)',
               ]) + "\n"
               marker = "target_link_libraries(juce_jni"
               idx = content.find(marker)
