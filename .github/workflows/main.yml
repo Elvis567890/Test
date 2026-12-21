@@ -585,6 +585,10 @@ jobs:
                   "events": events, "mixer": mixer,
               }
 
+          @app.get("/")
+          async def root() -> JSONResponse:
+              return JSONResponse({"ok": True, "service": "afrinode-live-band"})
+
           @app.get("/health")
           async def health() -> JSONResponse:
               worker_url = DEFAULT_BYO_MRT3_URL or None
@@ -1400,7 +1404,14 @@ jobs:
               if (arranger) {
                   bool lockedNow = grooveLockedLocal || arranger->isGrooveLocked();
                   const char* sfTag = synth.isSoundFontLoaded() ? "SF:OK" : "SF:FAIL";
-                  stateLabel.setText("Status: " + arranger->getStatusDetail() + " | " + sfTag + " | " + (srvOwns ? "SRV" : "LOC") + " | " + (lockedNow ? "LOCK" : "LISTEN") + " Bar " + juce::String(curBar), juce::dontSendNotification);
+                  juce::String statusDetail = arranger->getStatusDetail();
+                  if (audioSessionActive.load() && statusDetail.startsWith("closed (") &&
+                      (statusDetail.startsWith("closed (1000") || statusDetail.startsWith("closed (1001") || statusDetail.startsWith("closed (1006"))) {
+                      statusDetail = "LOC (reconnecting)";
+                  } else if (statusDetail.startsWith("closed (4401")) {
+                      statusDetail = "auth failed (4401)";
+                  }
+                  stateLabel.setText("Status: " + statusDetail + " | " + sfTag + " | " + (srvOwns ? "SRV" : "LOC") + " | " + (lockedNow ? "LOCK" : "LISTEN") + " Bar " + juce::String(curBar), juce::dontSendNotification);
                   float rtt = arranger->getRttMs();
                   rttLabel.setText(rtt >= 0.0f ? "RTT: " + juce::String((int)rtt) + " ms" : "RTT: - ms", juce::dontSendNotification);
               }
@@ -1610,11 +1621,14 @@ jobs:
                       }
                       override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                           val safeCode = sanitizeCloseCode(code); val safeReason = reason.take(120).ifBlank { "closing" }
-                          if (closingGuard.compareAndSet(false, true)) { try { webSocket.close(safeCode, safeReason) } catch (_: IllegalArgumentException) { webSocket.cancel() } }
+                          Log.w(TAG, "onClosing code=$code safeCode=$safeCode reason=$safeReason")
+                          if (closingGuard.compareAndSet(false, true)) { try { webSocket.close(safeCode, null) } catch (_: IllegalArgumentException) { webSocket.cancel() } }
                       }
                       override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                           closingGuard.set(true); running.set(false); if (socket === webSocket) socket = null
-                          nativeOnWsClosed(sanitizeCloseCode(code), reason.ifBlank { "closed" })
+                          val safeCode = sanitizeCloseCode(code)
+                          Log.i(TAG, "onClosed code=$code safeCode=$safeCode reason=${reason.ifBlank { "closed" }}")
+                          nativeOnWsClosed(safeCode, reason.ifBlank { "closed" })
                       }
                       override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                           closingGuard.set(true); running.set(false); if (socket === webSocket) socket = null
