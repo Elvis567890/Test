@@ -2247,7 +2247,18 @@ jobs:
           }
           InstrumentSnapshot Scheduler::getInstrumentSnapshot() const { return instSnap[(size_t)instSnapIdx.load()]; }
           void Scheduler::processBlock(int numSamples, SoundFontSynth& synth) {
-              if (startRequested.exchange(false)) { synth.allNotesOff(); currentBar.store(0); beatPosition.store(0.0); running.store(true); }
+              if (startRequested.exchange(false)) {
+                  synth.allNotesOff();
+                  currentBar.store(0);
+                  beatPosition.store(0.0);
+                  running.store(true);
+                  synth.setInstrument(1, 33);
+                  synth.setInstrument(2, 0);
+                  synth.setInstrument(9, 0);
+                  synth.setChannelVolume(1, std::max(0.05f, userVolume[1]));
+                  synth.setChannelVolume(2, std::max(0.05f, userVolume[2]));
+                  synth.setChannelVolume(9, std::max(0.05f, userVolume[9]));
+              }
               {
                   int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
                   sliderFifo.prepareToRead(sliderFifo.getNumReady(), s1, n1, s2, n2);
@@ -2283,10 +2294,27 @@ jobs:
               }
               planRingRead.store(r);
               if (!running.load() || numSamples <= 0) return;
-              double beats = ((double)numSamples / std::max(100.0, sampleRate)) * (tempo.load() / 60.0);
-              double pos = beatPosition.load(); int bar = currentBar.load(); double next = pos + beats;
-              for (int i = 0; i < numActiveEvents; ++i) if (activeEvents[i].beat >= pos && activeEvents[i].beat < next) synth.noteOn(activeEvents[i].channel, activeEvents[i].midi, activeEvents[i].velocity);
-              while (next >= beatsPerBar) { next -= beatsPerBar; ++bar; currentBar.store(bar); }
+              const double beats = ((double)numSamples / std::max(100.0, sampleRate)) * (tempo.load() / 60.0);
+              const double pos = beatPosition.load(); int bar = currentBar.load(); double next = pos + beats;
+              const bool wrapped = next >= beatsPerBar;
+              const double wrappedNext = wrapped ? (next - beatsPerBar) : next;
+              auto triggerInRange = [&](double startBeat, double endBeat) {
+                  for (int i = 0; i < numActiveEvents; ++i) {
+                      const double b = activeEvents[i].beat;
+                      if (b >= startBeat && b < endBeat) {
+                          const float vel = juce::jlimit(0.15f, 1.0f, activeEvents[i].velocity);
+                          synth.noteOn(activeEvents[i].channel, activeEvents[i].midi, vel);
+                      }
+                  }
+              };
+              if (!wrapped) {
+                  triggerInRange(pos, next);
+              } else {
+                  triggerInRange(pos, beatsPerBar + 1e-6);
+                  triggerInRange(0.0, wrappedNext);
+                  while (next >= beatsPerBar) { next -= beatsPerBar; ++bar; }
+                  currentBar.store(bar);
+              }
               beatPosition.store(next);
           }
           void Scheduler::processBlockStereo(float* left, float* right, int numSamples, SoundFontSynth& synth) { processBlock(numSamples, synth); synth.renderSlice(left, right, 0, numSamples); }
@@ -2516,10 +2544,10 @@ jobs:
                           ev.beat = it.hasProperty("beat") ? (double)it.getProperty("beat", 0.0)
                                   : (it.hasProperty("timing") ? (double)it.getProperty("timing", 0.0) : 0.0);
                           ev.channel = juce::jlimit(0, 15, (int)it.getProperty("channel", 0));
-                          ev.midi = (int)it.getProperty("note", it.getProperty("midi", it.getProperty("pitch", 60)));
+                          ev.midi = juce::jlimit(0, 127, (int)it.getProperty("note", it.getProperty("midi", it.getProperty("pitch", 60))));
                           double velRaw = (double)it.getProperty("velocity", 0.8);
-                          ev.velocity = (velRaw > 1.0) ? (float)juce::jlimit(0.0, 1.0, velRaw / 127.0) : (float)juce::jlimit(0.0, 1.0, velRaw);
-                          ev.duration = (double)it.getProperty("duration", 0.5);
+                          ev.velocity = (velRaw > 1.0) ? (float)juce::jlimit(0.05, 1.0, velRaw / 127.0) : (float)juce::jlimit(0.05, 1.0, velRaw);
+                          ev.duration = std::max(0.05, (double)it.getProperty("duration", 0.5));
                           p->events.push_back(ev);
                       }
                   }
@@ -2531,6 +2559,20 @@ jobs:
                               float vol = cm.hasProperty("volume") ? (float)(double)cm.getProperty("volume", 0.8)
                                         : (cm.hasProperty("gain") ? (float)(double)cm.getProperty("gain", 0.8) : 0.8f);
                               p->mixer[(size_t)ch] = { true, (int)cm.getProperty("preset", -1), std::max(0.05f, vol), (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
+                          }
+                      }
+                      if (auto* mixerObj = mix.getDynamicObject()) {
+                          if (auto* chArr = mixerObj->getProperty("channels").getArray()) {
+                              for (const auto& chItem : *chArr) {
+                                  auto* chObj = chItem.getDynamicObject();
+                                  if (!chObj) continue;
+                                  int ch = juce::jlimit(0, 15, (int)chObj->getProperty("channel"));
+                                  int prog = juce::jlimit(0, 127, (int)chObj->getProperty("program"));
+                                  float gain = chObj->hasProperty("gain") ? (float)(double)chObj->getProperty("gain")
+                                                                          : (float)(double)chObj->getProperty("volume");
+                                  float pan = (float)(double)chObj->getProperty("pan");
+                                  p->mixer[(size_t)ch] = { true, prog, std::max(0.05f, gain), pan, false, 0.1f };
+                              }
                           }
                       }
                   } else if (auto* roles = parsed.getProperty("activeRoles", {}).getArray()) {
