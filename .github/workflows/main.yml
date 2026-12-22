@@ -3517,6 +3517,12 @@ jobs:
                   app_text = app_text.replace("ndk {", f"ndk {{\n            {abi_line}", 1)
               elif "defaultConfig {" in app_text:
                   app_text = app_text.replace("defaultConfig {", f"defaultConfig {{\n        ndk {{\n            {abi_line}\n        }}", 1)
+          if "jniLibs" not in app_text and "android {" in app_text:
+              app_text = app_text.replace(
+                  "android {\n",
+                  "android {\n    packagingOptions {\n        jniLibs {\n            useLegacyPackaging = false\n        }\n    }\n",
+                  1,
+              )
           for dep in ["    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n", f"    implementation 'org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}'\n"]:
               pkg = dep.split("'")[1]
               if pkg not in app_text:
@@ -3536,7 +3542,14 @@ jobs:
             keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
           chmod +x gradlew
-          ./gradlew --no-daemon assembleDebug
+          rm -rf app/build/intermediates/apk app/build/outputs/apk
+          df -h
+          ./gradlew --no-daemon --stacktrace \
+            -Pandroid.injected.signing.store.file="$HOME/.android/debug.keystore" \
+            -Pandroid.injected.signing.store.password=android \
+            -Pandroid.injected.signing.key.alias=androiddebugkey \
+            -Pandroid.injected.signing.key.password=android \
+            assembleDebug
 
           mkdir -p "$GITHUB_WORKSPACE/apk-dist"
           find app/build/outputs/apk -name "*.apk" -exec cp {} "$GITHUB_WORKSPACE/apk-dist/" \;
