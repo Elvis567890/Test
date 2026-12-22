@@ -167,6 +167,8 @@ jobs:
                   value: local_fallback
                 - key: AFRINODE_BYO_MRT3_URL
                   value: https://midi-h9mw.onrender.com/plan
+                - key: AFRINODE_SIDECAR_TIMEOUT_SEC
+                  value: "5.0"
                 - key: AFRINODE_DB_PATH
                   value: /tmp/afrinode_sessions.db
                 - key: PYTHON_VERSION
@@ -407,7 +409,7 @@ jobs:
                   "neural_active": False,
               }
 
-          async def try_neural_worker_plan(base_plan: Dict[str, Any], worker_url: Optional[str] = None, timeout_s: float = 0.45) -> Dict[str, Any]:
+          async def try_neural_worker_plan(base_plan: Dict[str, Any], worker_url: Optional[str] = None, timeout_s: float = 5.0) -> Dict[str, Any]:
               url = (worker_url or os.getenv("AFRINODE_BYO_MRT3_URL", "")).strip()
               endpoint = _normalize_plan_endpoint(url)
               if not endpoint:
@@ -457,6 +459,7 @@ jobs:
           GROOVE_LOCK_SEC = 2.5
           TEMPO_RECONSTRUCT_BPM = 7.0
           VOICE_HOLD_SEC = 1.8
+          SIDECAR_LIVE_TIMEOUT_SEC = float(os.getenv("AFRINODE_SIDECAR_TIMEOUT_SEC", "5.0"))
           NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
           STYLE_PRESETS: Dict[str, Dict[str, int]] = {
               "Gospel": {"drums": 0, "bass": 34, "piano": 0, "epiano": 4, "ac_guitar": 25, "el_guitar": 27, "organ": 16, "strings": 48, "pad": 89, "lead": 66, "perc": 114},
@@ -469,6 +472,32 @@ jobs:
               "Rock": {"drums": 0, "bass": 34, "piano": 1, "epiano": 4, "ac_guitar": 25, "el_guitar": 29, "organ": 18, "strings": 48, "pad": 91, "lead": 30, "perc": 47},
               "Slow Worship": {"drums": 0, "bass": 32, "piano": 0, "epiano": 5, "ac_guitar": 24, "el_guitar": 27, "organ": 19, "strings": 48, "pad": 91, "lead": 73, "perc": 47},
           }
+
+          def normalize_mixer_16(raw_mixer: Any, fallback_mixer: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+              out: Dict[str, Dict[str, Any]] = {str(i): dict(fallback_mixer[str(i)]) for i in range(16)}
+              if isinstance(raw_mixer, dict):
+                  channels = raw_mixer.get("channels")
+                  if isinstance(channels, list):
+                      for ch_item in channels:
+                          if not isinstance(ch_item, dict):
+                              continue
+                          idx = max(0, min(15, int(ch_item.get("channel", 0))))
+                          prog = max(0, min(127, int(ch_item.get("program", ch_item.get("preset", out[str(idx)]["preset"])))))
+                          vol = max(0.05, min(1.0, float(ch_item.get("gain", ch_item.get("volume", out[str(idx)]["volume"])))))
+                          pan = max(-1.0, min(1.0, float(ch_item.get("pan", out[str(idx)]["pan"]))))
+                          out[str(idx)] = {"preset": prog, "volume": vol, "pan": pan, "mute": False, "fade": 0.15}
+                  for i in range(16):
+                      entry = raw_mixer.get(str(i))
+                      if isinstance(entry, dict):
+                          prog = max(0, min(127, int(entry.get("preset", entry.get("program", out[str(i)]["preset"])))))
+                          vol = max(0.05, min(1.0, float(entry.get("volume", entry.get("gain", out[str(i)]["volume"])))))
+                          pan = max(-1.0, min(1.0, float(entry.get("pan", out[str(i)]["pan"]))))
+                          out[str(i)] = {"preset": prog, "volume": vol, "pan": pan, "mute": False, "fade": 0.15}
+              drums_entry = out["9"]
+              drums_entry["preset"] = 0
+              drums_entry["volume"] = max(0.05, min(1.0, float(drums_entry.get("volume", 0.85))))
+              drums_entry["mute"] = False
+              return out
 
           class LiveVocalBuffer:
               def __init__(self, sample_rate: int = 22050, max_seconds: float = 4.0) -> None:
@@ -535,9 +564,10 @@ jobs:
 
           balances = BalanceStore(DB_PATH)
           SESSIONS: Dict[str, SessionRecord] = {}
+          PLAN_PREFETCH_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
           class WorkerAdapter:
-              def __init__(self, timeout_sec: float = 25.0) -> None:
+              def __init__(self, timeout_sec: float = 30.0) -> None:
                   self.timeout = httpx.Timeout(connect=10.0, read=timeout_sec, write=10.0, pool=10.0)
               async def plan(self, worker_url: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                   endpoint = _normalize_plan_endpoint(worker_url)
@@ -553,7 +583,31 @@ jobs:
                       return None
                   return None
 
-          worker_adapter = WorkerAdapter()
+          worker_adapter = WorkerAdapter(timeout_sec=max(SIDECAR_LIVE_TIMEOUT_SEC, 6.0))
+
+          async def _refresh_sidecar_cache(cache_key: str, worker_url: str, payload: Dict[str, Any]) -> None:
+              try:
+                  plan = await worker_adapter.plan(worker_url, payload)
+                  if plan is not None:
+                      PLAN_PREFETCH_CACHE[cache_key] = (time.time(), plan)
+              except Exception:
+                  pass
+
+          async def get_sidecar_plan_with_prefetch(cache_key: str, worker_url: str, payload: Dict[str, Any], timeout_sec: float) -> Optional[Dict[str, Any]]:
+              cached = PLAN_PREFETCH_CACHE.get(cache_key)
+              now = time.time()
+              if cached and (now - cached[0]) <= 12.0:
+                  asyncio.create_task(_refresh_sidecar_cache(cache_key, worker_url, payload))
+                  return cached[1]
+              try:
+                  plan = await asyncio.wait_for(worker_adapter.plan(worker_url, payload), timeout=timeout_sec)
+                  if plan is not None:
+                      PLAN_PREFETCH_CACHE[cache_key] = (time.time(), plan)
+                      return plan
+              except Exception:
+                  pass
+              asyncio.create_task(_refresh_sidecar_cache(cache_key, worker_url, payload))
+              return cached[1] if cached else None
 
           def _accrue_active_time(rec: SessionRecord, now: float) -> None:
               if rec.state == SessionState.STREAMING and rec.active_started_at is not None:
@@ -661,6 +715,7 @@ jobs:
               return JSONResponse({
                   "ok": True, "engine": "librosa+music21+neural", "pattern_memory": False,
                   "worker_configured": bool(worker_url), "neural_worker_configured": bool(worker_url),
+                  "sidecar_url_set": bool(worker_url),
                   "db_persistent": balances.persistent, "active_sessions": len(SESSIONS), "ts": time.time(),
               })
 
@@ -767,7 +822,7 @@ jobs:
                       tempo_reconstructed = _update_groove_lock(rec, now, tempo_in, singing_in)
                       arr_plan = build_arrangement_plan(session_id, latest_state, dsp, prev_plan=prev_arranger_plan)
                       if rec.engine_mode == "byo_mrt3" and rec.worker_url:
-                          arr_plan = await try_neural_worker_plan(arr_plan, worker_url=rec.worker_url)
+                          arr_plan = await try_neural_worker_plan(arr_plan, worker_url=rec.worker_url, timeout_s=SIDECAR_LIVE_TIMEOUT_SEC)
                       prev_arranger_plan = arr_plan
                       plan = build_plan(latest_state, cue=cue, groove_locked=rec.groove_locked, locked_tempo=rec.locked_tempo, tempo_reconstructed=tempo_reconstructed, dsp_override=dsp)
                       if rec.engine_mode == "byo_mrt3" and rec.worker_url:
@@ -783,10 +838,18 @@ jobs:
                               "arrangement": arr_plan,
                               "fallback_plan": plan,
                           }
-                          worker_plan = await worker_adapter.plan(rec.worker_url, worker_payload)
+                          cache_key = f"{rec.worker_url}:{int(round(tempo_in / 5.0))}:{latest_state.get('style', 'Contemporary Worship')}"
+                          worker_plan = await get_sidecar_plan_with_prefetch(cache_key, rec.worker_url, worker_payload, SIDECAR_LIVE_TIMEOUT_SEC)
                           if worker_plan is not None:
-                              plan = worker_plan; plan.setdefault("type", "plan"); plan["plan_source"] = str(worker_plan.get("plan_source") or "worker_mrt3")
-                              plan.setdefault("groove_locked", rec.groove_locked); plan.setdefault("locked_tempo", rec.locked_tempo); plan.setdefault("tempo_reconstructed", tempo_reconstructed)
+                              fallback_mixer = plan["mixer"]
+                              plan = worker_plan
+                              plan.setdefault("type", "plan")
+                              plan["plan_source"] = str(worker_plan.get("plan_source") or "worker_mrt3")
+                              plan["mixer"] = normalize_mixer_16(worker_plan.get("mixer"), fallback_mixer)
+                              plan.setdefault("groove_locked", rec.groove_locked)
+                              plan.setdefault("locked_tempo", rec.locked_tempo)
+                              plan.setdefault("tempo_reconstructed", tempo_reconstructed)
+                      plan["mixer"] = normalize_mixer_16(plan.get("mixer"), plan.get("mixer") or {})
                       plan["session_id"] = rec.session_id; plan["session_state"] = rec.state; plan["remaining_seconds"] = rec.remaining_seconds
                       plan["arrangement"] = arr_plan; plan["telemetry"] = {"pcm_chunks": pcm_chunks, "pcm_rms": round(last_pcm_rms, 4), "sample_rate": last_pcm_sr}
                       logger.info("ws_session outgoing plan session_id=%s bar=%s chord=%s", session_id, plan.get("bar"), plan.get("chord"))
@@ -979,7 +1042,6 @@ jobs:
                       double durVal = evObj->hasProperty("duration") ? (double) evObj->getProperty("duration") : 0.25;
                       ev.durationSec = std::isfinite(durVal) ? std::max(0.02, durVal) : 0.25;
 
-                      // Canonical 0-based channel (0..15, drums=9) -> JUCE 1..16 MIDI message channel
                       int rawCh = evObj->hasProperty("channel") ? (int) evObj->getProperty("channel") : 0;
                       const int ch0 = juce::jlimit(0, 15, rawCh);
                       ev.channel = ch0 + 1;
@@ -1272,6 +1334,7 @@ jobs:
           #include "GMNames.h"
           #include <algorithm>
           #include <cmath>
+          #include <cstring>
 
           namespace {
           class LocalFallbackAdapter final : public EngineAdapter {
@@ -1340,7 +1403,8 @@ jobs:
                   s->setRange(0.0, 1.0, 0.01); s->setValue(0.8, juce::dontSendNotification);
                   s->onValueChange = [this, ch, s]() { scheduler.queueSliderChange(ch, juce::jlimit(0.05f, 1.0f, (float)s->getValue())); };
                   channelSliders.add(s); addAndMakeVisible(s);
-                  auto* l = new juce::Label(); l->setText("Ch" + juce::String(ch + 1), juce::dontSendNotification);
+                  auto* l = new juce::Label();
+                  l->setText(ch == 9 ? "10:Drum Kit" : ("Ch" + juce::String(ch + 1)), juce::dontSendNotification);
                   l->setJustificationType(juce::Justification::centred); channelLabels.add(l); addAndMakeVisible(l);
               }
               sessionController.configure(parseEngineMode(AppConfig::engineMode()), AppConfig::serverUrl(), sessionId, AppConfig::byoMrt3Url());
@@ -1349,6 +1413,8 @@ jobs:
                   RawPlan p;
                   p.bar = scheduler.getCurrentBar() + 1;
                   p.tempo = scheduler.getTempo();
+                  if (serverSectionText.isNotEmpty()) std::strncpy(p.section, serverSectionText.toRawUTF8(), sizeof(p.section) - 1);
+                  if (serverChordText.isNotEmpty()) std::strncpy(p.chord, serverChordText.toRawUTF8(), sizeof(p.chord) - 1);
                   for (int ch = 0; ch < 16; ++ch)
                       p.mixer[ch] = { true, -1, 0.8f, 0.0f, false, 0.05f };
                   for (const auto meta : frameMidi) {
@@ -1359,6 +1425,7 @@ jobs:
                           p.events[p.numEvents++] = { p.bar, beatOffset, ch0, msg.getNoteNumber(), msg.getFloatVelocity(), 0.25, 0 };
                       }
                   }
+                  scheduler.setServerPlanFresh(p.bar, juce::Time::getMillisecondCounterHiRes());
                   if (p.numEvents > 0)
                       scheduler.queuePlan(p);
               };
@@ -1505,7 +1572,13 @@ jobs:
                   scheduler.queuePlan(bandEngine.generateBarPlan(curBar + 1, BandEngine::parseStyle(styleComboBox.getText()), ctx));
               }
               auto snap = scheduler.getInstrumentSnapshot();
-              for (int ch = 0; ch < 16; ++ch) if (snap.ch[ch].present && snap.ch[ch].preset >= 0) channelLabels[ch]->setText(juce::String(ch + 1) + ":" + GM_NAMES[juce::jlimit(0, 127, snap.ch[ch].preset)], juce::dontSendNotification);
+              for (int ch = 0; ch < 16; ++ch) {
+                  if (ch == 9) {
+                      channelLabels[ch]->setText("10:Drum Kit", juce::dontSendNotification);
+                  } else if (snap.ch[ch].present && snap.ch[ch].preset >= 0) {
+                      channelLabels[ch]->setText(juce::String(ch + 1) + ":" + GM_NAMES[juce::jlimit(0, 127, snap.ch[ch].preset)], juce::dontSendNotification);
+                  }
+              }
               if (arranger) {
                   bool lockedNow = grooveLockedLocal || arranger->isGrooveLocked();
                   const char* sfTag = synth.isSoundFontLoaded() ? "SF:OK" : "SF:FAIL";
@@ -2711,7 +2784,6 @@ jobs:
                   }
                   const juce::ScopedLock sl(plansLock); pendingPlans.push_back(std::move(p));
               } catch (...) {
-                  // Guard malformed band_frame JSON so existing local playback stays intact.
               }
           }
           EOF
@@ -2946,11 +3018,14 @@ jobs:
               ast.parse(open(path, encoding="utf-8").read(), filename=path)
 
           try:
-              from server.app import app
+              from server.app import app, normalize_mixer_16
               from server.arranger import build_arrangement_plan
               plan0 = build_arrangement_plan("s1", {"tempo": 110.0, "energy": 0.6, "singing": True}, {"tempo": 110.0, "energy": 0.6, "chord": "G"})
               plan1 = build_arrangement_plan("s1", {"tempo": 122.0, "energy": 0.7, "singing": True}, {"tempo": 122.0, "energy": 0.7, "chord": "G"}, prev_plan=plan0)
               assert plan1["rebuild_beat"] is True
+              fallback_mix = {str(i): {"preset": 0, "volume": 0.5, "pan": 0.0, "mute": False, "fade": 0.2} for i in range(16)}
+              norm = normalize_mixer_16({"channels": [{"channel": 0, "program": 0, "gain": 0.8, "pan": 0.0}, {"channel": 9, "program": 0, "gain": 0.9, "pan": 0.0}]}, fallback_mix)
+              assert len(norm) == 16 and norm["9"]["preset"] == 0 and norm["9"]["volume"] >= 0.05
               routes = {r.path for r in app.routes}
               assert {"/", "/health", "/session/auth", "/ws/session"}.issubset(routes)
               print("SERVER_CONTRACT_OK", sorted(routes))
