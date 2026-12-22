@@ -2395,6 +2395,7 @@ jobs:
       - name: Verify backend contract (FastAPI + ZeroGPU sidecar + raw audio)
         run: |
           set -euo pipefail
+          python3 -m pip install --quiet --disable-pip-version-check fastapi pydantic numpy httpx
           python3 - <<'PY'
           import ast, pathlib, sys
           app_src = pathlib.Path("server/app.py").read_text()
