@@ -566,6 +566,7 @@ jobs:
               if not singing and (phrase_end or section == "intro"):
                   events.append({"bar": bar, "beat": 0.0, "channel": 10, "note": base_chord + 7, "velocity": 0.52, "duration": 1.2})
               mixer = {
+                  "0": {"preset": presets["piano"], "volume": 0.72, "pan": -0.25, "mute": False, "fade": 0.2},
                   "1": {"preset": presets["bass"], "volume": 0.78, "pan": -0.1, "mute": False, "fade": 0.2},
                   "2": {"preset": presets["piano"], "volume": 0.72, "pan": -0.25, "mute": False, "fade": 0.2},
                   "3": {"preset": presets["epiano"], "volume": max(0.08, 0.45 * energy), "pan": 0.25, "mute": False, "fade": 0.2},
@@ -577,6 +578,10 @@ jobs:
                   "9": {"preset": presets["drums"], "volume": 0.25 if section == "breakdown" else min(0.92, 0.55 + 0.35 * energy), "pan": 0.0, "mute": False, "fade": 0.2},
                   "10": {"preset": presets["lead"], "volume": 0.55 if (not singing and phrase_end) else 0.08, "pan": 0.15, "mute": False, "fade": 0.2},
                   "11": {"preset": presets["perc"], "volume": 0.45 if style == "Afro-Gospel" else 0.08, "pan": 0.55, "mute": False, "fade": 0.2},
+                  "12": {"preset": presets["organ"], "volume": 0.15, "pan": -0.3, "mute": False, "fade": 0.2},
+                  "13": {"preset": presets["strings"], "volume": 0.15, "pan": 0.3, "mute": False, "fade": 0.2},
+                  "14": {"preset": presets["pad"], "volume": 0.15, "pan": -0.15, "mute": False, "fade": 0.2},
+                  "15": {"preset": presets["perc"], "volume": 0.15, "pan": 0.15, "mute": False, "fade": 0.2},
               }
               return {
                   "type": "plan", "plan_source": "librosa+music21+neural", "bar": bar, "tempo": round(tempo, 1),
@@ -913,9 +918,13 @@ jobs:
                       double durVal = evObj->hasProperty("duration") ? (double) evObj->getProperty("duration") : 0.25;
                       ev.durationSec = std::isfinite(durVal) ? std::max(0.02, durVal) : 0.25;
 
+                      // Canonical 0-based channel (0..15, drums=9) -> JUCE 1..16 MIDI message channel
                       int rawCh = evObj->hasProperty("channel") ? (int) evObj->getProperty("channel") : 0;
-                      ev.channel = juce::jlimit(1, 16, rawCh + 1);
-                      ev.program = juce::jlimit(0, 127, (int) evObj->getProperty("program"));
+                      const int ch0 = juce::jlimit(0, 15, rawCh);
+                      ev.channel = ch0 + 1;
+                      int progVal = evObj->hasProperty("program") ? (int) evObj->getProperty("program")
+                                    : (evObj->hasProperty("gm_program") ? (int) evObj->getProperty("gm_program") : 0);
+                      ev.program = juce::jlimit(0, 127, progVal);
                       bandEvents.add(ev);
                   }
               }
@@ -930,12 +939,27 @@ jobs:
                           if (chObj == nullptr)
                               continue;
                           int rawCh = (int) chObj->getProperty("channel");
-                          int ch = juce::jlimit(1, 16, (rawCh >= 1 && rawCh <= 16) ? rawCh : rawCh + 1);
+                          const int ch0 = juce::jlimit(0, 15, rawCh);
                           int prog = juce::jlimit(0, 127, (int) chObj->getProperty("program"));
                           float gain = chObj->hasProperty("gain") ? (float) (double) chObj->getProperty("gain")
                                        : (float) (double) chObj->getProperty("volume");
                           float pan = (float) (double) chObj->getProperty("pan");
-                          applyMixerChannel(midiOutBuffer, ch, prog, std::max(0.05f, gain), pan);
+                          applyMixerChannel(midiOutBuffer, ch0 + 1, prog, juce::jlimit(0.05f, 1.0f, gain), pan);
+                      }
+                  }
+                  else
+                  {
+                      for (int ch0 = 0; ch0 < 16; ++ch0)
+                      {
+                          auto chVar = mixerObj->getProperty(juce::String(ch0));
+                          auto* chObj = chVar.getDynamicObject();
+                          if (chObj == nullptr)
+                              continue;
+                          int prog = juce::jlimit(0, 127, (int) chObj->getProperty("preset"));
+                          float gain = chObj->hasProperty("volume") ? (float) (double) chObj->getProperty("volume")
+                                       : (float) (double) chObj->getProperty("gain");
+                          float pan = (float) (double) chObj->getProperty("pan");
+                          applyMixerChannel(midiOutBuffer, ch0 + 1, prog, juce::jlimit(0.05f, 1.0f, gain), pan);
                       }
                   }
               }
@@ -1253,13 +1277,28 @@ jobs:
               for (int ch = 0; ch < 16; ++ch) {
                   auto* s = new juce::Slider(juce::Slider::LinearVertical, juce::Slider::NoTextBox);
                   s->setRange(0.0, 1.0, 0.01); s->setValue(0.8, juce::dontSendNotification);
-                  s->onValueChange = [this, ch, s]() { scheduler.queueSliderChange(ch, (float)s->getValue()); };
+                  s->onValueChange = [this, ch, s]() { scheduler.queueSliderChange(ch, juce::jlimit(0.05f, 1.0f, (float)s->getValue())); };
                   channelSliders.add(s); addAndMakeVisible(s);
                   auto* l = new juce::Label(); l->setText("Ch" + juce::String(ch + 1), juce::dontSendNotification);
                   l->setJustificationType(juce::Justification::centred); channelLabels.add(l); addAndMakeVisible(l);
               }
               sessionController.configure(parseEngineMode(AppConfig::engineMode()), AppConfig::serverUrl(), sessionId, AppConfig::byoMrt3Url());
               arranger = std::make_unique<Arranger>();
+              arranger->onBandFrameMidi = [this](const juce::MidiBuffer& frameMidi) {
+                  for (const auto meta : frameMidi) {
+                      const auto& msg = meta.getMessage();
+                      if (msg.isNoteOn()) {
+                          RawPlan p;
+                          p.bar = scheduler.getCurrentBar() + 1;
+                          p.tempo = scheduler.getTempo();
+                          const int ch0 = juce::jlimit(0, 15, msg.getChannel() - 1);
+                          p.events[0] = { p.bar, 0.0, ch0, msg.getNoteNumber(), msg.getFloatVelocity(), 0.25, 0 };
+                          p.numEvents = 1;
+                          p.mixer[ch0] = { true, -1, 0.8f, 0.0f, false, 0.05f };
+                          scheduler.queuePlan(p);
+                      }
+                  }
+              };
               localFallbackAdapter = std::make_unique<LocalFallbackAdapter>(bandEngine, scheduler, synth, styleComboBox, currentEnergy, currentLiveMidi, currentSinging);
               sessionController.startSession(arranger.get(), localFallbackAdapter.get());
               setSize(360, 720); startTimerHz(30);
@@ -1333,7 +1372,8 @@ jobs:
                       if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, 7); }
                   } else if (grooveLockedLocal && std::abs(estTempo - lockedTempoBpm) >= 7.0) {
                       lockedTempoBpm = estTempo;
-                      if (!srvOwns) scheduler.triggerLiveCue(LiveCue::FillNow);
+                      scheduler.triggerLiveCue(LiveCue::FillNow);
+                      if (!srvOwns) sendState(false, (float)micLevelNormalized, currentLiveMidi.load(), currentSinging.load(), "fill");
                       if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, 7); }
                   }
               }
@@ -2199,7 +2239,7 @@ jobs:
               if (wetSynth) tsf_channel_set_presetnumber(wetSynth, ch, prog, drums);
           }
           void SoundFontSynth::setChannelVolume(int ch, float v) {
-              const float safeV = std::max(0.05f, v);
+              const float safeV = juce::jlimit(0.05f, 1.0f, v);
               if (drySynth) tsf_channel_set_volume(drySynth, ch, safeV);
               if (wetSynth) tsf_channel_set_volume(wetSynth, ch, safeV);
           }
@@ -2271,9 +2311,9 @@ jobs:
                   synth.setInstrument(1, 33);
                   synth.setInstrument(2, 0);
                   synth.setInstrument(9, 0);
-                  synth.setChannelVolume(1, std::max(0.05f, userVolume[1]));
-                  synth.setChannelVolume(2, std::max(0.05f, userVolume[2]));
-                  synth.setChannelVolume(9, std::max(0.05f, userVolume[9]));
+                  synth.setChannelVolume(1, juce::jlimit(0.05f, 1.0f, userVolume[1]));
+                  synth.setChannelVolume(2, juce::jlimit(0.05f, 1.0f, userVolume[2]));
+                  synth.setChannelVolume(9, juce::jlimit(0.05f, 1.0f, userVolume[9]));
               }
               {
                   int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
@@ -2302,8 +2342,8 @@ jobs:
                   std::strncpy(snap.section, p.section, sizeof(snap.section) - 1); std::strncpy(snap.chord, p.chord, sizeof(snap.chord) - 1);
                   for (int ch = 0; ch < 16; ++ch) if (p.mixer[ch].present) {
                       snap.ch[ch].present = true; if (p.mixer[ch].preset >= 0) { snap.ch[ch].preset = p.mixer[ch].preset; synth.setInstrument(ch, p.mixer[ch].preset); }
-                      const float volFloor = p.mixer[ch].mute ? 0.05f : std::max(0.05f, p.mixer[ch].volume);
-                      synth.setChannelVolume(ch, std::max(0.05f, userVolume[ch] * volFloor)); synth.setChannelPan(ch, p.mixer[ch].pan);
+                      const float volFloor = p.mixer[ch].mute ? 0.05f : juce::jlimit(0.05f, 1.0f, p.mixer[ch].volume);
+                      synth.setChannelVolume(ch, juce::jlimit(0.05f, 1.0f, userVolume[ch] * volFloor)); synth.setChannelPan(ch, p.mixer[ch].pan);
                   }
                   instSnap[ni] = snap; instSnapIdx.store(ni); numActiveEvents = std::min(p.numEvents, kMaxEventsPerBar);
                   for (int i = 0; i < numActiveEvents; ++i) activeEvents[i] = p.events[i]; r = (r + 1) % 16;
@@ -2571,22 +2611,12 @@ jobs:
                   }
                   auto mix = parsed.getProperty("mixer", {});
                   if (mix.isObject()) {
-                      for (int k = 1; k <= 16; ++k) {
-                          auto cm = mix.getProperty(juce::String(k), {});
-                          if (cm.isObject()) {
-                              int targetCh = juce::jlimit(0, 15, k - 1);
-                              float vol = cm.hasProperty("volume") ? (float)(double)cm.getProperty("volume", 0.8)
-                                        : (cm.hasProperty("gain") ? (float)(double)cm.getProperty("gain", 0.8) : 0.8f);
-                              p->mixer[(size_t)targetCh] = { true, (int)cm.getProperty("preset", -1), std::max(0.05f, vol), (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
-                          }
-                      }
                       for (int ch = 0; ch < 16; ++ch) {
-                          if (p->mixer[(size_t)ch].present) continue;
                           auto cm = mix.getProperty(juce::String(ch), {});
                           if (cm.isObject()) {
                               float vol = cm.hasProperty("volume") ? (float)(double)cm.getProperty("volume", 0.8)
                                         : (cm.hasProperty("gain") ? (float)(double)cm.getProperty("gain", 0.8) : 0.8f);
-                              p->mixer[(size_t)ch] = { true, (int)cm.getProperty("preset", -1), std::max(0.05f, vol), (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
+                              p->mixer[(size_t)ch] = { true, (int)cm.getProperty("preset", -1), juce::jlimit(0.05f, 1.0f, vol), (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
                           }
                       }
                       if (auto* mixerObj = mix.getDynamicObject()) {
@@ -2595,12 +2625,12 @@ jobs:
                                   auto* chObj = chItem.getDynamicObject();
                                   if (!chObj) continue;
                                   int rawCh = (int)chObj->getProperty("channel");
-                                  int ch = juce::jlimit(0, 15, (rawCh >= 1 && rawCh <= 16) ? rawCh - 1 : rawCh);
+                                  int ch = juce::jlimit(0, 15, rawCh);
                                   int prog = juce::jlimit(0, 127, (int)chObj->getProperty("program"));
                                   float gain = chObj->hasProperty("gain") ? (float)(double)chObj->getProperty("gain")
                                                                           : (float)(double)chObj->getProperty("volume");
                                   float pan = (float)(double)chObj->getProperty("pan");
-                                  p->mixer[(size_t)ch] = { true, prog, std::max(0.05f, gain), pan, false, 0.1f };
+                                  p->mixer[(size_t)ch] = { true, prog, juce::jlimit(0.05f, 1.0f, gain), pan, false, 0.1f };
                               }
                           }
                       }
