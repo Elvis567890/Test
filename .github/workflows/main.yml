@@ -15,7 +15,7 @@ on:
       midi_plan_url:
         description: "Optional isolated MIDI /plan endpoint embedded at build time"
         required: false
-        default: "https://midi-h9mw.onrender.com/plan"
+        default: "https://ai-live-d5us.onrender.com/plan"
         type: string
       access_token:
         description: "Default access token embedded at build time"
@@ -30,23 +30,25 @@ on:
       engine_mode:
         description: "Default engine mode (local_fallback | byo_mrt3 | paid_relay)"
         required: false
-        default: "local_fallback"
+        default: "byo_mrt3"
         type: string
       byo_mrt3_url:
         description: "Optional default BYO neural worker endpoint"
         required: false
-        default: "https://midi-h9mw.onrender.com/plan"
+        default: "https://ai-live-d5us.onrender.com/plan"
         type: string
 
 env:
   JUCE_TAG: 8.0.4
   KOTLIN_VERSION: 1.9.24
   AFRINODE_SERVER_URL: wss://ai-live-d5us.onrender.com/ws/session
-  AFRINODE_MIDI_PLAN_URL: https://midi-h9mw.onrender.com/plan
+  AFRINODE_MIDI_PLAN_URL: https://ai-live-d5us.onrender.com/plan
   AFRINODE_ACCESS_TOKEN: ai-live-band-2024
   AFRINODE_SEND_RAW_AUDIO: "true"
-  AFRINODE_ENGINE_MODE: local_fallback
-  AFRINODE_BYO_MRT3_URL: "https://midi-h9mw.onrender.com/plan"
+  AFRINODE_ENGINE_MODE: byo_mrt3
+  AFRINODE_BYO_MRT3_URL: "https://ai-live-d5us.onrender.com/plan"
+  MIDI_CACHE_TTL_SEC: "45"
+  MIDI_BUCKET_BPM: "2.0"
 
 jobs:
   check-render-backend:
@@ -77,7 +79,7 @@ jobs:
 
           MIDI_HEALTH_URL="${AFRINODE_MIDI_PLAN_URL%/plan}/health"
           echo "Checking isolated MIDI health: $MIDI_HEALTH_URL"
-          curl -fsS -m 20 "$MIDI_HEALTH_URL" || echo "::warning::midi-h9mw /health probe skipped/sleeping."
+          curl -fsS -m 20 "$MIDI_HEALTH_URL" || echo "::warning::midi health probe skipped/sleeping."
 
   prepare-sources:
     runs-on: ubuntu-latest
@@ -128,11 +130,24 @@ jobs:
             echo "AFRINODE_BYO_MRT3_URL=$BYO_URL" >> "$GITHUB_ENV"
           fi
 
-      - name: Write full application sources, deterministic DSP server, session/metering layer, Render deployment manifests, and baseline docs
+      - name: Preserve existing ZeroGPU sidecar files and write full application sources
         run: |
           set -euo pipefail
+          mkdir -p /tmp/sidecar_backup
+          for sidecar_file in server/client.py server/hf_midi_cache.py server/sidecar_frame.py client.py hf_midi_cache.py sidecar_frame.py; do
+            if [ -f "$sidecar_file" ]; then
+              cp "$sidecar_file" "/tmp/sidecar_backup/$(basename "$sidecar_file")"
+            fi
+          done
+
           rm -rf Source assets server android_bridge
           mkdir -p Source assets server .cache/sf2 android_bridge/java/com/ailive/band android_bridge/cpp
+
+          for base_name in client.py hf_midi_cache.py sidecar_frame.py; do
+            if [ -f "/tmp/sidecar_backup/$base_name" ]; then
+              cp "/tmp/sidecar_backup/$base_name" "server/$base_name"
+            fi
+          done
 
           cat > .gitignore <<'EOF'
           build-linux/
@@ -164,9 +179,13 @@ jobs:
                 - key: AFRINODE_ACCESS_TOKEN
                   value: ai-live-band-2024
                 - key: AFRINODE_ENGINE_MODE
-                  value: local_fallback
+                  value: byo_mrt3
                 - key: AFRINODE_BYO_MRT3_URL
-                  value: https://midi-h9mw.onrender.com/plan
+                  value: https://ai-live-d5us.onrender.com/plan
+                - key: MIDI_CACHE_TTL_SEC
+                  value: "45"
+                - key: MIDI_BUCKET_BPM
+                  value: "2.0"
                 - key: AFRINODE_SIDECAR_TIMEOUT_SEC
                   value: "5.0"
                 - key: AFRINODE_DB_PATH
@@ -191,7 +210,7 @@ jobs:
           RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r /app/server/requirements.txt
 
           COPY server /app/server
-          ENV PYTHONPATH=/app
+          ENV PYTHONPATH=/app:/app/server
 
           EXPOSE 10000
           CMD ["sh", "-c", "uvicorn server.app:app --host 0.0.0.0 --port ${PORT:-10000}"]
@@ -435,6 +454,8 @@ jobs:
           import os
           import sqlite3
           import struct
+          import sys
+          import threading
           import time
           import uuid
           from collections import deque
@@ -448,8 +469,22 @@ jobs:
           from fastapi.responses import JSONResponse
           from pydantic import BaseModel
 
+          _SERVER_DIR = str(Path(__file__).resolve().parent)
+          if _SERVER_DIR not in sys.path:
+              sys.path.insert(0, _SERVER_DIR)
+
           from server.arranger import _normalize_plan_endpoint, build_arrangement_plan, try_neural_worker_plan
           from server.live_dsp import analyze_raw1_pcm, estimate_key_music21
+
+          try:
+              from hf_midi_cache import get_cached_midi_plan as _hf_get_cached_midi_plan
+          except Exception:
+              _hf_get_cached_midi_plan = None
+
+          try:
+              from sidecar_frame import build_sidecar_frame as _hf_build_sidecar_frame
+          except Exception:
+              _hf_build_sidecar_frame = None
 
           logger = logging.getLogger("afrinode.server")
 
@@ -460,6 +495,8 @@ jobs:
           TEMPO_RECONSTRUCT_BPM = 7.0
           VOICE_HOLD_SEC = 1.8
           SIDECAR_LIVE_TIMEOUT_SEC = float(os.getenv("AFRINODE_SIDECAR_TIMEOUT_SEC", "5.0"))
+          MIDI_CACHE_TTL_SEC = float(os.getenv("MIDI_CACHE_TTL_SEC", "45"))
+          MIDI_BUCKET_BPM = float(os.getenv("MIDI_BUCKET_BPM", "2.0"))
           NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
           STYLE_PRESETS: Dict[str, Dict[str, int]] = {
               "Gospel": {"drums": 0, "bass": 34, "piano": 0, "epiano": 4, "ac_guitar": 25, "el_guitar": 27, "organ": 16, "strings": 48, "pad": 89, "lead": 66, "perc": 114},
@@ -472,6 +509,105 @@ jobs:
               "Rock": {"drums": 0, "bass": 34, "piano": 1, "epiano": 4, "ac_guitar": 25, "el_guitar": 29, "organ": 18, "strings": 48, "pad": 91, "lead": 30, "perc": 47},
               "Slow Worship": {"drums": 0, "bass": 32, "piano": 0, "epiano": 5, "ac_guitar": 24, "el_guitar": 27, "organ": 19, "strings": 48, "pad": 91, "lead": 73, "perc": 47},
           }
+
+          _SIDECAR_LOCK = threading.Lock()
+          _SIDECAR_IN_FLIGHT: set[Tuple[int, int, int]] = set()
+          _SIDECAR_PLANS: Dict[Tuple[int, int, int], Tuple[float, Dict[str, Any]]] = {}
+
+          def _midi_bucket_key(tempo_bpm: float, bars: int, seed: int) -> Tuple[int, int, int]:
+              step = max(MIDI_BUCKET_BPM, 0.1)
+              return (int(round(float(tempo_bpm) / step)), int(bars), int(seed))
+
+          def _background_zerogpu_refresh(tempo_bpm: float, bars: int, seed: int) -> None:
+              key = _midi_bucket_key(tempo_bpm, bars, seed)
+              try:
+                  if _hf_get_cached_midi_plan is None:
+                      return
+                  plan = _hf_get_cached_midi_plan(
+                      tempo_bpm=tempo_bpm,
+                      bars=bars,
+                      seed=seed,
+                      ttl_sec=MIDI_CACHE_TTL_SEC,
+                      bucket_bpm=MIDI_BUCKET_BPM,
+                  )
+                  if isinstance(plan, dict) and plan.get("source_model") != "local_fallback":
+                      with _SIDECAR_LOCK:
+                          _SIDECAR_PLANS[key] = (time.monotonic(), dict(plan))
+              except Exception as exc:
+                  logger.warning("zerogpu background refresh failed: %s", exc)
+              finally:
+                  with _SIDECAR_LOCK:
+                      _SIDECAR_IN_FLIGHT.discard(key)
+
+          def get_nonblocking_zerogpu_plan(tempo_bpm: float, bars: int = 2, seed: int = 1, vocal_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+              key = _midi_bucket_key(tempo_bpm, bars, seed)
+              now = time.monotonic()
+              with _SIDECAR_LOCK:
+                  exact = _SIDECAR_PLANS.get(key)
+                  cache_hit = exact is not None and (now - exact[0]) <= MIDI_CACHE_TTL_SEC
+                  plan_entry = exact[1] if exact is not None else None
+                  if plan_entry is None:
+                      best_ts = -1.0
+                      for ts, cand in _SIDECAR_PLANS.values():
+                          if ts > best_ts:
+                              best_ts = ts
+                              plan_entry = cand
+                  spawn = _hf_get_cached_midi_plan is not None and (not cache_hit) and (key not in _SIDECAR_IN_FLIGHT)
+                  if spawn:
+                      _SIDECAR_IN_FLIGHT.add(key)
+              if spawn:
+                  threading.Thread(
+                      target=_background_zerogpu_refresh,
+                      args=(tempo_bpm, bars, seed),
+                      daemon=True,
+                  ).start()
+
+              if plan_entry is not None:
+                  return {
+                      "type": "plan",
+                      "plan_source": "zerogpu",
+                      "source": "zerogpu",
+                      "cache_hit": cache_hit,
+                      "retry_next_bar": False,
+                      "tempo_bpm": float(tempo_bpm),
+                      "bars": int(bars),
+                      "seed": int(seed),
+                      "events": plan_entry.get("events", []),
+                      "mixer": plan_entry.get("mixer", {}),
+                      "vocal": vocal_meta or {},
+                  }
+
+              if _hf_build_sidecar_frame is not None:
+                  try:
+                      frame = _hf_build_sidecar_frame(
+                          tempo_bpm=tempo_bpm,
+                          bars=bars,
+                          seed=seed,
+                          vocal_meta=vocal_meta or {},
+                          ttl_sec=MIDI_CACHE_TTL_SEC,
+                          bucket_bpm=MIDI_BUCKET_BPM,
+                      )
+                      if isinstance(frame, dict):
+                          frame.setdefault("type", "plan")
+                          frame.setdefault("plan_source", frame.get("source", "fallback"))
+                          frame.setdefault("retry_next_bar", True)
+                          return frame
+                  except Exception:
+                      pass
+
+              return {
+                  "type": "plan",
+                  "plan_source": "fallback",
+                  "source": "fallback",
+                  "cache_hit": False,
+                  "retry_next_bar": True,
+                  "tempo_bpm": float(tempo_bpm),
+                  "bars": int(bars),
+                  "seed": int(seed),
+                  "events": [],
+                  "mixer": {str(i): {"preset": 0 if i == 9 else 0, "volume": 0.85 if i == 9 else 0.5, "pan": 0.0, "mute": False, "fade": 0.15} for i in range(16)},
+                  "vocal": vocal_meta or {},
+              }
 
           def normalize_mixer_16(raw_mixer: Any, fallback_mixer: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
               out: Dict[str, Dict[str, Any]] = {str(i): dict(fallback_mixer[str(i)]) for i in range(16)}
@@ -530,13 +666,13 @@ jobs:
               IDLE = "IDLE"; AUTHED = "AUTHED"; STREAMING = "STREAMING"; PAUSED_ON_DROP = "PAUSED_ON_DROP"; SETTLED = "SETTLED"
 
           class SessionRecord(BaseModel):
-              session_id: str; user_id: str; engine_mode: str = "local_fallback"; worker_url: Optional[str] = None
+              session_id: str; user_id: str; engine_mode: str = "byo_mrt3"; worker_url: Optional[str] = None
               state: SessionState = SessionState.IDLE; remaining_seconds: int = 3600; billed_seconds: int = 0
               active_started_at: Optional[float] = None; last_heartbeat_at: Optional[float] = None; created_at: float
               voiced_listen_sec: float = 0.0; groove_locked: bool = False; locked_tempo: Optional[float] = None; last_tick_at: Optional[float] = None
 
           class AuthRequest(BaseModel):
-              user_id: str = "demo_user"; engine_mode: str = "local_fallback"; worker_url: Optional[str] = None
+              user_id: str = "demo_user"; engine_mode: str = "byo_mrt3"; worker_url: Optional[str] = None
 
           class AuthResponse(BaseModel):
               session_id: str; state: SessionState; remaining_seconds: int; engine_mode: str; worker_url: Optional[str] = None
@@ -714,10 +850,17 @@ jobs:
               worker_url = DEFAULT_BYO_MRT3_URL or None
               return JSONResponse({
                   "ok": True, "engine": "librosa+music21+neural", "pattern_memory": False,
+                  "sidecar_wired": _hf_get_cached_midi_plan is not None,
                   "worker_configured": bool(worker_url), "neural_worker_configured": bool(worker_url),
                   "sidecar_url_set": bool(worker_url),
                   "db_persistent": balances.persistent, "active_sessions": len(SESSIONS), "ts": time.time(),
               })
+
+          @app.get("/plan")
+          async def plan_endpoint(tempo_bpm: float = 120.0, bars: int = 2, seed: int = 1) -> JSONResponse:
+              frame = await asyncio.to_thread(get_nonblocking_zerogpu_plan, tempo_bpm, bars, seed, {})
+              frame["mixer"] = normalize_mixer_16(frame.get("mixer"), build_plan({"tempo": tempo_bpm})["mixer"])
+              return JSONResponse(frame)
 
           @app.post("/session/auth", response_model=AuthResponse)
           async def auth_session(req: AuthRequest) -> AuthResponse:
@@ -747,7 +890,7 @@ jobs:
               await ws.accept()
               session_id = ws.query_params.get("session_id") or str(uuid.uuid4())
               user_id = ws.query_params.get("user_id") or "demo_user"
-              engine_mode = ws.query_params.get("engine_mode") or "local_fallback"
+              engine_mode = ws.query_params.get("engine_mode") or "byo_mrt3"
               worker_url = (ws.query_params.get("worker_url") or DEFAULT_BYO_MRT3_URL or "").strip() or None
               rec = SESSIONS.get(session_id)
               if not rec:
@@ -825,6 +968,17 @@ jobs:
                           arr_plan = await try_neural_worker_plan(arr_plan, worker_url=rec.worker_url, timeout_s=SIDECAR_LIVE_TIMEOUT_SEC)
                       prev_arranger_plan = arr_plan
                       plan = build_plan(latest_state, cue=cue, groove_locked=rec.groove_locked, locked_tempo=rec.locked_tempo, tempo_reconstructed=tempo_reconstructed, dsp_override=dsp)
+                      sidecar_frame = await asyncio.to_thread(
+                          get_nonblocking_zerogpu_plan,
+                          tempo_in,
+                          int(latest_state.get("bars", 2)),
+                          int(latest_state.get("seed", 1)),
+                          {"singing": singing_in, "pcm_rms": round(last_pcm_rms, 4)},
+                      )
+                      if sidecar_frame.get("source") == "zerogpu" and sidecar_frame.get("events"):
+                          plan["events"] = sidecar_frame["events"]
+                          plan["plan_source"] = "zerogpu"
+                          plan["mixer"] = normalize_mixer_16(sidecar_frame.get("mixer"), plan["mixer"])
                       if rec.engine_mode == "byo_mrt3" and rec.worker_url:
                           worker_payload = {
                               "session_id": rec.session_id,
@@ -885,7 +1039,7 @@ jobs:
                   juce::String defUrl = juce::String(AFRINODE_DEFAULT_MIDI_PLAN_URL).trim(); if (defUrl.isNotEmpty()) return defUrl;
                  #endif
                   juce::String stored = load().getValue("midiPlanUrl_v1", "").trim(); if (stored.isNotEmpty()) return stored;
-                  return juce::String("https://midi-h9mw.onrender.com/plan");
+                  return juce::String("https://ai-live-d5us.onrender.com/plan");
               }
               static juce::String accessToken() {
                   if (const char* envTok = std::getenv("AFRINODE_ACCESS_TOKEN")) { juce::String t = juce::String::fromUTF8(envTok).trim(); if (t.isNotEmpty()) return t; }
@@ -901,7 +1055,7 @@ jobs:
                   juce::String defMode = juce::String(AFRINODE_DEFAULT_ENGINE_MODE).trim(); if (defMode.isNotEmpty()) return defMode;
                  #endif
                   juce::String stored = load().getValue("engineMode_v2", "").trim(); if (stored.isNotEmpty()) return stored;
-                  return juce::String("local_fallback");
+                  return juce::String("byo_mrt3");
               }
               static juce::String byoMrt3Url() {
                   if (const char* envUrl = std::getenv("AFRINODE_BYO_MRT3_URL")) { juce::String u = juce::String::fromUTF8(envUrl).trim(); if (u.isNotEmpty()) return u; }
@@ -909,7 +1063,7 @@ jobs:
                   juce::String defByo = juce::String(AFRINODE_DEFAULT_BYO_MRT3_URL).trim(); if (defByo.isNotEmpty()) return defByo;
                  #endif
                   juce::String stored = load().getValue("byoMrt3Url_v2", "").trim(); if (stored.isNotEmpty()) return stored;
-                  return juce::String("");
+                  return juce::String("https://ai-live-d5us.onrender.com/plan");
               }
               static bool sendRawAudio() {
                   if (const char* envRaw = std::getenv("AFRINODE_SEND_RAW_AUDIO")) {
@@ -1149,7 +1303,7 @@ jobs:
               auto* root = parsed.getDynamicObject();
               if (root == nullptr)
               {
-                  report.warnings.add ("midi-h9mw: root JSON is not an object.");
+                  report.warnings.add ("midi-plan: root JSON is not an object.");
                   return report;
               }
 
@@ -1158,10 +1312,10 @@ jobs:
               if (root->hasProperty ("elapsed_ms"))
                   report.serverElapsedMs = (double) root->getProperty ("elapsed_ms");
               else
-                  report.warnings.add ("midi-h9mw: missing elapsed_ms.");
+                  report.warnings.add ("midi-plan: missing elapsed_ms.");
 
               if (report.decodeStatus != "ok" || ! report.brainLoaded)
-                  report.warnings.add ("midi-h9mw: status=" + report.decodeStatus);
+                  report.warnings.add ("midi-plan: status=" + report.decodeStatus);
 
               if (auto* mixer = root->getProperty ("mixer").getDynamicObject())
               {
@@ -1175,7 +1329,7 @@ jobs:
               }
               else
               {
-                  report.warnings.add ("midi-h9mw: missing top-level mixer object.");
+                  report.warnings.add ("midi-plan: missing top-level mixer object.");
               }
 
               if (auto* events = root->getProperty ("events").getArray())
@@ -1198,7 +1352,7 @@ jobs:
                       int mappedChannel = juce::jlimit (0, 15, ev.rawChannel);
                       if (! report.mixerChannels.isEmpty() && ! report.mixerChannels.contains (mappedChannel))
                       {
-                          report.warnings.add ("midi-h9mw: event " + juce::String (i)
+                          report.warnings.add ("midi-plan: event " + juce::String (i)
                                                + " channel " + juce::String (mappedChannel)
                                                + " not in mixer.channels; clamped to 0.");
                           mappedChannel = 0;
@@ -1209,7 +1363,7 @@ jobs:
               }
               else
               {
-                  report.warnings.add ("midi-h9mw: missing events array.");
+                  report.warnings.add ("midi-plan: missing events array.");
               }
 
               report.ok = (! report.events.empty() && report.brainLoaded && report.decodeStatus == "ok");
@@ -1227,7 +1381,7 @@ jobs:
               const auto trimmedUrl = endpointUrl.trim();
               if (trimmedUrl.isEmpty())
               {
-                  result.report.warnings.add ("midi-h9mw: endpoint URL empty.");
+                  result.report.warnings.add ("midi-plan: endpoint URL empty.");
                   return result;
               }
 
@@ -1463,9 +1617,9 @@ jobs:
                       if (!self) return;
                       self->midiPlanProbeInFlight.store(false);
                       if (res.httpOk && res.report.ok)
-                          DBG("midi-h9mw shadow ok: events=" + juce::String((int) res.report.events.size()) + " warnings=" + juce::String(res.report.warnings.size()));
+                          DBG("midi-plan shadow ok: events=" + juce::String((int) res.report.events.size()) + " warnings=" + juce::String(res.report.warnings.size()));
                       else
-                          DBG("midi-h9mw shadow warn: status=" + juce::String(res.httpStatus) + " " + res.report.warnings.joinIntoString(" | "));
+                          DBG("midi-plan shadow warn: status=" + juce::String(res.httpStatus) + " " + res.report.warnings.joinIntoString(" | "));
                   });
               });
           }
@@ -1641,14 +1795,14 @@ jobs:
           cat > AFRINODE_FULL_BAND_BASELINE.md <<'EOF'
           # AFRINODE AI Live Band — Baseline Audit
           - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth, LiveBandSessionController, MidiPlanClient, BandFrameTempoHelper.
-          - Server Engine: Deterministic librosa + music21 + neural DSP/theory arranger (server/live_dsp.py, server/neural_arranger.py, server/arranger.py, server/app.py), zero PatternMemory.
+          - Server Engine: Deterministic librosa + music21 + neural DSP/theory arranger (server/live_dsp.py, server/neural_arranger.py, server/arranger.py, server/app.py) with non-blocking ZeroGPU sidecar cache (client.py, hf_midi_cache.py, sidecar_frame.py).
           - Transport (Arranger): OkHttp WSS bridge on Android (system TLS), ixwebsocket on desktop/Linux.
-          - Engine Routing: Local Fallback (default), optional BYO neural worker via WorkerAdapter, Paid Cloud Relay (metered), plus shadow /plan contract checks against midi-h9mw.
+          - Engine Routing: BYO neural / sidecar routing to ai-live-d5us with local fallback, plus shadow /plan contract checks.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_ROADMAP.md <<'EOF'
           # AFRINODE AI Live Band — Development Roadmap
-          - M1..M6 completed. Deterministic librosa+music21+neural engine + GrooveLock + session/metering state machine wired in server/app.py and LiveBandSessionController.h; shadow midi-h9mw contract adapter added in Source/MidiPlanClient.*.
+          - M1..M6 completed. Deterministic librosa+music21+neural engine + GrooveLock + session/metering state machine + non-blocking ZeroGPU sidecar wired in server/app.py and LiveBandSessionController.h.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_PROGRESS.json <<'EOF'
@@ -1722,7 +1876,7 @@ jobs:
               }
               void switchToFallback() { usingFallback.store(true); if (fallbackEngine != nullptr) fallbackEngine->connect("local://soundfont"); }
               void notify() { if (onStatusChanged) onStatusChanged(state.load(), usingFallback.load() ? EngineMode::LocalFallback : activeMode, remainingSeconds.load()); }
-              EngineMode activeMode = EngineMode::LocalFallback; juce::String relayBaseUrl = "https://ai-live-d5us.onrender.com";
+              EngineMode activeMode = EngineMode::ByoMrt3; juce::String relayBaseUrl = "https://ai-live-d5us.onrender.com";
               juce::String currentUserId; juce::String byoWorkerUrl;
               EngineAdapter* primaryEngine = nullptr; EngineAdapter* fallbackEngine = nullptr;
               std::atomic<SessionState> state { SessionState::Idle }; std::atomic<bool> usingFallback { true }; std::atomic<int> remainingSeconds { 3600 };
@@ -2774,7 +2928,7 @@ jobs:
                       p->mixer[1] = { true, 33, 0.78f, -0.1f, false, 0.2f }; p->mixer[2] = { true, 0, 0.72f, -0.25f, false, 0.2f }; p->mixer[9] = { true, 0, 0.80f, 0.0f, false, 0.2f };
                       for (const auto& r : *roles) if (r.toString().toLowerCase() == "lead") p->mixer[5] = { true, 73, 0.70f, 0.15f, false, 0.2f };
                   }
-                  if (msgType == "band_frame") {
+                  if (msgType == "band_frame" || msgType == "plan" || msgType == "midi_plan") {
                       if (auto* planObj = parsed.getDynamicObject()) {
                           juce::MidiBuffer frameMidi;
                           const double liveBpm = lockedTempo.load() > 1.0 ? lockedTempo.load() : p->tempo;
@@ -2845,7 +2999,7 @@ jobs:
           endif()
           set(_default_midi_plan_url "$ENV{AFRINODE_MIDI_PLAN_URL}")
           if(_default_midi_plan_url STREQUAL "")
-              set(_default_midi_plan_url "https://midi-h9mw.onrender.com/plan")
+              set(_default_midi_plan_url "https://ai-live-d5us.onrender.com/plan")
           endif()
           set(_default_ws_token "$ENV{AFRINODE_ACCESS_TOKEN}")
           if(_default_ws_token STREQUAL "")
@@ -2853,7 +3007,7 @@ jobs:
           endif()
           set(_default_engine_mode "$ENV{AFRINODE_ENGINE_MODE}")
           if(_default_engine_mode STREQUAL "")
-              set(_default_engine_mode "local_fallback")
+              set(_default_engine_mode "byo_mrt3")
           endif()
           set(_default_byo_url "$ENV{AFRINODE_BYO_MRT3_URL}")
           set(_default_raw_audio "$ENV{AFRINODE_SEND_RAW_AUDIO}")
@@ -3027,7 +3181,7 @@ jobs:
               norm = normalize_mixer_16({"channels": [{"channel": 0, "program": 0, "gain": 0.8, "pan": 0.0}, {"channel": 9, "program": 0, "gain": 0.9, "pan": 0.0}]}, fallback_mix)
               assert len(norm) == 16 and norm["9"]["preset"] == 0 and norm["9"]["volume"] >= 0.05
               routes = {r.path for r in app.routes}
-              assert {"/", "/health", "/session/auth", "/ws/session"}.issubset(routes)
+              assert {"/", "/health", "/plan", "/session/auth", "/ws/session"}.issubset(routes)
               print("SERVER_CONTRACT_OK", sorted(routes))
           except ModuleNotFoundError as exc:
               print(f"::warning::Skipping runtime FastAPI contract import ({exc}); AST checks passed.")
