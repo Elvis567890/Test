@@ -128,11 +128,72 @@ jobs:
             echo "AFRINODE_BYO_MRT3_URL=$BYO_URL" >> "$GITHUB_ENV"
           fi
 
-      - name: Write full application sources, deterministic DSP server, session/metering layer, and baseline docs
+      - name: Write full application sources, deterministic DSP server, session/metering layer, Render deployment manifests, and baseline docs
         run: |
           set -euo pipefail
           rm -rf Source assets server android_bridge
           mkdir -p Source assets server .cache/sf2 android_bridge/java/com/ailive/band android_bridge/cpp
+
+          cat > .gitignore <<'EOF'
+          build-linux/
+          build-win/
+          build-android-arm64-v8a/
+          Builds/
+          dist/
+          dist-win/
+          apk-dist/
+          prepared-tree.tar.gz
+          artifacts-*.zip
+          AILiveBand-android.zip
+          .cache/
+          __pycache__/
+          *.pyc
+          *.db
+          EOF
+
+          cat > render.yaml <<'EOF'
+          services:
+            - type: web
+              name: ai-live-band-backend
+              runtime: python
+              plan: starter
+              buildCommand: pip install --upgrade pip && pip install -r server/requirements.txt
+              startCommand: uvicorn server.app:app --host 0.0.0.0 --port $PORT
+              healthCheckPath: /health
+              envVars:
+                - key: AFRINODE_ACCESS_TOKEN
+                  value: ai-live-band-2024
+                - key: AFRINODE_ENGINE_MODE
+                  value: local_fallback
+                - key: AFRINODE_BYO_MRT3_URL
+                  value: https://midi-h9mw.onrender.com/plan
+                - key: AFRINODE_DB_PATH
+                  value: /tmp/afrinode_sessions.db
+                - key: PYTHON_VERSION
+                  value: 3.11.9
+          EOF
+
+          cat > server/Dockerfile <<'EOF'
+          FROM python:3.11-slim
+
+          ENV PYTHONDONTWRITEBYTECODE=1 \
+              PYTHONUNBUFFERED=1
+
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+              libsndfile1 \
+              ffmpeg \
+              && rm -rf /var/lib/apt/lists/*
+
+          WORKDIR /app
+          COPY server/requirements.txt /app/server/requirements.txt
+          RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r /app/server/requirements.txt
+
+          COPY server /app/server
+          ENV PYTHONPATH=/app
+
+          EXPOSE 10000
+          CMD ["sh", "-c", "uvicorn server.app:app --host 0.0.0.0 --port ${PORT:-10000}"]
+          EOF
 
           cat > server/requirements.txt <<'EOF'
           fastapi>=0.115.0
@@ -515,7 +576,7 @@ jobs:
                       rec.locked_tempo = round(tempo, 1); reconstructed = True
               return reconstructed
 
-          app = FastAPI(title="AFRINODE Live Band Backend", version="1.3.1")
+          app = FastAPI(title="AFRINODE Live Band Backend", version="1.3.0")
 
           def parse_root_pc(chord: str, fallback: int = 0) -> int:
               c = (chord or "").strip()
@@ -575,7 +636,7 @@ jobs:
                   "6": {"preset": presets["organ"], "volume": 0.60 if section in ("chorus", "bridge") else 0.2, "pan": -0.35, "mute": False, "fade": 0.2},
                   "7": {"preset": presets["strings"], "volume": 0.65 if section in ("chorus", "bridge") else 0.15, "pan": 0.3, "mute": False, "fade": 0.2},
                   "8": {"preset": presets["pad"], "volume": 0.45, "pan": 0.0, "mute": False, "fade": 0.2},
-                  "9": {"preset": 0, "bank": 128, "is_drums": True, "label": "Drums", "volume": 0.25 if section == "breakdown" else min(0.92, 0.55 + 0.35 * energy), "pan": 0.0, "mute": False, "fade": 0.2},
+                  "9": {"preset": presets["drums"], "volume": 0.25 if section == "breakdown" else min(0.92, 0.55 + 0.35 * energy), "pan": 0.0, "mute": False, "fade": 0.2},
                   "10": {"preset": presets["lead"], "volume": 0.55 if (not singing and phrase_end) else 0.08, "pan": 0.15, "mute": False, "fade": 0.2},
                   "11": {"preset": presets["perc"], "volume": 0.45 if style == "Afro-Gospel" else 0.08, "pan": 0.55, "mute": False, "fade": 0.2},
                   "12": {"preset": presets["organ"], "volume": 0.15, "pan": -0.3, "mute": False, "fade": 0.2},
@@ -819,7 +880,7 @@ jobs:
               int velocity = 80;
               double timingSec = 0.0;
               double durationSec = 0.25;
-              int channel = 1;
+              int channel = 1; // 1..16 in JUCE
               int program = 0;
           };
 
@@ -918,12 +979,12 @@ jobs:
                       double durVal = evObj->hasProperty("duration") ? (double) evObj->getProperty("duration") : 0.25;
                       ev.durationSec = std::isfinite(durVal) ? std::max(0.02, durVal) : 0.25;
 
+                      // Canonical 0-based channel (0..15, drums=9) -> JUCE 1..16 MIDI message channel
                       int rawCh = evObj->hasProperty("channel") ? (int) evObj->getProperty("channel") : 0;
                       const int ch0 = juce::jlimit(0, 15, rawCh);
                       ev.channel = ch0 + 1;
-                      int progVal = (ch0 == 9) ? 0
-                                    : (evObj->hasProperty("program") ? (int) evObj->getProperty("program")
-                                    : (evObj->hasProperty("gm_program") ? (int) evObj->getProperty("gm_program") : 0));
+                      int progVal = evObj->hasProperty("program") ? (int) evObj->getProperty("program")
+                                    : (evObj->hasProperty("gm_program") ? (int) evObj->getProperty("gm_program") : 0);
                       ev.program = juce::jlimit(0, 127, progVal);
                       bandEvents.add(ev);
                   }
@@ -940,7 +1001,7 @@ jobs:
                               continue;
                           int rawCh = (int) chObj->getProperty("channel");
                           const int ch0 = juce::jlimit(0, 15, rawCh);
-                          int prog = (ch0 == 9) ? 0 : juce::jlimit(0, 127, (int) chObj->getProperty("program"));
+                          int prog = juce::jlimit(0, 127, (int) chObj->getProperty("program"));
                           float gain = chObj->hasProperty("gain") ? (float) (double) chObj->getProperty("gain")
                                        : (float) (double) chObj->getProperty("volume");
                           float pan = (float) (double) chObj->getProperty("pan");
@@ -955,7 +1016,7 @@ jobs:
                           auto* chObj = chVar.getDynamicObject();
                           if (chObj == nullptr)
                               continue;
-                          int prog = (ch0 == 9) ? 0 : juce::jlimit(0, 127, (int) chObj->getProperty("preset"));
+                          int prog = juce::jlimit(0, 127, (int) chObj->getProperty("preset"));
                           float gain = chObj->hasProperty("volume") ? (float) (double) chObj->getProperty("volume")
                                        : (float) (double) chObj->getProperty("gain");
                           float pan = (float) (double) chObj->getProperty("pan");
@@ -1279,26 +1340,27 @@ jobs:
                   s->setRange(0.0, 1.0, 0.01); s->setValue(0.8, juce::dontSendNotification);
                   s->onValueChange = [this, ch, s]() { scheduler.queueSliderChange(ch, juce::jlimit(0.05f, 1.0f, (float)s->getValue())); };
                   channelSliders.add(s); addAndMakeVisible(s);
-                  auto* l = new juce::Label(); l->setText(ch == 9 ? "10:Drums" : ("Ch" + juce::String(ch + 1)), juce::dontSendNotification);
+                  auto* l = new juce::Label(); l->setText("Ch" + juce::String(ch + 1), juce::dontSendNotification);
                   l->setJustificationType(juce::Justification::centred); channelLabels.add(l); addAndMakeVisible(l);
               }
               sessionController.configure(parseEngineMode(AppConfig::engineMode()), AppConfig::serverUrl(), sessionId, AppConfig::byoMrt3Url());
               arranger = std::make_unique<Arranger>();
               arranger->onBandFrameMidi = [this](const juce::MidiBuffer& frameMidi) {
-                  scheduler.setServerPlanFresh(scheduler.getCurrentBar(), juce::Time::getMillisecondCounterHiRes());
+                  RawPlan p;
+                  p.bar = scheduler.getCurrentBar() + 1;
+                  p.tempo = scheduler.getTempo();
+                  for (int ch = 0; ch < 16; ++ch)
+                      p.mixer[ch] = { true, -1, 0.8f, 0.0f, false, 0.05f };
                   for (const auto meta : frameMidi) {
                       const auto& msg = meta.getMessage();
-                      if (msg.isNoteOn()) {
-                          RawPlan p;
-                          p.bar = scheduler.getCurrentBar() + 1;
-                          p.tempo = scheduler.getTempo();
+                      if (msg.isNoteOn() && p.numEvents < kMaxEventsPerBar) {
                           const int ch0 = juce::jlimit(0, 15, msg.getChannel() - 1);
-                          p.events[0] = { p.bar, 0.0, ch0, msg.getNoteNumber(), msg.getFloatVelocity(), 0.25, 0 };
-                          p.numEvents = 1;
-                          p.mixer[ch0] = { true, ch0 == 9 ? 0 : -1, 0.8f, 0.0f, false, 0.05f };
-                          scheduler.queuePlan(p);
+                          const double beatOffset = juce::jlimit(0.0, 3.75, (double) meta.samplePosition / std::max(1.0, currentSampleRate.load()) * (p.tempo / 60.0));
+                          p.events[p.numEvents++] = { p.bar, beatOffset, ch0, msg.getNoteNumber(), msg.getFloatVelocity(), 0.25, 0 };
                       }
                   }
+                  if (p.numEvents > 0)
+                      scheduler.queuePlan(p);
               };
               localFallbackAdapter = std::make_unique<LocalFallbackAdapter>(bandEngine, scheduler, synth, styleComboBox, currentEnergy, currentLiveMidi, currentSinging);
               sessionController.startSession(arranger.get(), localFallbackAdapter.get());
@@ -1308,33 +1370,19 @@ jobs:
           MainComponent::~MainComponent() { stopTimer(); stopAudio(); sessionController.settleSession(); if (arranger) arranger->stop(); }
           void MainComponent::paint(juce::Graphics& g) { g.fillAll(juce::Colour(0xff14161a)); }
           void MainComponent::resized() {
-              auto area = getLocalBounds().reduced(6);
-              auto r1 = area.removeFromTop(34); startButton.setBounds(r1.removeFromLeft(74).reduced(2)); settingsButton.setBounds(r1.removeFromLeft(70).reduced(2)); speakerModeToggle.setBounds(r1.reduced(2));
-              auto r2 = area.removeFromTop(30); int cw = std::max(54, area.getWidth() / 4);
+              auto area = getLocalBounds().reduced(8);
+              auto r1 = area.removeFromTop(36); startButton.setBounds(r1.removeFromLeft(80).reduced(2)); settingsButton.setBounds(r1.removeFromLeft(76).reduced(2)); speakerModeToggle.setBounds(r1.reduced(2));
+              auto r2 = area.removeFromTop(34); int cw = std::max(56, area.getWidth() / 4);
               vampButton.setBounds(r2.removeFromLeft(cw).reduced(2)); dropButton.setBounds(r2.removeFromLeft(cw).reduced(2)); chorusButton.setBounds(r2.removeFromLeft(cw).reduced(2)); fillButton.setBounds(r2.reduced(2));
-              auto r3 = area.removeFromTop(30); followTempoToggle.setBounds(r3.removeFromLeft(156).reduced(2)); styleTitleLabel.setBounds(r3.removeFromLeft(40).reduced(2)); styleComboBox.setBounds(r3.reduced(2));
-              auto infoRow = area.removeFromTop(18);
-              noteLabel.setBounds(infoRow.removeFromLeft(infoRow.getWidth() / 2));
-              chordLabel.setBounds(infoRow);
-              auto infoRow2 = area.removeFromTop(18);
-              keyLabel.setBounds(infoRow2.removeFromLeft(infoRow2.getWidth() / 2));
-              tempoLabel.setBounds(infoRow2);
-              auto infoRow3 = area.removeFromTop(18);
-              rttLabel.setBounds(infoRow3.removeFromLeft(infoRow3.getWidth() / 2));
-              latencyLabel.setBounds(infoRow3);
-              micLevelMeter.setBounds(area.removeFromTop(18).reduced(2));
-              micSensitivitySlider.setBounds(area.removeFromTop(22).reduced(2));
-              tempoSlider.setBounds(area.removeFromTop(22).reduced(2));
-              stateLabel.setBounds(area.removeFromTop(18));
-              speakerHintLabel.setBounds(area.removeFromTop(16));
-              instrumentsLabel.setBounds(area.removeFromTop(18));
-              const int cols = 4, rows = 4;
-              const int colW = std::max(44, area.getWidth() / cols);
-              const int rowH = std::max(84, area.getHeight() / rows);
+              auto r3 = area.removeFromTop(34); followTempoToggle.setBounds(r3.removeFromLeft(160).reduced(2)); styleTitleLabel.setBounds(r3.removeFromLeft(44).reduced(2)); styleComboBox.setBounds(r3.reduced(2));
+              noteLabel.setBounds(area.removeFromTop(22)); chordLabel.setBounds(area.removeFromTop(22)); keyLabel.setBounds(area.removeFromTop(22));
+              tempoLabel.setBounds(area.removeFromTop(22)); rttLabel.setBounds(area.removeFromTop(22)); latencyLabel.setBounds(area.removeFromTop(22));
+              micLevelMeter.setBounds(area.removeFromTop(24).reduced(2)); micSensitivitySlider.setBounds(area.removeFromTop(26).reduced(2)); tempoSlider.setBounds(area.removeFromTop(26).reduced(2));
+              stateLabel.setBounds(area.removeFromTop(22)); speakerHintLabel.setBounds(area.removeFromTop(20)); instrumentsLabel.setBounds(area.removeFromTop(20));
+              int cols = 4, rows = 4, colW = std::max(44, area.getWidth() / cols), rowH = std::max(72, area.getHeight() / rows);
               for (int i = 0; i < channelSliders.size(); ++i) {
-                  auto cell = juce::Rectangle<int>(area.getX() + (i % cols) * colW, area.getY() + (i / cols) * rowH, colW, rowH).reduced(2);
-                  channelLabels[i]->setBounds(cell.removeFromBottom(18));
-                  channelSliders[i]->setBounds(cell.reduced(6, 2));
+                  auto cell = juce::Rectangle<int>(area.getX() + (i % cols) * colW, area.getY() + (i / cols) * rowH, colW, rowH).reduced(3);
+                  channelLabels[i]->setBounds(cell.removeFromBottom(18)); channelSliders[i]->setBounds(cell);
               }
           }
           void MainComponent::dispatchCue(LiveCue cue, const juce::String& cueName) { scheduler.triggerLiveCue(cue); sendState(false, (float)micLevelNormalized, currentLiveMidi.load(), currentSinging.load(), cueName); }
@@ -1379,7 +1427,7 @@ jobs:
               double nowMs = juce::Time::getMillisecondCounterHiRes(); double dtSec = juce::jlimit(0.0, 0.5, (nowMs - lastLockEvalMs) / 1000.0);
               lastLockEvalMs = nowMs; micLevelNormalized = juce::jlimit(0.0, 1.0, (double)currentEnergy.load() * 6.0);
               int curBar = scheduler.getCurrentBar();
-              bool srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 15000.0);
+              bool srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 8000.0);
               if (currentSinging.load()) {
                   voicedListenSec += dtSec; double estTempo = tempoEstimator.estimate().bpm;
                   if (!grooveLockedLocal && voicedListenSec >= 2.5) {
@@ -1450,20 +1498,14 @@ jobs:
               chordLabel.setText("Chord: " + (serverChordText.isNotEmpty() ? serverChordText : chordInference.getChord()), juce::dontSendNotification);
               auto kr = keyEstimator.estimate();
               keyLabel.setText("Key: " + juce::String(GM_KEYS[kr.tonic]) + (kr.isMinor ? "m" : ""), juce::dontSendNotification);
-              srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 15000.0);
+              srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 8000.0);
               if (audioSessionActive.load() && !srvOwns && curBar != lastScheduledLocalBar) {
                   lastScheduledLocalBar = curBar;
                   SingerContext ctx{ scheduler.getTempo(), kr.tonic, kr.isMinor, chordInference.getChord(), SongSection::Verse, (float)micLevelNormalized, currentSinging.load(), currentLiveMidi.load(), phraseEnd, 0.5f, true };
                   scheduler.queuePlan(bandEngine.generateBarPlan(curBar + 1, BandEngine::parseStyle(styleComboBox.getText()), ctx));
               }
               auto snap = scheduler.getInstrumentSnapshot();
-              for (int ch = 0; ch < 16; ++ch) {
-                  if (ch == 9) {
-                      channelLabels[ch]->setText("10:Drums", juce::dontSendNotification);
-                  } else if (snap.ch[ch].present && snap.ch[ch].preset >= 0) {
-                      channelLabels[ch]->setText(juce::String(ch + 1) + ":" + GM_NAMES[juce::jlimit(0, 127, snap.ch[ch].preset)], juce::dontSendNotification);
-                  }
-              }
+              for (int ch = 0; ch < 16; ++ch) if (snap.ch[ch].present && snap.ch[ch].preset >= 0) channelLabels[ch]->setText(juce::String(ch + 1) + ":" + GM_NAMES[juce::jlimit(0, 127, snap.ch[ch].preset)], juce::dontSendNotification);
               if (arranger) {
                   bool lockedNow = grooveLockedLocal || arranger->isGrooveLocked();
                   const char* sfTag = synth.isSoundFontLoaded() ? "SF:OK" : "SF:FAIL";
@@ -1537,7 +1579,7 @@ jobs:
           EOF
 
           cat > AFRINODE_DEVELOPMENT_PROGRESS.json <<'EOF'
-          {"project":"AFRINODE AI Live Band","version":"1.3.1","status":"ready"}
+          {"project":"AFRINODE AI Live Band","version":"1.3.0","status":"ready"}
           EOF
 
           cat > Source/LiveBandSessionController.h <<'EOF'
@@ -1929,7 +1971,7 @@ jobs:
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
-              const juce::String getApplicationVersion() override { return "1.3.1"; }
+              const juce::String getApplicationVersion() override { return "1.3.0"; }
               bool moreThanOneInstanceAllowed() override { return true; }
               void initialise(const juce::String&) override { mainWindow = std::make_unique<MainWindow>(getApplicationName()); }
               void shutdown() override { mainWindow = nullptr; }
@@ -2256,8 +2298,8 @@ jobs:
           void SoundFontSynth::allNotesOff() { if (drySynth) tsf_note_off_all(drySynth); if (wetSynth) tsf_note_off_all(wetSynth); }
           void SoundFontSynth::setInstrument(int ch, int prog) {
               int drums = ch == 9 ? 1 : 0;
-              if (drySynth) tsf_channel_set_presetnumber(drySynth, ch, drums ? 0 : prog, drums);
-              if (wetSynth) tsf_channel_set_presetnumber(wetSynth, ch, drums ? 0 : prog, drums);
+              if (drySynth) tsf_channel_set_presetnumber(drySynth, ch, prog, drums);
+              if (wetSynth) tsf_channel_set_presetnumber(wetSynth, ch, prog, drums);
           }
           void SoundFontSynth::setChannelVolume(int ch, float v) {
               const float safeV = juce::jlimit(0.05f, 1.0f, v);
@@ -2288,7 +2330,7 @@ jobs:
           static constexpr int kMaxEventsPerBar = 64;
           struct ChannelMix { bool present = false; int preset = -1; float volume = 0.8f; float pan = 0.0f; bool mute = false; float fade = 0.0f; };
           struct RawPlan { int bar = -1; double tempo = 120.0; char section[32]{0}; char chord[24]{0}; uint64_t planSig = 0; int numEvents = 0; ScheduledEvent events[kMaxEventsPerBar]; ChannelMix mixer[16]; };
-          struct InstrumentSnapshot { struct Ch { int preset = -1; bool present = false; bool isDrums = false; } ch[16]; int activeBar = 0; double tempo = 120.0; char section[32]{0}; char chord[24]{0}; };
+          struct InstrumentSnapshot { struct Ch { int preset = -1; bool present = false; } ch[16]; int activeBar = 0; double tempo = 120.0; char section[32]{0}; char chord[24]{0}; };
 
           class Scheduler {
           public:
@@ -2311,17 +2353,16 @@ jobs:
           #include "SoundFontSynth.h"
           #include <algorithm>
           #include <cstring>
-          Scheduler::Scheduler() { for (int i = 0; i < 16; ++i) userVolume[i] = 0.8f; std::strcpy(instSnap[0].section, "verse"); std::strcpy(instSnap[1].section, "verse"); std::strcpy(instSnap[0].chord, "C"); std::strcpy(instSnap[1].chord, "C"); instSnap[0].ch[9] = { 0, true, true }; instSnap[1].ch[9] = { 0, true, true }; }
+          Scheduler::Scheduler() { for (int i = 0; i < 16; ++i) userVolume[i] = 0.8f; std::strcpy(instSnap[0].section, "verse"); std::strcpy(instSnap[1].section, "verse"); std::strcpy(instSnap[0].chord, "C"); std::strcpy(instSnap[1].chord, "C"); }
           void Scheduler::start() { startRequested.store(true); }
           void Scheduler::stop() { running.store(false); beatPosition.store(0.0); currentBar.store(0); }
           void Scheduler::queuePlan(const RawPlan& p) { int w = planRingWrite.load(); int next = (w + 1) % 16; if (next != planRingRead.load()) { planRing[w] = p; planRingWrite.store(next); } }
           void Scheduler::queueSliderChange(int ch, float v) { int s1 = 0, n1 = 0, s2 = 0, n2 = 0; sliderFifo.prepareToWrite(1, s1, n1, s2, n2); if (n1 > 0) { sliderMsgs[s1] = { ch, v }; sliderFifo.finishedWrite(1); } }
           void Scheduler::triggerLiveCue(LiveCue cue) { queuedCue.store((int)cue); }
-          void Scheduler::setServerPlanFresh(int bar, double nowMs) { lastServerPlanBar.store(bar, std::memory_order_release); lastServerPlanTimeMs.store(nowMs, std::memory_order_release); }
-          bool Scheduler::hasFreshServerPlan(int /*bar*/, double nowMs, double maxAgeMs) const {
-              const int sb = lastServerPlanBar.load(std::memory_order_acquire);
-              const double st = lastServerPlanTimeMs.load(std::memory_order_acquire);
-              return sb >= 0 && st > 0.0 && (nowMs - st) <= maxAgeMs;
+          void Scheduler::setServerPlanFresh(int bar, double nowMs) { lastServerPlanBar.store(bar); lastServerPlanTimeMs.store(nowMs); }
+          bool Scheduler::hasFreshServerPlan(int bar, double nowMs, double maxAgeMs) const {
+              int sb = lastServerPlanBar.load(); double st = lastServerPlanTimeMs.load();
+              return sb >= 0 && st > 0.0 && (nowMs - st) <= maxAgeMs && (sb >= bar - 2 && sb <= bar + 3);
           }
           InstrumentSnapshot Scheduler::getInstrumentSnapshot() const { return instSnap[(size_t)instSnapIdx.load()]; }
           void Scheduler::processBlock(int numSamples, SoundFontSynth& synth) {
@@ -2363,16 +2404,7 @@ jobs:
                   int ni = 1 - instSnapIdx.load(); InstrumentSnapshot snap = instSnap[1 - ni]; snap.activeBar = p.bar; snap.tempo = p.tempo;
                   std::strncpy(snap.section, p.section, sizeof(snap.section) - 1); std::strncpy(snap.chord, p.chord, sizeof(snap.chord) - 1);
                   for (int ch = 0; ch < 16; ++ch) if (p.mixer[ch].present) {
-                      snap.ch[ch].present = true;
-                      if (ch == 9) {
-                          snap.ch[ch].isDrums = true;
-                          snap.ch[ch].preset = 0;
-                          synth.setInstrument(9, 0);
-                      } else if (p.mixer[ch].preset >= 0) {
-                          snap.ch[ch].isDrums = false;
-                          snap.ch[ch].preset = p.mixer[ch].preset;
-                          synth.setInstrument(ch, p.mixer[ch].preset);
-                      }
+                      snap.ch[ch].present = true; if (p.mixer[ch].preset >= 0) { snap.ch[ch].preset = p.mixer[ch].preset; synth.setInstrument(ch, p.mixer[ch].preset); }
                       const float volFloor = p.mixer[ch].mute ? 0.05f : juce::jlimit(0.05f, 1.0f, p.mixer[ch].volume);
                       synth.setChannelVolume(ch, juce::jlimit(0.05f, 1.0f, userVolume[ch] * volFloor)); synth.setChannelPan(ch, p.mixer[ch].pan);
                   }
@@ -2647,9 +2679,7 @@ jobs:
                           if (cm.isObject()) {
                               float vol = cm.hasProperty("volume") ? (float)(double)cm.getProperty("volume", 0.8)
                                         : (cm.hasProperty("gain") ? (float)(double)cm.getProperty("gain", 0.8) : 0.8f);
-                              const bool isDrums = (ch == 9) || (bool)cm.getProperty("is_drums", false);
-                              const int prog = isDrums ? 0 : (int)cm.getProperty("preset", -1);
-                              p->mixer[(size_t)ch] = { true, prog, juce::jlimit(0.05f, 1.0f, vol), (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
+                              p->mixer[(size_t)ch] = { true, (int)cm.getProperty("preset", -1), juce::jlimit(0.05f, 1.0f, vol), (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
                           }
                       }
                       if (auto* mixerObj = mix.getDynamicObject()) {
@@ -2659,8 +2689,7 @@ jobs:
                                   if (!chObj) continue;
                                   int rawCh = (int)chObj->getProperty("channel");
                                   int ch = juce::jlimit(0, 15, rawCh);
-                                  const bool isDrums = (ch == 9) || (bool)chObj->getProperty("is_drums", false);
-                                  int prog = isDrums ? 0 : juce::jlimit(0, 127, (int)chObj->getProperty("program"));
+                                  int prog = juce::jlimit(0, 127, (int)chObj->getProperty("program"));
                                   float gain = chObj->hasProperty("gain") ? (float)(double)chObj->getProperty("gain")
                                                                           : (float)(double)chObj->getProperty("volume");
                                   float pan = (float)(double)chObj->getProperty("pan");
@@ -2689,7 +2718,7 @@ jobs:
 
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 1.3.1 LANGUAGES C CXX)
+          project(AILiveBand VERSION 1.3.0 LANGUAGES C CXX)
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
           set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
@@ -2703,7 +2732,7 @@ jobs:
               FetchContent_MakeAvailable(juce)
           endif()
           juce_add_binary_data(BinaryData SOURCES assets/SoundFont.sf2)
-          juce_add_gui_app(AILiveBand PRODUCT_NAME "AI Live Band" COMPANY_NAME "AILiveBand" VERSION "1.3.1" MICROPHONE_PERMISSION_ENABLED TRUE MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
+          juce_add_gui_app(AILiveBand PRODUCT_NAME "AI Live Band" COMPANY_NAME "AILiveBand" VERSION "1.3.0" MICROPHONE_PERMISSION_ENABLED TRUE MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
           juce_generate_juce_header(AILiveBand)
           if(NOT MSVC)
               set_source_files_properties(Source/SoundFontSynth.cpp PROPERTIES COMPILE_OPTIONS "-w")
@@ -2772,7 +2801,7 @@ jobs:
 
           cat > AILiveBand.jucer <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.3.1" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.3.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
             <MAINGROUP id="m" name="AI Live Band">
               <GROUP id="g" name="Source">
                 <FILE id="f1" name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
@@ -2838,7 +2867,7 @@ jobs:
       - name: Guard against retired server IP and PatternMemory
         run: |
           set -euo pipefail
-          if grep -rnE "13\.140\.90\.83" Source server android_bridge CMakeLists.txt AILiveBand.jucer 2>/dev/null; then
+          if grep -rnE "13\.140\.90\.83" Source server android_bridge CMakeLists.txt AILiveBand.jucer render.yaml 2>/dev/null; then
             echo "::error::Found retired IP 13.140.90.83 in generated sources."
             exit 1
           fi
@@ -2889,12 +2918,27 @@ jobs:
             "android_bridge/cpp/AndroidWsBridge.h"
             "android_bridge/cpp/AndroidWsBridge.cpp"
             "assets/SoundFont.sf2" "CMakeLists.txt" "AILiveBand.jucer"
-            "server/app.py" "server/live_dsp.py" "server/neural_arranger.py" "server/arranger.py" "server/requirements.txt"
+            "render.yaml" ".gitignore"
+            "server/app.py" "server/live_dsp.py" "server/neural_arranger.py" "server/arranger.py" "server/requirements.txt" "server/Dockerfile"
           )
           for f in "${required[@]}"; do
             test -f "$f" || { echo "::error::Missing required file: $f"; exit 1; }
           done
-          tar -czf prepared-tree.tar.gz Source assets server android_bridge CMakeLists.txt AILiveBand.jucer \
+          python3 - <<'PY'
+          import struct, sys
+          sys.path.insert(0, ".")
+          from server.app import app
+          from server.arranger import build_arrangement_plan
+          header = struct.pack("<4sIII", b"RAW1", 1, 48000, 1)
+          assert len(header) == 16
+          plan0 = build_arrangement_plan("s1", {"tempo": 110.0, "energy": 0.6, "singing": True}, {"tempo": 110.0, "energy": 0.6, "chord": "G"})
+          plan1 = build_arrangement_plan("s1", {"tempo": 122.0, "energy": 0.7, "singing": True}, {"tempo": 122.0, "energy": 0.7, "chord": "G"}, prev_plan=plan0)
+          assert plan1["rebuild_beat"] is True
+          routes = {r.path for r in app.routes}
+          assert {"/", "/health", "/session/auth", "/ws/session"}.issubset(routes)
+          print("SERVER_CONTRACT_OK", sorted(routes))
+          PY
+          tar -czf prepared-tree.tar.gz Source assets server android_bridge CMakeLists.txt AILiveBand.jucer render.yaml .gitignore \
             AFRINODE_FULL_BAND_BASELINE.md AFRINODE_DEVELOPMENT_ROADMAP.md AFRINODE_DEVELOPMENT_PROGRESS.json
           echo "tree_hash=$(sha256sum prepared-tree.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
@@ -2926,10 +2970,16 @@ jobs:
           sudo find /etc/apt/sources.list.d -type f \( -name '*.list' -o -name '*.sources' \) \
             -exec sudo grep -lE 'packages\.microsoft\.com|azureedge|blob\.core\.windows\.net|apt\.llvm\.org|nodesource|docker' {} + 2>/dev/null \
             | xargs -r sudo rm -f || true
+
+          echo "--- Active APT sources ---"
+          grep -rnE '^deb |^URIs:' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true
+
           sudo dpkg --configure -a || true
           if ! sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0; then
+            echo "::warning::apt-get update had a non-zero exit; retrying with --allow-releaseinfo-change"
             sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 --allow-releaseinfo-change
           fi
+
           PKGS=(
             cmake ninja-build g++ pkg-config zip
             libasound2-dev libjack-jackd2-dev
@@ -2937,7 +2987,13 @@ jobs:
             libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev
             libcurl4-openssl-dev libssl-dev
           )
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}"
+          if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}"; then
+            echo "--- Policy check ---"
+            apt-cache policy "${PKGS[@]}" || true
+            echo "--- Broken packages ---"
+            sudo apt-get -s install -f || true
+            exit 1
+          fi
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3008,6 +3064,7 @@ jobs:
           for cmd in cmake ninja g++ make pkg-config zip; do
             command -v "$cmd" >/dev/null 2>&1 || missing_cmd=1
           done
+
           missing_hdr=0
           for hdr in \
             /usr/include/curl/curl.h \
@@ -3019,10 +3076,12 @@ jobs:
           do
             [ -e "$hdr" ] || missing_hdr=1
           done
+
           if [ "$missing_cmd" -eq 0 ] && [ "$missing_hdr" -eq 0 ]; then
             echo "All Android and Projucer host dependencies already present."
             exit 0
           fi
+
           sudo rm -rf /var/lib/apt/lists/*
           sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*mssql* /etc/apt/sources.list.d/*vscode* /etc/apt/sources.list.d/*azure* 2>/dev/null || true
           if [ -f /etc/apt/sources.list ]; then
@@ -3031,10 +3090,12 @@ jobs:
           sudo find /etc/apt/sources.list.d -type f \( -name '*.list' -o -name '*.sources' \) \
             -exec sudo grep -lE 'packages\.microsoft\.com|azureedge|blob\.core\.windows\.net|apt\.llvm\.org|nodesource|docker' {} + 2>/dev/null \
             | xargs -r sudo rm -f || true
+
           sudo dpkg --configure -a || true
           if ! sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0; then
             sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 --allow-releaseinfo-change
           fi
+
           PKGS=(
             cmake ninja-build g++ make pkg-config zip
             libasound2-dev libjack-jackd2-dev
@@ -3042,7 +3103,11 @@ jobs:
             libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev
             libcurl4-openssl-dev libssl-dev
           )
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}"
+          if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}"; then
+            apt-cache policy "${PKGS[@]}" || true
+            sudo apt-get -s install -f || true
+            exit 1
+          fi
       - name: Fetch JUCE source for Projucer & Android export
         run: |
           set -euo pipefail
