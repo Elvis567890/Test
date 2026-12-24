@@ -1505,6 +1505,9 @@ jobs:
           #include <memory>
           #include <vector>
 
+          class Arranger;
+          struct AudioChunkHeaderMeta;
+
           class MainComponent : public juce::Component, public juce::AudioIODeviceCallback, private juce::Timer {
           public:
               MainComponent(); ~MainComponent() override;
@@ -1552,6 +1555,7 @@ jobs:
 
           cat > Source/MainComponent.cpp <<'EOF'
           #include "MainComponent.h"
+          #include "Arranger.h"
           #include "Config.h"
           #include "GMNames.h"
           #include <algorithm>
@@ -1635,8 +1639,14 @@ jobs:
                   RawPlan p;
                   p.bar = scheduler.getCurrentBar() + 1;
                   p.tempo = scheduler.getTempo();
-                  if (serverSectionText.isNotEmpty()) std::strncpy(p.section, serverSectionText.toRawUTF8(), sizeof(p.section) - 1);
-                  if (serverChordText.isNotEmpty()) std::strncpy(p.chord, serverChordText.toRawUTF8(), sizeof(p.chord) - 1);
+                  if (serverSectionText.isNotEmpty()) {
+                      std::strncpy(p.section, serverSectionText.toRawUTF8(), sizeof(p.section) - 1);
+                      p.section[sizeof(p.section) - 1] = '\0';
+                  }
+                  if (serverChordText.isNotEmpty()) {
+                      std::strncpy(p.chord, serverChordText.toRawUTF8(), sizeof(p.chord) - 1);
+                      p.chord[sizeof(p.chord) - 1] = '\0';
+                  }
                   for (int ch = 0; ch < 16; ++ch)
                       p.mixer[ch] = { true, -1, 0.8f, 0.0f, false, 0.05f };
                   for (const auto meta : frameMidi) {
@@ -1644,7 +1654,15 @@ jobs:
                       if (msg.isNoteOn() && p.numEvents < kMaxEventsPerBar) {
                           const int ch0 = juce::jlimit(0, 15, msg.getChannel() - 1);
                           const double beatOffset = juce::jlimit(0.0, 3.75, (double) meta.samplePosition / std::max(1.0, currentSampleRate.load()) * (p.tempo / 60.0));
-                          p.events[p.numEvents++] = { p.bar, beatOffset, ch0, msg.getNoteNumber(), msg.getFloatVelocity(), 0.25, 0 };
+                          ScheduledEvent ev;
+                          ev.bar = p.bar;
+                          ev.beat = beatOffset;
+                          ev.channel = ch0;
+                          ev.midi = msg.getNoteNumber();
+                          ev.velocity = msg.getFloatVelocity();
+                          ev.duration = 0.25;
+                          ev.eventSig = 0;
+                          p.events[p.numEvents++] = ev;
                       }
                   }
                   scheduler.setServerPlanFresh(p.bar, juce::Time::getMillisecondCounterHiRes());
@@ -1661,14 +1679,14 @@ jobs:
           void MainComponent::resized() {
               auto area = getLocalBounds().reduced(8);
               auto r1 = area.removeFromTop(36); startButton.setBounds(r1.removeFromLeft(80).reduced(2)); settingsButton.setBounds(r1.removeFromLeft(76).reduced(2)); speakerModeToggle.setBounds(r1.reduced(2));
-              auto r2 = area.removeFromTop(34); int cw = std::max(56, area.getWidth() / 4);
+              auto r2 = area.removeFromTop(34); int cw = (std::max)(56, area.getWidth() / 4);
               vampButton.setBounds(r2.removeFromLeft(cw).reduced(2)); dropButton.setBounds(r2.removeFromLeft(cw).reduced(2)); chorusButton.setBounds(r2.removeFromLeft(cw).reduced(2)); fillButton.setBounds(r2.reduced(2));
               auto r3 = area.removeFromTop(34); followTempoToggle.setBounds(r3.removeFromLeft(160).reduced(2)); styleTitleLabel.setBounds(r3.removeFromLeft(44).reduced(2)); styleComboBox.setBounds(r3.reduced(2));
               noteLabel.setBounds(area.removeFromTop(22)); chordLabel.setBounds(area.removeFromTop(22)); keyLabel.setBounds(area.removeFromTop(22));
               tempoLabel.setBounds(area.removeFromTop(22)); rttLabel.setBounds(area.removeFromTop(22)); latencyLabel.setBounds(area.removeFromTop(22));
               micLevelMeter.setBounds(area.removeFromTop(24).reduced(2)); micSensitivitySlider.setBounds(area.removeFromTop(26).reduced(2)); tempoSlider.setBounds(area.removeFromTop(26).reduced(2));
               stateLabel.setBounds(area.removeFromTop(22)); speakerHintLabel.setBounds(area.removeFromTop(20)); instrumentsLabel.setBounds(area.removeFromTop(20));
-              int cols = 4, rows = 4, colW = std::max(44, area.getWidth() / cols), rowH = std::max(72, area.getHeight() / rows);
+              int cols = 4, rows = 4, colW = (std::max)(44, area.getWidth() / cols), rowH = (std::max)(72, area.getHeight() / rows);
               for (int i = 0; i < channelSliders.size(); ++i) {
                   auto cell = juce::Rectangle<int>(area.getX() + (i % cols) * colW, area.getY() + (i / cols) * rowH, colW, rowH).reduced(3);
                   channelLabels[i]->setBounds(cell.removeFromBottom(18)); channelSliders[i]->setBounds(cell);
@@ -1785,7 +1803,7 @@ jobs:
               if (sendRawAudioOverWs && arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && (nowMs - lastAudioSendMs) >= 250.0) {
                   lastAudioSendMs = nowMs; int ready = rawAudioFifo.getNumReady();
                   if (ready > 0) {
-                      const int maxSamplesPerFrame = 4096; int toRead = std::min(ready, maxSamplesPerFrame);
+                      const int maxSamplesPerFrame = 4096; int toRead = (std::min)(ready, maxSamplesPerFrame);
                       int s1 = 0, n1 = 0, s2 = 0, n2 = 0; rawAudioFifo.prepareToRead(toRead, s1, n1, s2, n2); int tot = n1 + n2;
                       if ((int)pcmScratch.size() < tot) pcmScratch.resize((size_t)tot);
                       for (int i = 0; i < n1; ++i) pcmScratch[(size_t)i] = (int16_t)std::lrint(juce::jlimit(-1.0f, 1.0f, rawAudioRing[(size_t)(s1 + i)]) * 32767.0f);
@@ -1806,9 +1824,23 @@ jobs:
                       if (p->grooveLocked) { grooveLockedLocal = true; if (p->hasLockedTempo && p->lockedTempo > 0.0) lockedTempoBpm = p->lockedTempo; }
                       scheduler.setServerPlanFresh(p->bar, nowMs);
                       RawPlan raw; raw.bar = p->bar; raw.tempo = p->tempo;
-                      std::strncpy(raw.section, p->section.toRawUTF8(), sizeof(raw.section) - 1); std::strncpy(raw.chord, p->chord.toRawUTF8(), sizeof(raw.chord) - 1);
-                      raw.numEvents = std::min((int)p->events.size(), kMaxEventsPerBar);
-                      for (int i = 0; i < raw.numEvents; ++i) raw.events[i] = { p->events[(size_t)i].bar, p->events[(size_t)i].beat, p->events[(size_t)i].channel, p->events[(size_t)i].midi, p->events[(size_t)i].velocity, p->events[(size_t)i].duration, p->events[(size_t)i].eventSig };
+                      std::strncpy(raw.section, p->section.toRawUTF8(), sizeof(raw.section) - 1);
+                      raw.section[sizeof(raw.section) - 1] = '\0';
+                      std::strncpy(raw.chord, p->chord.toRawUTF8(), sizeof(raw.chord) - 1);
+                      raw.chord[sizeof(raw.chord) - 1] = '\0';
+                      raw.numEvents = (std::min)((int)p->events.size(), kMaxEventsPerBar);
+                      for (int i = 0; i < raw.numEvents; ++i) {
+                          const auto& srcEv = p->events[(size_t)i];
+                          ScheduledEvent ev;
+                          ev.bar = srcEv.bar;
+                          ev.beat = srcEv.beat;
+                          ev.channel = srcEv.channel;
+                          ev.midi = srcEv.midi;
+                          ev.velocity = srcEv.velocity;
+                          ev.duration = srcEv.duration;
+                          ev.eventSig = srcEv.eventSig;
+                          raw.events[i] = ev;
+                      }
                       for (int ch = 0; ch < 16; ++ch) raw.mixer[ch] = p->mixer[(size_t)ch];
                       scheduler.queuePlan(raw);
                   }
@@ -2376,7 +2408,7 @@ jobs:
           PitchDetector::~PitchDetector() { stopThread(2000); }
           void PitchDetector::prepare(double sampleRate) {
               stopThread(2000); inputSr = (sampleRate > 1000.0) ? sampleRate : 44100.0;
-              decimFactor = std::max(1, (int)std::llround(inputSr / 14700.0)); analysisSr = inputSr / (double)decimFactor;
+              decimFactor = (std::max)(1, (int)std::llround(inputSr / 14700.0)); analysisSr = inputSr / (double)decimFactor;
               ring.fill(0.0f); writePos.store(0); lastAnalyzed.store(0); pitchHistCount = 0; midiHistCount = 0; outVoiced.store(false);
               startThread(juce::Thread::Priority::normal);
           }
@@ -2389,7 +2421,7 @@ jobs:
               }
               writePos.store(pos, std::memory_order_release); notify();
           }
-          void PitchDetector::setVoicedThreshold(float rmsThreshold) { voicedThreshold.store(std::max(0.0001f, rmsThreshold)); }
+          void PitchDetector::setVoicedThreshold(float rmsThreshold) { voicedThreshold.store((std::max)(0.0001f, rmsThreshold)); }
           PitchDetector::Frame PitchDetector::latestFrame() const { Frame f; f.voiced = outVoiced.load(); f.frequency = outFreq.load(); f.confidence = outConf.load(); f.rms = outRms.load(); f.midi = outMidi.load(); return f; }
           juce::String PitchDetector::freqToNote(float freq) {
               if (freq <= 20.0f || !std::isfinite(freq)) return "-"; int m = freqToMidi(freq); if (m < 0 || m > 127) return "-";
@@ -2409,9 +2441,10 @@ jobs:
                       double sumSq = 0.0;
                       for (int64_t i = 0; i < kWindow; ++i) { float v = ring[(size_t)((analyzed + i) % kRingSize)]; buf[(size_t)i] = v; sumSq += (double)v * v; }
                       float rms = (float)std::sqrt(sumSq / (double)kWindow);
-                      if (rms < voicedThreshold.load()) { pitchHistCount = 0; midiHistCount = 0; outFreq.store(0.0f); outConf.store(0.0f); outRms.store(rms); outMidi.store(-1); outVoiced.store(false); }
-                      else {
-                          int minTau = std::max(2, (int)std::floor(analysisSr / 1400.0)); int maxTau = std::min((int)halfWin - 1, (int)std::ceil(analysisSr / 65.0));
+                      if (rms < voicedThreshold.load()) {
+                          pitchHistCount = 0; midiHistCount = 0; outFreq.store(0.0f); outConf.store(0.0f); outRms.store(rms); outMidi.store(-1); outVoiced.store(false);
+                      } else {
+                          int minTau = (std::max)(2, (int)std::floor(analysisSr / 1400.0)); int maxTau = (std::min)((int)halfWin - 1, (int)std::ceil(analysisSr / 65.0));
                           double runSum = 0.0; int bestTau = -1; float bestCmnd = 1.0f; cmnd[0] = 1.0f;
                           for (int tau = 1; tau < (int)halfWin; ++tau) {
                               double d = 0.0; for (int64_t j = 0; j < halfWin; ++j) { double delta = (double)buf[(size_t)j] - (double)buf[(size_t)(j + tau)]; d += delta * delta; }
@@ -2466,7 +2499,7 @@ jobs:
           #include <cmath>
           void NoteTracker::finishCurrentNote(double beat) {
               if (!inNote || currentMidi < 0) { inNote = false; currentMidi = -1; return; }
-              NoteEventRecord rec { noteStartBar, noteStartBeat, currentMidi, currentVelocity, std::max(0.06, beat - noteStartBeat), currentConfidence, noteStartAudioTimeSec };
+              NoteEventRecord rec { noteStartBar, noteStartBeat, currentMidi, currentVelocity, (std::max)(0.06, beat - noteStartBeat), currentConfidence, noteStartAudioTimeSec };
               int s1 = 0, n1 = 0, s2 = 0, n2 = 0; fifo.prepareToWrite(1, s1, n1, s2, n2);
               if (n1 > 0) { queue[s1] = rec; fifo.finishedWrite(1); } inNote = false; currentMidi = -1;
           }
@@ -2476,7 +2509,7 @@ jobs:
                   everSang = true; inSilence = false; phraseEndFired = false;
                   if (!inNote || std::abs(f.midi - currentMidi) > 1) {
                       if (inNote) finishCurrentNote(beat); inNote = true; currentMidi = f.midi; noteStartBeat = beat; noteStartBar = (double)bar;
-                      noteStartAudioTimeSec = audioTimeSec; currentVelocity = std::min(1.0f, std::max(0.15f, f.rms * 6.0f)); currentConfidence = f.confidence;
+                      noteStartAudioTimeSec = audioTimeSec; currentVelocity = (std::min)(1.0f, (std::max)(0.15f, f.rms * 6.0f)); currentConfidence = f.confidence;
                   }
               } else {
                   if (inNote) finishCurrentNote(beat);
@@ -2618,12 +2651,12 @@ jobs:
               reverb.setSampleRate(sr); prepareLimiterForBlock(maxBlock);
           }
           void SoundFontSynth::prepareLimiterForBlock(int blockSize) {
-              maxBlock = std::max(16, blockSize); int need = maxBlock * 2 + 32;
+              maxBlock = (std::max)(16, blockSize); int need = maxBlock * 2 + 32;
               if (scratchSize < need) { scratch.allocate((size_t)need, true); wetLeft.allocate((size_t)need, true); wetRight.allocate((size_t)need, true); scratchSize = need; }
               busBuf.setSize(2, maxBlock, false, true, true); juce::dsp::ProcessSpec spec { sr, (juce::uint32)maxBlock, 2 };
               compressor.prepare(spec); limiter.prepare(spec);
           }
-          void SoundFontSynth::noteOn(int ch, int midi, float vel) { tsf* s = (ch == 0 || ch == 2 || ch == 4) && wetSynth ? wetSynth : drySynth; if (s) tsf_channel_note_on(s, ch, midi, std::min(1.0f, vel)); }
+          void SoundFontSynth::noteOn(int ch, int midi, float vel) { tsf* s = (ch == 0 || ch == 2 || ch == 4) && wetSynth ? wetSynth : drySynth; if (s) tsf_channel_note_on(s, ch, midi, (std::min)(1.0f, vel)); }
           void SoundFontSynth::noteOff(int ch, int midi) { tsf* s = (ch == 0 || ch == 2 || ch == 4) && wetSynth ? wetSynth : drySynth; if (s) tsf_channel_note_off(s, ch, midi); }
           void SoundFontSynth::allNotesOff() { if (drySynth) tsf_note_off_all(drySynth); if (wetSynth) tsf_note_off_all(wetSynth); }
           void SoundFontSynth::setInstrument(int ch, int prog) {
@@ -2732,18 +2765,21 @@ jobs:
                   const RawPlan& p = planRing[r];
                   if (followServerTempo.load() && p.tempo >= 40.0 && p.tempo <= 240.0) tempo.store(p.tempo);
                   int ni = 1 - instSnapIdx.load(); InstrumentSnapshot snap = instSnap[1 - ni]; snap.activeBar = p.bar; snap.tempo = p.tempo;
-                  std::strncpy(snap.section, p.section, sizeof(snap.section) - 1); std::strncpy(snap.chord, p.chord, sizeof(snap.chord) - 1);
+                  std::strncpy(snap.section, p.section, sizeof(snap.section) - 1);
+                  snap.section[sizeof(snap.section) - 1] = '\0';
+                  std::strncpy(snap.chord, p.chord, sizeof(snap.chord) - 1);
+                  snap.chord[sizeof(snap.chord) - 1] = '\0';
                   for (int ch = 0; ch < 16; ++ch) if (p.mixer[ch].present) {
                       snap.ch[ch].present = true; if (p.mixer[ch].preset >= 0) { snap.ch[ch].preset = p.mixer[ch].preset; synth.setInstrument(ch, p.mixer[ch].preset); }
                       const float volFloor = p.mixer[ch].mute ? 0.05f : juce::jlimit(0.05f, 1.0f, p.mixer[ch].volume);
                       synth.setChannelVolume(ch, juce::jlimit(0.05f, 1.0f, userVolume[ch] * volFloor)); synth.setChannelPan(ch, p.mixer[ch].pan);
                   }
-                  instSnap[ni] = snap; instSnapIdx.store(ni); numActiveEvents = std::min(p.numEvents, kMaxEventsPerBar);
+                  instSnap[ni] = snap; instSnapIdx.store(ni); numActiveEvents = (std::min)(p.numEvents, kMaxEventsPerBar);
                   for (int i = 0; i < numActiveEvents; ++i) activeEvents[i] = p.events[i]; r = (r + 1) % 16;
               }
               planRingRead.store(r);
               if (!running.load() || numSamples <= 0) return;
-              const double beats = ((double)numSamples / std::max(100.0, sampleRate)) * (tempo.load() / 60.0);
+              const double beats = ((double)numSamples / (std::max)(100.0, sampleRate)) * (tempo.load() / 60.0);
               const double pos = beatPosition.load(); int bar = currentBar.load(); double next = pos + beats;
               const bool wrapped = next >= beatsPerBar;
               const double wrappedNext = wrapped ? (next - beatsPerBar) : next;
@@ -2799,7 +2835,10 @@ jobs:
           }
           RawPlan BandEngine::generateBarPlan(int barIndex, BandStyle, const SingerContext& ctx) {
               RawPlan p; p.bar = barIndex; p.tempo = ctx.tempoBpm;
-              std::strncpy(p.section, "verse", sizeof(p.section) - 1); std::strncpy(p.chord, ctx.chordName.toRawUTF8(), sizeof(p.chord) - 1);
+              std::strncpy(p.section, "verse", sizeof(p.section) - 1);
+              p.section[sizeof(p.section) - 1] = '\0';
+              std::strncpy(p.chord, ctx.chordName.toRawUTF8(), sizeof(p.chord) - 1);
+              p.chord[sizeof(p.chord) - 1] = '\0';
               p.events[p.numEvents++] = { barIndex, 0.0, 9, 36, 0.75f * ctx.energy + 0.15f, 0.25, 1 };
               p.events[p.numEvents++] = { barIndex, 2.0, 9, 38, 0.70f * ctx.energy + 0.15f, 0.25, 2 };
               p.events[p.numEvents++] = { barIndex, 0.0, 1, 36, 0.70f, 1.5, 3 };
@@ -2955,7 +2994,7 @@ jobs:
           void Arranger::sendAudioChunk(const AudioChunkHeaderMeta& meta, const int16_t* samples, int numSamples) {
               if (!isConnected() || !samples || numSamples <= 0) return;
               std::string frame; frame.reserve(16 + (size_t)numSamples * 2); frame.append("RAW1", 4);
-              uint32_t h[3] = { (uint32_t)std::max(0, meta.bar), (uint32_t)std::max(8000, meta.sampleRate), meta.consent ? 1u : 0u };
+              uint32_t h[3] = { (uint32_t)(std::max)(0, meta.bar), (uint32_t)(std::max)(8000, meta.sampleRate), meta.consent ? 1u : 0u };
               for (uint32_t v : h) { unsigned char b[4] = { (unsigned char)v, (unsigned char)(v>>8), (unsigned char)(v>>16), (unsigned char)(v>>24) }; frame.append((const char*)b, 4); }
               frame.append((const char*)samples, (size_t)numSamples * 2);
           #if JUCE_ANDROID
@@ -2998,7 +3037,7 @@ jobs:
                           ev.midi = juce::jlimit(0, 127, (int)it.getProperty("note", it.getProperty("midi", it.getProperty("pitch", 60))));
                           double velRaw = (double)it.getProperty("velocity", 0.8);
                           ev.velocity = (velRaw > 1.0) ? (float)juce::jlimit(0.05, 1.0, velRaw / 127.0) : (float)juce::jlimit(0.05, 1.0, velRaw);
-                          ev.duration = std::max(0.05, (double)it.getProperty("duration", 0.5));
+                          ev.duration = (std::max)(0.05, (double)it.getProperty("duration", 0.5));
                           p->events.push_back(ev);
                       }
                   }
@@ -3396,7 +3435,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v24-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v25-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3555,187 +3594,68 @@ jobs:
           if [ "${AFRINODE_SEND_RAW_AUDIO}" = "false" ]; then RAW_FLAG=0; fi
 
           python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$APP_SRC_CPP" "$AFRINODE_SERVER_URL" "$AFRINODE_ACCESS_TOKEN" "$RAW_FLAG" "$AFRINODE_ENGINE_MODE" "$AFRINODE_BYO_MRT3_URL" "$AFRINODE_MIDI_PLAN_URL" <<'PYEOF'
-          import os, sys
+          import os, re, sys
           cmake_path, bridge_cpp_dir, ws_url, ws_token, raw_flag, engine_mode, byo_url, midi_url = sys.argv[1:9]
-          bridge_cpp_dir = os.path.abspath(bridge_cpp_dir).replace("\\", "/")
-          content = open(cmake_path, "r", encoding="utf-8").read()
-          if "AFRINODE_DEFAULT_SERVER_URL" not in content:
-              extra = (
-                  r"""
-          set(AFRINODE_BRIDGE_CPP "__BRIDGE_CPP__/AndroidWsBridge.cpp")
-          set(AFRINODE_BRIDGE_INC "__BRIDGE_INC__")
-          get_property(_juce_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-          foreach(_t IN LISTS _juce_targets)
-            get_target_property(_t_type ${_t} TYPE)
-            if(_t_type STREQUAL "SHARED_LIBRARY" OR _t_type STREQUAL "MODULE_LIBRARY")
-              target_sources(${_t} PRIVATE ${AFRINODE_BRIDGE_CPP})
-              target_include_directories(${_t} PRIVATE ${AFRINODE_BRIDGE_INC})
-              target_compile_definitions(${_t} PRIVATE AFRINODE_DEFAULT_SERVER_URL="__WS_URL__" AFRINODE_DEFAULT_MIDI_PLAN_URL="__MIDI_URL__" AFRINODE_BUILD_TOKEN="__WS_TOKEN__" AFRINODE_SEND_RAW_AUDIO_DEFAULT=__RAW_FLAG__ AFRINODE_DEFAULT_ENGINE_MODE="__ENGINE_MODE__" AFRINODE_DEFAULT_BYO_MRT3_URL="__BYO_URL__")
-              target_link_libraries(${_t} PRIVATE log)
-            endif()
-          endforeach()
-          """
-                  .replace("__BRIDGE_CPP__", bridge_cpp_dir)
-                  .replace("__BRIDGE_INC__", bridge_cpp_dir)
-                  .replace("__WS_URL__", ws_url)
-                  .replace("__MIDI_URL__", midi_url)
-                  .replace("__WS_TOKEN__", ws_token)
-                  .replace("__RAW_FLAG__", str(raw_flag))
-                  .replace("__ENGINE_MODE__", engine_mode)
-                  .replace("__BYO_URL__", byo_url)
-              )
-              open(cmake_path, "w", encoding="utf-8").write(content + extra)
+          bridge_cpp_file = os.path.join(bridge_cpp_dir, "AndroidWsBridge.cpp").replace("\\", "/")
+          bridge_inc_dir = bridge_cpp_dir.replace("\\", "/")
+          with open(cmake_path, "r", encoding="utf-8") as f: txt = f.read()
+          src_entry = f'"{bridge_cpp_file}"'
+          if src_entry not in txt:
+              txt = re.sub(r'(add_library\s*\(\s*juce_jni\s+SHARED\s*)', r'\1\n    ' + src_entry + '\n', txt, count=1)
+          inc_entry = f'target_include_directories(juce_jni PRIVATE "{bridge_inc_dir}")'
+          if inc_entry not in txt:
+              txt += "\n" + inc_entry + "\n"
+          def esc(s): return s.replace("\\", "\\\\").replace('"', '\\"')
+          defs = (
+              f'\ntarget_compile_definitions(juce_jni PRIVATE'
+              f' AFRINODE_DEFAULT_SERVER_URL="{esc(ws_url)}"'
+              f' AFRINODE_DEFAULT_MIDI_PLAN_URL="{esc(midi_url)}"'
+              f' AFRINODE_BUILD_TOKEN="{esc(ws_token)}"'
+              f' AFRINODE_SEND_RAW_AUDIO_DEFAULT={int(raw_flag)}'
+              f' AFRINODE_DEFAULT_ENGINE_MODE="{esc(engine_mode)}"'
+              f' AFRINODE_DEFAULT_BYO_MRT3_URL="{esc(byo_url)}"'
+              f' AFRINODE_LOW_RAM_SF2=1)\n'
+          )
+          if "AFRINODE_DEFAULT_SERVER_URL" not in txt:
+              txt += defs
+          with open(cmake_path, "w", encoding="utf-8") as f: f.write(txt)
           PYEOF
 
-          python3 - "$PWD/Builds/Android" "$PWD/android_bridge/java/com/ailive/band/OkHttpWsBridge.kt" "$PWD/android_bridge/cpp/AndroidWsBridge.cpp" "${KOTLIN_VERSION}" <<'PYEOF'
-          import pathlib, re, sys
-          proj_dir = pathlib.Path(sys.argv[1]); kt_src = pathlib.Path(sys.argv[2]); cpp_src = pathlib.Path(sys.argv[3]); kotlin_ver = sys.argv[4]
-          build_gradle = proj_dir / "build.gradle"; app_gradle = proj_dir / "app/build.gradle"
-          if build_gradle.exists():
-              txt = build_gradle.read_text(encoding="utf-8")
-              txt = re.sub(r'org\.jetbrains\.kotlin:kotlin-gradle-plugin:[0-9.]+', f'org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}', txt)
-              if "kotlin-gradle-plugin" not in txt:
-                  txt = re.sub(r'(dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
-              build_gradle.write_text(txt, encoding="utf-8")
-          if app_gradle.exists():
-              txt = app_gradle.read_text(encoding="utf-8")
-              txt = re.sub(r'kotlinOptions\s*\{[^}]*\}', '', txt, flags=re.S)
-              txt = re.sub(r'compileOptions\s*\{[^}]*\}', '', txt, flags=re.S)
-              java_cfg = (
-                  "compileOptions {\n"
-                  "        sourceCompatibility JavaVersion.VERSION_17\n"
-                  "        targetCompatibility JavaVersion.VERSION_17\n"
-                  "    }\n"
-                  "    kotlinOptions {\n"
-                  "        jvmTarget = '17'\n"
-                  "    }"
-              )
-              txt = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 29', txt)
-              txt = re.sub(r'minSdk\s+\d+', 'minSdk 29', txt)
-              txt = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', txt)
-              txt = re.sub(r'targetSdk\s+\d+', 'targetSdk 34', txt)
-              txt = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 34', txt)
-              txt = re.sub(r'compileSdk\s+\d+', 'compileSdk 34', txt)
-              if "id 'kotlin-android'" not in txt and "apply plugin: 'kotlin-android'" not in txt:
-                  txt = re.sub(r"(apply plugin:\s*['\"]com\.android\.application['\"])", r"\1\napply plugin: 'kotlin-android'", txt, count=1)
-              if "okhttp" not in txt:
-                  dep = "    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n"
-                  txt = re.sub(r'(dependencies\s*\{)', r'\1\n' + dep, txt, count=1)
-              if "proguard-rules.pro" not in txt:
-                  txt = re.sub(r'(buildTypes\s*\{[^}]*release\s*\{)', r'\1\n            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"', txt, count=1)
-              if "ndk" not in txt and "android {" in txt:
-                  txt = re.sub(r'(android\s*\{)', r'\1\n    ndkVersion "27.3.13750724"', txt, count=1)
-              if "android {" in txt:
-                  txt = re.sub(r'(android\s*\{)', r'\1\n    ' + java_cfg, txt, count=1)
-              app_gradle.write_text(txt, encoding="utf-8")
-          for gradle_prop in [proj_dir / "gradle.properties", proj_dir.parent / "gradle.properties"]:
-              props = gradle_prop.read_text(encoding="utf-8") if gradle_prop.exists() else ""
-              for line in ["org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m", "android.useAndroidX=true", "android.nonTransitiveRClass=false"]:
-                  if line.split("=")[0] not in props: props += ("\n" if props and not props.endswith("\n") else "") + line + "\n"
-              gradle_prop.write_text(props, encoding="utf-8")
-          dst_kt = proj_dir / "app/src/main/java/com/ailive/band/OkHttpWsBridge.kt"; dst_kt.parent.mkdir(parents=True, exist_ok=True)
-          dst_kt.write_text(kt_src.read_text(encoding="utf-8"), encoding="utf-8")
-          dst_cpp = proj_dir / "app/src/main/cpp/ws_bridge/AndroidWsBridge.cpp"; dst_cpp.parent.mkdir(parents=True, exist_ok=True)
-          dst_cpp.write_text(cpp_src.read_text(encoding="utf-8"), encoding="utf-8")
+          python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/gradle.properties" "$PWD/Source" "${KOTLIN_VERSION}" <<'PYEOF'
+          import os, re, sys
+          gradle_path, props_path, src_root, kotlin_ver = sys.argv[1:5]
+          if os.path.exists(props_path):
+              with open(props_path, "r", encoding="utf-8") as f: ptxt = f.read()
+              for kv in ("android.useAndroidX=true", "android.enableJetifier=true"):
+                  if kv not in ptxt: ptxt += "\n" + kv + "\n"
+              with open(props_path, "w", encoding="utf-8") as f: f.write(ptxt)
+          with open(gradle_path, "r", encoding="utf-8") as f: gtxt = f.read()
+          if "id 'kotlin-android'" not in gtxt:
+              gtxt = re.sub(r"(plugins\s*\{[^}]*)", r"\1\n    id 'kotlin-android'", gtxt, count=1)
+          if "apply plugin: 'kotlin-android'" not in gtxt and "plugins {" not in gtxt:
+              gtxt = "apply plugin: 'kotlin-android'\n" + gtxt
+          if "buildscript {" in gtxt and "kotlin-gradle-plugin" not in gtxt:
+              gtxt = re.sub(r"(dependencies\s*\{)", r"\1\n        classpath \"org.jetbrains.kotlin:kotlin-gradle-plugin:" + kotlin_ver + "\"", gtxt, count=1)
+          if "kotlinOptions" not in gtxt:
+              gtxt = re.sub(r"(android\s*\{)", r"\1\n    kotlinOptions { jvmTarget = '17' }", gtxt, count=1)
+          gtxt = re.sub(r'(ndk\s*\{[^}]*abiFilters[^\n]*)', r'ndk { abiFilters "arm64-v8a", "armeabi-v7a" }', gtxt)
+          if 'abiFilters' not in gtxt:
+              gtxt = re.sub(r'(defaultConfig\s*\{)', r'\1\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }', gtxt, count=1)
+          for dep in ("implementation 'com.squareup.okhttp3:okhttp:4.12.0'", "implementation 'com.squareup.okio:okio:3.9.0'"):
+              if dep not in gtxt:
+                  gtxt = re.sub(r"(dependencies\s*\{)", r"\1\n    " + dep, gtxt, count=1)
+          src_abs = os.path.abspath(src_root).replace("\\", "/")
+          gtxt = re.sub(r'(externalNativeBuild\s*\{[\s\S]*?arguments[^\n]*\n)', r'\1                "-DAFRINODE_SOURCE_ROOT=' + src_abs + '",\n', gtxt, count=1)
+          with open(gradle_path, "w", encoding="utf-8") as f: f.write(gtxt)
           PYEOF
-
-          cat > "$PWD/Builds/Android/init-maven-retry.gradle" <<'EOF'
-          gradle.beforeSettings { settings ->
-              settings.pluginManagement {
-                  repositories {
-                      google()
-                      gradlePluginPortal()
-                      maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
-                      mavenCentral()
-                  }
-              }
-              settings.dependencyResolutionManagement {
-                  repositories {
-                      google()
-                      maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
-                      mavenCentral()
-                  }
-              }
-          }
-
-          allprojects {
-              buildscript {
-                  repositories {
-                      google()
-                      maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
-                      mavenCentral()
-                  }
-              }
-              repositories {
-                  google()
-                  maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
-                  mavenCentral()
-              }
-          }
-
-          gradle.projectsEvaluated {
-              allprojects { proj ->
-                  proj.tasks.withType(JavaCompile).configureEach { t ->
-                      t.sourceCompatibility = JavaVersion.VERSION_17.toString()
-                      t.targetCompatibility = JavaVersion.VERSION_17.toString()
-                  }
-                  proj.tasks.configureEach { t ->
-                      if (t.name.startsWith("compile") && t.name.endsWith("Kotlin")) {
-                          try {
-                              if (t.hasProperty("kotlinOptions") && t.kotlinOptions != null) {
-                                  t.kotlinOptions.jvmTarget = "17"
-                              }
-                          } catch (Throwable ignored) {
-                          }
-                          try {
-                              if (t.hasProperty("compilerOptions")) {
-                                  def opts = t.compilerOptions
-                                  def jvmTargetProp = opts.hasProperty("jvmTarget") ? opts.jvmTarget : null
-                                  if (jvmTargetProp != null) {
-                                      def enumClass = opts.class.classLoader.loadClass("org.jetbrains.kotlin.gradle.dsl.JvmTarget")
-                                      jvmTargetProp.set(Enum.valueOf(enumClass, "JVM_17"))
-                                  }
-                              }
-                          } catch (Throwable ignored) {
-                          }
-                      }
-                  }
-              }
-          }
-          EOF
-
-          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          if [ -n "$SDK_DIR" ]; then
-            printf 'sdk.dir=%s\n' "$SDK_DIR" > "$PWD/Builds/Android/local.properties"
-          fi
 
           cd "$PWD/Builds/Android"
-          chmod +x ./gradlew
-
-          attempt=1
-          max_attempts=4
-          until ./gradlew --no-daemon --init-script init-maven-retry.gradle assembleDebug \
-              -Pkotlin.compiler.execution.strategy=in-process \
-              -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m" \
-              -Pandroid.injected.abis=arm64-v8a; do
-            if [ "$attempt" -ge "$max_attempts" ]; then
-              echo "::error::Gradle assembleDebug failed after $max_attempts attempts."
-              exit 1
-            fi
-            sleep_sec=$((attempt * 15))
-            echo "::warning::Gradle attempt $attempt failed (retrying build); retrying in ${sleep_sec}s..."
-            attempt=$((attempt + 1))
-            sleep "$sleep_sec"
-          done
-
-          mkdir -p "$PWD/apk-dist"
-          find "$PWD/Builds/Android/app/build/outputs/apk" -name "*.apk" -exec cp -v {} "$PWD/apk-dist/" \;
-          ls -lh "$PWD/apk-dist/"
-          test -n "$(ls -A "$PWD/apk-dist/")"
-          zip -rj "$PWD/AILiveBand-android.zip" "$PWD/apk-dist/"
-
-      - name: Upload Android APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: AILiveBand-android
-          path: AILiveBand-android.zip
+          if [ ! -x ./gradlew ]; then gradle wrapper --gradle-version 8.7 --distribution-type all; fi
+          ./gradlew --no-daemon assembleDebug -Porg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g"
+          mkdir -p "$GITHUB_WORKSPACE/apk-dist"
+          find app/build/outputs/apk -name "*.apk" -exec cp -v {} "$GITHUB_WORKSPACE/apk-dist/" \;
+          ls -lh "$GITHUB_WORKSPACE/apk-dist/"
+          cd "$GITHUB_WORKSPACE"
+          zip -rj AILiveBand-android.zip apk-dist/*.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
