@@ -2198,7 +2198,7 @@ jobs:
                       if (env->ExceptionCheck()) env->ExceptionClear();
                       else if (loaded) localCls = reinterpret_cast<jclass>(loaded);
                   }
-                  if (!localCls) { localCls = env->FindClass("com/ailive/band/OkHttpWsBridge"); if (!localCls) env->ExceptionClear(); }
+                  if (!localCls) { localCls = env->FindClass("com/ailive/band/OkHttpWsBridge"); if (!localCls) envExceptionClear(); }
                   if (localCls) { bridgeClass = reinterpret_cast<jclass>(env->NewGlobalRef(localCls)); env->DeleteLocalRef(localCls); }
               }
               if (bridgeClass) {
@@ -3610,7 +3610,7 @@ jobs:
           engine_mode = sys.argv[7].replace("\\", "\\\\").replace('"', '\\"')
           byo_url = sys.argv[8].replace("\\", "\\\\").replace('"', '\\"')
           text = gradle_path.read_text(encoding="utf-8")
-          text = re.sub(r'buildscript\s*\{.*?\n\}\s*', '', text, count=1, flags=re.DOTALL)
+          text = re.sub(r'buildscript\s*\{.*?\n\}\s*', '', text, count=1, flags=DOTALL)
           text = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 34', text)
           text = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', text)
           text = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 26', text)
@@ -3677,7 +3677,7 @@ jobs:
           PYEOF
 
           python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$PWD/android_bridge/cpp/AndroidWsBridge.cpp" <<'PYEOF'
-          import pathlib, sys
+          import pathlib, re, sys
           cmake_path = pathlib.Path(sys.argv[1]); bridge_cpp = sys.argv[2]
           txt = cmake_path.read_text(encoding="utf-8")
           if "AndroidWsBridge.cpp" not in txt:
