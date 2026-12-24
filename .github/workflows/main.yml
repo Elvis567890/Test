@@ -3439,7 +3439,7 @@ jobs:
             ~/.gradle/wrapper
             /usr/local/lib/android/sdk/ndk/26.2.11394342
             build-android-arm64-v8a/_deps
-          key: android-cache-v32-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v33-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3607,13 +3607,6 @@ jobs:
           path, ws_url, midi_url, tok, mode, byo_url, raw_flag, kt_ver = sys.argv[1:]
           txt = open(path, encoding="utf-8").read()
 
-          txt = re.sub(
-              r'^\s*buildFeatures\s*\{\s*buildConfig\s+true\s*\}\s*\n+(?=\s*android\s*\{)',
-              '',
-              txt,
-              flags=re.MULTILINE,
-          )
-
           def find_block_span(text: str, header_pattern: str):
               m = re.search(header_pattern, text, flags=re.MULTILINE)
               if not m:
@@ -3631,10 +3624,29 @@ jobs:
                           return (m.start(), i + 1, brace_start + 1, i)
               return None
 
+          # Remove any orphaned buildFeatures { ... } block sitting outside android { ... }
+          while True:
+              bf_outside = find_block_span(txt, r'^[ \t]*buildFeatures\s*\{')
+              android_span = find_block_span(txt, r'^[ \t]*android\s*\{')
+              if bf_outside is None or android_span is None:
+                  break
+              if bf_outside[1] <= android_span[0]:
+                  after = txt[bf_outside[1]:android_span[0]]
+                  if after.strip() == "":
+                      txt = txt[:bf_outside[0]] + txt[bf_outside[1]:].lstrip("\r\n")
+                      continue
+              break
+
+          # Ensure kotlin-android plugin is applied before android { ... }
+          if 'apply plugin: "kotlin-android"' not in txt and "apply plugin: 'kotlin-android'" not in txt:
+              android_span = find_block_span(txt, r'^[ \t]*android\s*\{')
+              if android_span is not None:
+                  txt = txt[:android_span[0]] + 'apply plugin: "kotlin-android"\n\n' + txt[android_span[0]:]
+
           def upsert_block_inside(text: str, parent_span, block_name: str, body_lines: list[str]) -> str:
               _, _, inner_start, inner_end = parent_span
               inner = text[inner_start:inner_end]
-              child_span = find_block_span(inner, rf'^\s*{re.escape(block_name)}\s*\{{')
+              child_span = find_block_span(inner, rf'^[ \t]*{re.escape(block_name)}\s*\{{')
               formatted = f"{block_name} {{\n" + "\n".join(f"        {line}" for line in body_lines) + "\n    }"
               if child_span is not None:
                   c_start, c_end, _, _ = child_span
@@ -3643,25 +3655,11 @@ jobs:
                   new_inner = inner.rstrip() + "\n\n    " + formatted + "\n"
               return text[:inner_start] + new_inner + text[inner_end:]
 
-          if 'apply plugin: "kotlin-android"' not in txt and "apply plugin: 'kotlin-android'" not in txt:
-              android_span = find_block_span(txt, r'^\s*android\s*\{')
-              if android_span is not None:
-                  txt = txt[:android_span[0]] + 'apply plugin: "kotlin-android"\n\n' + txt[android_span[0]:]
-
-          android_span = find_block_span(txt, r'^\s*android\s*\{')
+          android_span = find_block_span(txt, r'^[ \t]*android\s*\{')
           if android_span is not None:
-              _, _, inner_start, inner_end = android_span
-              inner = txt[inner_start:inner_end]
-              bf_span = find_block_span(inner, r'^\s*buildFeatures\s*\{')
-              if bf_span is None:
-                  inner = "\n    buildFeatures {\n        buildConfig true\n    }\n" + inner.lstrip("\n")
-                  txt = txt[:inner_start] + inner + txt[inner_end:]
-              elif "buildConfig true" not in inner[bf_span[0]:bf_span[1]]:
-                  bf_inner_start, bf_inner_end = bf_span[2], bf_span[3]
-                  inner = inner[:bf_inner_start] + "\n        buildConfig true\n    " + inner[bf_inner_end:]
-                  txt = txt[:inner_start] + inner + txt[inner_end:]
+              txt = upsert_block_inside(txt, android_span, "buildFeatures", ["buildConfig true"])
 
-          android_span = find_block_span(txt, r'^\s*android\s*\{')
+          android_span = find_block_span(txt, r'^[ \t]*android\s*\{')
           if android_span is not None:
               txt = upsert_block_inside(
                   txt,
@@ -3673,7 +3671,7 @@ jobs:
                   ],
               )
 
-          android_span = find_block_span(txt, r'^\s*android\s*\{')
+          android_span = find_block_span(txt, r'^[ \t]*android\s*\{')
           if android_span is not None:
               txt = upsert_block_inside(
                   txt,
@@ -3699,7 +3697,7 @@ jobs:
               txt = re.sub(r'(defaultConfig\s*\{)', r'\1\n' + build_fields, txt, count=1)
 
           if "org.jetbrains.kotlin:kotlin-stdlib" not in txt:
-              deps_span = find_block_span(txt, r'^\s*dependencies\s*\{')
+              deps_span = find_block_span(txt, r'^[ \t]*dependencies\s*\{')
               if deps_span is not None:
                   deps_lines = [
                       f'implementation "org.jetbrains.kotlin:kotlin-stdlib:{kt_ver}"',
@@ -3707,6 +3705,9 @@ jobs:
                       'implementation "com.squareup.okio:okio:3.6.0"',
                   ]
                   txt = upsert_block_inside(txt, deps_span, "dependencies", deps_lines)
+
+          android_headers = list(re.finditer(r'^[ \t]*android\s*\{', txt, flags=re.MULTILINE))
+          assert len(android_headers) == 1, f"Expected 1 android block, found {len(android_headers)}"
 
           open(path, "w", encoding="utf-8").write(txt)
           PYEOF
