@@ -3439,7 +3439,7 @@ jobs:
             ~/.gradle/wrapper
             /usr/local/lib/android/sdk/ndk/26.2.11394342
             build-android-arm64-v8a/_deps
-          key: android-cache-v31-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v32-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3603,57 +3603,99 @@ jobs:
 
           python3 - "$PWD/Builds/Android/app/build.gradle" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" "$RAW_FLAG" "${KOTLIN_VERSION}" <<'PYEOF'
           import re, sys
+
           path, ws_url, midi_url, tok, mode, byo_url, raw_flag, kt_ver = sys.argv[1:]
           txt = open(path, encoding="utf-8").read()
 
+          def find_block_span(text: str, header_pattern: str):
+              m = re.search(header_pattern, text)
+              if not m:
+                  return None
+              brace_start = text.find("{", m.end() - 1)
+              if brace_start == -1:
+                  return None
+              depth = 0
+              for i in range(brace_start, len(text)):
+                  if text[i] == "{":
+                      depth += 1
+                  elif text[i] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return (m.start(), i + 1, brace_start + 1, i)
+              return None
+
+          def upsert_block_inside(text: str, parent_span, block_name: str, body_lines: list[str]) -> str:
+              _, _, inner_start, inner_end = parent_span
+              inner = text[inner_start:inner_end]
+              child_span = find_block_span(inner, rf'\b{re.escape(block_name)}\s*\{{')
+              formatted = f"{block_name} {{\n" + "\n".join(f"        {line}" for line in body_lines) + "\n    }"
+              if child_span is not None:
+                  c_start, c_end, _, _ = child_span
+                  new_inner = inner[:c_start] + formatted + inner[c_end:]
+              else:
+                  new_inner = inner.rstrip() + "\n\n    " + formatted + "\n"
+              return text[:inner_start] + new_inner + text[inner_end:]
+
           if "apply plugin: 'kotlin-android'" not in txt and 'apply plugin: "kotlin-android"' not in txt:
-              if re.search(r'android\s*\{', txt):
-                  txt = re.sub(r'(android\s*\{)', 'apply plugin: "kotlin-android"\n\n\\1', txt, count=1)
+              android_span = find_block_span(txt, r'\bandroid\s*\{')
+              if android_span is not None:
+                  txt = txt[:android_span[0]] + 'apply plugin: "kotlin-android"\n\n' + txt[android_span[0]:]
 
-          # Normalize any JavaVersion / sourceCompatibility / targetCompatibility inside android{}
-          txt = re.sub(r'JavaVersion\.VERSION_1_[0-9]+', 'JavaVersion.VERSION_17', txt)
-          txt = re.sub(r'(sourceCompatibility\s+)["\']?(?:1\.[0-9]+|11)["\']?', r'\1JavaVersion.VERSION_17', txt)
-          txt = re.sub(r'(targetCompatibility\s+)["\']?(?:1\.[0-9]+|11)["\']?', r'\1JavaVersion.VERSION_17', txt)
-
-          compile_opts_block = (
-              "    compileOptions {\n"
-              "        sourceCompatibility JavaVersion.VERSION_17\n"
-              "        targetCompatibility JavaVersion.VERSION_17\n"
-              "    }"
-          )
-          if re.search(r'compileOptions\s*\{', txt):
-              txt = re.sub(r'compileOptions\s*\{[\s\S]*?\n\s*\}', compile_opts_block, txt, count=1)
-          elif re.search(r'android\s*\{', txt):
-              txt = re.sub(r'(android\s*\{)', r'\1\n' + compile_opts_block, txt, count=1)
-
-          txt = re.sub(
-              r'(defaultConfig\s*\{)',
-              rf'\1\n        buildConfigField "String", "AFRINODE_SERVER_URL", "\"{ws_url}\""\n'
-              rf'        buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "\"{midi_url}\""\n'
-              rf'        buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "\"{tok}\""\n'
-              rf'        buildConfigField "String", "AFRINODE_ENGINE_MODE", "\"{mode}\""\n'
-              rf'        buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "\"{byo_url}\""\n'
-              rf'        buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{ "true" if raw_flag == "1" else "false" }"\n'
-              r'        externalNativeBuild {\n'
-              r'            cmake {\n'
-              r'                cppFlags "-std=c++17 -DAFRINODE_DEFAULT_SERVER_URL=\\\"' + ws_url + r'\\\" -DAFRINODE_DEFAULT_MIDI_PLAN_URL=\\\"' + midi_url + r'\\\" -DAFRINODE_BUILD_TOKEN=\\\"' + tok + r'\\\" -DAFRINODE_DEFAULT_ENGINE_MODE=\\\"' + mode + r'\\\" -DAFRINODE_DEFAULT_BYO_MRT3_URL=\\\"' + byo_url + r'\\\" -DAFRINODE_SEND_RAW_AUDIO_DEFAULT=' + raw_flag + r'\""\n'
-              r'            }\n'
-              r'        }',
-              txt,
-              count=1,
-          )
-          if "org.jetbrains.kotlin:kotlin-stdlib" not in txt:
-              txt = re.sub(
-                  r'(dependencies\s*\{)',
-                  rf'\1\n    implementation "org.jetbrains.kotlin:kotlin-stdlib:{kt_ver}"\n    implementation "com.squareup.okhttp3:okhttp:4.12.0"\n    implementation "com.squareup.okio:okio:3.6.0"',
+          android_span = find_block_span(txt, r'\bandroid\s*\{')
+          if android_span is not None:
+              txt = upsert_block_inside(
                   txt,
-                  count=1,
+                  android_span,
+                  "compileOptions",
+                  [
+                      "sourceCompatibility JavaVersion.VERSION_17",
+                      "targetCompatibility JavaVersion.VERSION_17",
+                  ],
               )
-          kotlin_opts_block = '    kotlinOptions {\n        jvmTarget = "17"\n    }'
-          if re.search(r'kotlinOptions\s*\{', txt):
-              txt = re.sub(r'kotlinOptions\s*\{[\s\S]*?\n\s*\}', kotlin_opts_block, txt, count=1)
-          elif re.search(r'android\s*\{', txt):
-              txt = re.sub(r'(android\s*\{)', r'\1\n' + kotlin_opts_block, txt, count=1)
+
+          android_span = find_block_span(txt, r'\bandroid\s*\{')
+          if android_span is not None:
+              txt = upsert_block_inside(
+                  txt,
+                  android_span,
+                  "kotlinOptions",
+                  ['jvmTarget = "17"'],
+              )
+
+          android_span = find_block_span(txt, r'\bandroid\s*\{')
+          if android_span is not None:
+              inner_start, inner_end = android_span[2], android_span[3]
+              inner = txt[inner_start:inner_end]
+              if "buildFeatures" not in inner:
+                  inner = "    buildFeatures {\n        buildConfig true\n    }\n" + inner.lstrip("\n")
+                  txt = txt[:inner_start] + inner + txt[inner_end:]
+
+          build_fields = (
+              f'        buildConfigField "String", "AFRINODE_SERVER_URL", "\\"{ws_url}\\""\n'
+              f'        buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "\\"{midi_url}\\""\n'
+              f'        buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "\\"{tok}\\""\n'
+              f'        buildConfigField "String", "AFRINODE_ENGINE_MODE", "\\"{mode}\\""\n'
+              f'        buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "\\"{byo_url}\\""\n'
+              f'        buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{ "true" if raw_flag == "1" else "false" }"\n'
+              '        externalNativeBuild {\n'
+              '            cmake {\n'
+              f'                cppFlags "-std=c++17 -DAFRINODE_DEFAULT_SERVER_URL=\\\\\\"{ws_url}\\\\\\" -DAFRINODE_DEFAULT_MIDI_PLAN_URL=\\\\\\"{midi_url}\\\\\\" -DAFRINODE_BUILD_TOKEN=\\\\\\"{tok}\\\\\\" -DAFRINODE_DEFAULT_ENGINE_MODE=\\\\\\"{mode}\\\\\\" -DAFRINODE_DEFAULT_BYO_MRT3_URL=\\\\\\"{byo_url}\\\\\\" -DAFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag}"\n'
+              '            }\n'
+              '        }'
+          )
+          if "AFRINODE_SERVER_URL" not in txt:
+              txt = re.sub(r'(defaultConfig\s*\{)', r'\1\n' + build_fields, txt, count=1)
+
+          if "org.jetbrains.kotlin:kotlin-stdlib" not in txt:
+              deps_span = find_block_span(txt, r'\bdependencies\s*\{')
+              if deps_span is not None:
+                  deps_lines = [
+                      f'implementation "org.jetbrains.kotlin:kotlin-stdlib:{kt_ver}"',
+                      'implementation "com.squareup.okhttp3:okhttp:4.12.0"',
+                      'implementation "com.squareup.okio:okio:3.6.0"',
+                  ]
+                  txt = upsert_block_inside(txt, deps_span, "dependencies", deps_lines)
+
           open(path, "w", encoding="utf-8").write(txt)
           PYEOF
 
@@ -3664,10 +3706,8 @@ jobs:
           import pathlib, sys
           app_gradle = pathlib.Path(sys.argv[1]); root_gradle = pathlib.Path(sys.argv[2])
           txt = app_gradle.read_text(encoding="utf-8")
-          if "buildFeatures" not in txt:
-              txt = txt.replace("android {", "android {\n    buildFeatures { buildConfig true }", 1)
           cpp_snippet = 'src/main/cpp/ws_bridge/AndroidWsBridge.cpp'
-          if cpp_snippet not in txt:
+          if cpp_snippet not in txt and "sourceSets.main.java.srcDirs += ['src/main/kotlin']" not in txt:
               txt = txt.replace("externalNativeBuild {", "sourceSets.main.java.srcDirs += ['src/main/kotlin']\n    externalNativeBuild {", 1)
           app_gradle.write_text(txt, encoding="utf-8")
           rtxt = root_gradle.read_text(encoding="utf-8")
