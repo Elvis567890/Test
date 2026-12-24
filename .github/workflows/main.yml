@@ -3439,7 +3439,7 @@ jobs:
             ~/.gradle/wrapper
             /usr/local/lib/android/sdk/ndk/26.2.11394342
             build-android-arm64-v8a/_deps
-          key: android-cache-v30-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v31-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3599,36 +3599,7 @@ jobs:
           EOF
 
           RAW_FLAG=1
-          case "${AFRINODE_SEND_RAW_AUDIO,,}" in
-            false|0|no|off) RAW_FLAG=0 ;;
-          esac
-
-          ROOT_GRADLE="$PWD/Builds/Android/build.gradle"
-          if [ -f "$ROOT_GRADLE" ]; then
-          python3 - "$ROOT_GRADLE" "${KOTLIN_VERSION}" <<'PYEOF'
-          import re, sys
-          path, kt_ver = sys.argv[1], sys.argv[2]
-          txt = open(path, encoding="utf-8").read()
-          if "org.jetbrains.kotlin:kotlin-gradle-plugin" not in txt:
-              if re.search(r'buildscript\s*\{[\s\S]*?dependencies\s*\{', txt):
-                  txt = re.sub(
-                      r'(buildscript\s*\{[\s\S]*?dependencies\s*\{)',
-                      rf'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kt_ver}"',
-                      txt,
-                      count=1,
-                  )
-              elif "plugins {" not in txt:
-                  txt = (
-                      "buildscript {\n"
-                      "    repositories { google(); mavenCentral() }\n"
-                      "    dependencies {\n"
-                      f'        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kt_ver}"\n'
-                      "    }\n"
-                      "}\n\n" + txt
-                  )
-          open(path, "w", encoding="utf-8").write(txt)
-          PYEOF
-          fi
+          if [ "${AFRINODE_SEND_RAW_AUDIO}" = "false" ]; then RAW_FLAG=0; fi
 
           python3 - "$PWD/Builds/Android/app/build.gradle" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" "$RAW_FLAG" "${KOTLIN_VERSION}" <<'PYEOF'
           import re, sys
@@ -3639,29 +3610,38 @@ jobs:
               if re.search(r'android\s*\{', txt):
                   txt = re.sub(r'(android\s*\{)', 'apply plugin: "kotlin-android"\n\n\\1', txt, count=1)
 
-          # Align Java compileOptions to Java 17 to match kotlinOptions jvmTarget = "17"
-          txt = re.sub(r'JavaVersion\.VERSION_1_8', 'JavaVersion.VERSION_17', txt)
-          if re.search(r'compileOptions\s*\{', txt):
-              txt = re.sub(
-                  r'(compileOptions\s*\{[\s\S]*?)sourceCompatibility\s+[^\n]+',
-                  r'\1sourceCompatibility JavaVersion.VERSION_17',
-                  txt,
-                  count=1,
-              )
-              txt = re.sub(
-                  r'(compileOptions\s*\{[\s\S]*?)targetCompatibility\s+[^\n]+',
-                  r'\1targetCompatibility JavaVersion.VERSION_17',
-                  txt,
-                  count=1,
-              )
-          elif re.search(r'android\s*\{', txt):
-              txt = re.sub(
-                  r'(android\s*\{)',
-                  r'\1\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n        targetCompatibility JavaVersion.VERSION_17\n    }',
-                  txt,
-                  count=1,
-              )
+          # Normalize any JavaVersion / sourceCompatibility / targetCompatibility inside android{}
+          txt = re.sub(r'JavaVersion\.VERSION_1_[0-9]+', 'JavaVersion.VERSION_17', txt)
+          txt = re.sub(r'(sourceCompatibility\s+)["\']?(?:1\.[0-9]+|11)["\']?', r'\1JavaVersion.VERSION_17', txt)
+          txt = re.sub(r'(targetCompatibility\s+)["\']?(?:1\.[0-9]+|11)["\']?', r'\1JavaVersion.VERSION_17', txt)
 
+          compile_opts_block = (
+              "    compileOptions {\n"
+              "        sourceCompatibility JavaVersion.VERSION_17\n"
+              "        targetCompatibility JavaVersion.VERSION_17\n"
+              "    }"
+          )
+          if re.search(r'compileOptions\s*\{', txt):
+              txt = re.sub(r'compileOptions\s*\{[\s\S]*?\n\s*\}', compile_opts_block, txt, count=1)
+          elif re.search(r'android\s*\{', txt):
+              txt = re.sub(r'(android\s*\{)', r'\1\n' + compile_opts_block, txt, count=1)
+
+          txt = re.sub(
+              r'(defaultConfig\s*\{)',
+              rf'\1\n        buildConfigField "String", "AFRINODE_SERVER_URL", "\"{ws_url}\""\n'
+              rf'        buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "\"{midi_url}\""\n'
+              rf'        buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "\"{tok}\""\n'
+              rf'        buildConfigField "String", "AFRINODE_ENGINE_MODE", "\"{mode}\""\n'
+              rf'        buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "\"{byo_url}\""\n'
+              rf'        buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{ "true" if raw_flag == "1" else "false" }"\n'
+              r'        externalNativeBuild {\n'
+              r'            cmake {\n'
+              r'                cppFlags "-std=c++17 -DAFRINODE_DEFAULT_SERVER_URL=\\\"' + ws_url + r'\\\" -DAFRINODE_DEFAULT_MIDI_PLAN_URL=\\\"' + midi_url + r'\\\" -DAFRINODE_BUILD_TOKEN=\\\"' + tok + r'\\\" -DAFRINODE_DEFAULT_ENGINE_MODE=\\\"' + mode + r'\\\" -DAFRINODE_DEFAULT_BYO_MRT3_URL=\\\"' + byo_url + r'\\\" -DAFRINODE_SEND_RAW_AUDIO_DEFAULT=' + raw_flag + r'\""\n'
+              r'            }\n'
+              r'        }',
+              txt,
+              count=1,
+          )
           if "org.jetbrains.kotlin:kotlin-stdlib" not in txt:
               txt = re.sub(
                   r'(dependencies\s*\{)',
@@ -3669,38 +3649,52 @@ jobs:
                   txt,
                   count=1,
               )
-
-          if "kotlinOptions" not in txt and re.search(r'android\s*\{', txt):
-              txt = re.sub(
-                  r'(android\s*\{)',
-                  r'\1\n    kotlinOptions {\n        jvmTarget = "17"\n    }',
-                  txt,
-                  count=1,
-              )
-
+          kotlin_opts_block = '    kotlinOptions {\n        jvmTarget = "17"\n    }'
+          if re.search(r'kotlinOptions\s*\{', txt):
+              txt = re.sub(r'kotlinOptions\s*\{[\s\S]*?\n\s*\}', kotlin_opts_block, txt, count=1)
+          elif re.search(r'android\s*\{', txt):
+              txt = re.sub(r'(android\s*\{)', r'\1\n' + kotlin_opts_block, txt, count=1)
           open(path, "w", encoding="utf-8").write(txt)
           PYEOF
 
-          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" <<'PYEOF'
+          echo "--- Verifying JVM target alignment in Builds/Android/app/build.gradle ---"
+          grep -nE "sourceCompatibility|targetCompatibility|jvmTarget|compileOptions|kotlinOptions" "$PWD/Builds/Android/app/build.gradle" || true
+
+          python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/build.gradle" <<'PYEOF'
           import pathlib, sys
-          cm = pathlib.Path(sys.argv[1]); txt = cm.read_text(encoding="utf-8")
-          ws_cpp = "app/src/main/cpp/ws_bridge/AndroidWsBridge.cpp"
-          if "AndroidWsBridge.cpp" not in txt:
-              txt = txt.replace("add_library(", "list(APPEND JUCE_USER_SOURCES \"" + ws_cpp + "\")\nadd_library(", 1)
-          if "target_link_libraries(" in txt and " log " not in txt:
-              txt = txt.replace("target_link_libraries(", "find_library(ANDROID_LOG_LIB log)\ntarget_link_libraries(", 1)
-              txt = txt.replace("${JuceLibraries}", "${JuceLibraries} ${ANDROID_LOG_LIB}", 1)
-          cm.write_text(txt, encoding="utf-8")
+          app_gradle = pathlib.Path(sys.argv[1]); root_gradle = pathlib.Path(sys.argv[2])
+          txt = app_gradle.read_text(encoding="utf-8")
+          if "buildFeatures" not in txt:
+              txt = txt.replace("android {", "android {\n    buildFeatures { buildConfig true }", 1)
+          cpp_snippet = 'src/main/cpp/ws_bridge/AndroidWsBridge.cpp'
+          if cpp_snippet not in txt:
+              txt = txt.replace("externalNativeBuild {", "sourceSets.main.java.srcDirs += ['src/main/kotlin']\n    externalNativeBuild {", 1)
+          app_gradle.write_text(txt, encoding="utf-8")
+          rtxt = root_gradle.read_text(encoding="utf-8")
+          if "kotlin-gradle-plugin" not in rtxt:
+              rtxt = rtxt.replace("dependencies {", "dependencies {\n        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.24'", 1)
+              root_gradle.write_text(rtxt, encoding="utf-8")
           PYEOF
 
-          (cd "$PWD/Builds/Android" && gradle --no-daemon assembleDebug assembleRelease)
-          mkdir -p apk-dist
-          find Builds/Android -name "*.apk" -exec cp -f {} apk-dist/ \;
-          ls -lh apk-dist/
-          zip -rj AILiveBand-android.zip apk-dist/*.apk
+          python3 - "$PWD/Builds/Android/app/src/main/cpp" <<'PYEOF'
+          import pathlib, sys
+          cpp_root = pathlib.Path(sys.argv[1]); bridge_cpp = "ws_bridge/AndroidWsBridge.cpp"
+          for cm in cpp_root.rglob("CMakeLists.txt"):
+              txt = cm.read_text(encoding="utf-8")
+              if bridge_cpp not in txt:
+                  txt = txt.replace("add_library(", "set(WS_BRIDGE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/ws_bridge/AndroidWsBridge.cpp)\nadd_library(", 1)
+                  txt = txt.replace("juce_jni SHARED", "juce_jni SHARED ${WS_BRIDGE_SRC}", 1)
+                  cm.write_text(txt, encoding="utf-8")
+          PYEOF
 
-      - name: Upload Android APK bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: AILiveBand-android
-          path: AILiveBand-android.zip
+          cd "$PWD/Builds/Android"
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+          mkdir -p "$GITHUB_WORKSPACE/apk-dist"
+          find app/build/outputs/apk -name "*.apk" -exec cp -v {} "$GITHUB_WORKSPACE/apk-dist/" \;
+          ls -lh "$GITHUB_WORKSPACE/apk-dist/"
+          cd "$GITHUB_WORKSPACE"
+          zip -rj AILiveBand-android.zip apk-dist/*.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
