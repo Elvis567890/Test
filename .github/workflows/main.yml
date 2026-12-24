@@ -1497,7 +1497,6 @@ jobs:
           #include "ChordInference.h"
           #include "KeyEstimator.h"
           #include "TempoEstimator.h"
-          #include "Arranger.h"
           #include "SoundFontSynth.h"
           #include "LiveBandSessionController.h"
           #include "MidiPlanClient.h"
@@ -3681,15 +3680,23 @@ jobs:
                       t.targetCompatibility = JavaVersion.VERSION_17.toString()
                   }
                   proj.tasks.configureEach { t ->
-                      if (t.javaClass.name.startsWith("org.jetbrains.kotlin.gradle.tasks.KotlinCompile")) {
+                      if (t.name.startsWith("compile") && t.name.endsWith("Kotlin")) {
                           try {
-                              t.kotlinOptions.jvmTarget = "17"
-                          } catch (Throwable ignored) {
-                              try {
-                                  def jvmTargetEnum = t.class.classLoader.loadClass("org.jetbrains.kotlin.gradle.dsl.JvmTarget")
-                                  t.compilerOptions.jvmTarget.set(Enum.valueOf(jvmTargetEnum, "JVM_17"))
-                              } catch (Throwable ignored2) {
+                              if (t.hasProperty("kotlinOptions") && t.kotlinOptions != null) {
+                                  t.kotlinOptions.jvmTarget = "17"
                               }
+                          } catch (Throwable ignored) {
+                          }
+                          try {
+                              if (t.hasProperty("compilerOptions")) {
+                                  def opts = t.compilerOptions
+                                  def jvmTargetProp = opts.hasProperty("jvmTarget") ? opts.jvmTarget : null
+                                  if (jvmTargetProp != null) {
+                                      def enumClass = opts.class.classLoader.loadClass("org.jetbrains.kotlin.gradle.dsl.JvmTarget")
+                                      jvmTargetProp.set(Enum.valueOf(enumClass, "JVM_17"))
+                                  }
+                              }
+                          } catch (Throwable ignored) {
                           }
                       }
                   }
@@ -3726,5 +3733,9 @@ jobs:
           ls -lh "$PWD/apk-dist/"
           test -n "$(ls -A "$PWD/apk-dist/")"
           zip -rj "$PWD/AILiveBand-android.zip" "$PWD/apk-dist/"
-      - uses: actions/upload-artifact@v4
-        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AILiveBand-android
+          path: AILiveBand-android.zip
