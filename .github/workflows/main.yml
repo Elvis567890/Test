@@ -3397,7 +3397,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v23-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v24-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3680,15 +3680,26 @@ jobs:
                       t.sourceCompatibility = JavaVersion.VERSION_17.toString()
                       t.targetCompatibility = JavaVersion.VERSION_17.toString()
                   }
-                  proj.tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach { t ->
-                      t.kotlinOptions.jvmTarget = "17"
+                  proj.tasks.configureEach { t ->
+                      if (t.javaClass.name.startsWith("org.jetbrains.kotlin.gradle.tasks.KotlinCompile")) {
+                          try {
+                              t.kotlinOptions.jvmTarget = "17"
+                          } catch (Throwable ignored) {
+                              try {
+                                  def jvmTargetEnum = t.class.classLoader.loadClass("org.jetbrains.kotlin.gradle.dsl.JvmTarget")
+                                  t.compilerOptions.jvmTarget.set(Enum.valueOf(jvmTargetEnum, "JVM_17"))
+                              } catch (Throwable ignored2) {
+                              }
+                          }
+                      }
                   }
               }
           }
           EOF
 
-          if [ ! -f "$PWD/Builds/Android/local.properties" ] && [ -n "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}" ]; then
-            printf 'sdk.dir=%s\n' "${ANDROID_SDK_ROOT:-${ANDROID_HOME}}" > "$PWD/Builds/Android/local.properties"
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -n "$SDK_DIR" ]; then
+            printf 'sdk.dir=%s\n' "$SDK_DIR" > "$PWD/Builds/Android/local.properties"
           fi
 
           cd "$PWD/Builds/Android"
@@ -3716,8 +3727,4 @@ jobs:
           test -n "$(ls -A "$PWD/apk-dist/")"
           zip -rj "$PWD/AILiveBand-android.zip" "$PWD/apk-dist/"
       - uses: actions/upload-artifact@v4
-        with:
-          name: AILiveBand-android
-          path: |
-            Builds/Android/AILiveBand-android.zip
-            Builds/Android/apk-dist/*.apk
+        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
