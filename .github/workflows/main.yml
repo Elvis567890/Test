@@ -235,7 +235,13 @@ jobs:
           def analyze_raw1_pcm(pcm: np.ndarray, sr: int) -> Dict[str, Any]:
               if pcm.size < max(1024, sr // 2):
                   return {}
-              y = pcm.astype(np.float32)
+              y = np.asarray(pcm, dtype=np.float32)
+              if y.ndim > 1:
+                  y = np.mean(y, axis=0, dtype=np.float32)
+              target_sr = 16000
+              if sr > 0 and sr != target_sr:
+                  y = librosa.resample(y, orig_sr=sr, target_sr=target_sr, res_type="fft")
+                  sr = target_sr
               rms = float(np.sqrt(np.mean(y * y)))
               onset_env = librosa.onset.onset_strength(y=y, sr=sr)
               tempo_arr = librosa.beat.tempo(onset_envelope=onset_env, sr=sr)
@@ -634,25 +640,48 @@ jobs:
               return out
 
           class LiveVocalBuffer:
-              def __init__(self, sample_rate: int = 22050, max_seconds: float = 4.0) -> None:
+              def __init__(self, sample_rate: int = 16000, max_seconds: float = 3.0) -> None:
                   self.sample_rate = sample_rate
-                  self.max_samples = int(sample_rate * max_seconds)
+                  self.max_samples = max(1, int(sample_rate * max_seconds))
                   self.samples: deque[float] = deque(maxlen=self.max_samples)
-              def push_pcm16(self, payload: bytes, sr: Optional[int] = None) -> None:
-                  if sr and sr > 0: self.sample_rate = sr
-                  if not payload: return
-                  arr = np.frombuffer(payload, dtype="<i2").astype(np.float32) / 32768.0
+
+              def push_pcm16(self, payload: bytes, sr: Optional[int] = None) -> float:
+                  src_sr = int(sr) if (sr and sr > 0) else self.sample_rate
+                  target_sr = 16000
+                  self.sample_rate = target_sr
+                  self.max_samples = max(1, int(target_sr * 3.0))
+                  if self.samples.maxlen != self.max_samples:
+                      self.samples = deque(list(self.samples)[-self.max_samples:], maxlen=self.max_samples)
+                  if not payload:
+                      return 0.0
+                  arr = np.frombuffer(payload, dtype="<i2").astype(np.float32) * (1.0 / 32768.0)
+                  if arr.size == 0:
+                      return 0.0
+                  if src_sr != target_sr and arr.size >= 4:
+                      step = float(src_sr) / float(target_sr)
+                      out_len = max(1, int(arr.size / step))
+                      idx = np.arange(out_len, dtype=np.float32) * step
+                      i0 = np.clip(idx.astype(np.int32), 0, arr.size - 1)
+                      arr = arr[i0]
+                  rms = float(np.sqrt(np.mean(arr * arr)))
                   self.samples.extend(arr.tolist())
-              def snapshot(self) -> Tuple[np.ndarray, int]:
-                  if not self.samples: return np.empty(0, dtype=np.float32), self.sample_rate
-                  return np.asarray(self.samples, dtype=np.float32), self.sample_rate
+                  return rms
+
+              def take_snapshot_and_clear(self) -> Tuple[np.ndarray, int]:
+                  if not self.samples:
+                      return np.empty(0, dtype=np.float32), self.sample_rate
+                  arr = np.asarray(self.samples, dtype=np.float32)
+                  self.samples.clear()
+                  return arr, self.sample_rate
 
           async def compute_live_analysis(vocal_buf: LiveVocalBuffer, fallback_tonic: int = 0) -> Dict[str, Any]:
-              pcm, sr = vocal_buf.snapshot()
-              if pcm.size < max(1024, sr // 2): return {}
+              pcm, sr = vocal_buf.take_snapshot_and_clear()
+              if pcm.size < max(1024, sr // 2):
+                  return {}
               try:
                   info = await asyncio.wait_for(asyncio.to_thread(analyze_raw1_pcm, pcm, sr), timeout=0.35)
-                  if not info: return {}
+                  if not info:
+                      return {}
                   tonic_pc, mode = estimate_key_music21(info.get("chord", "C"), fallback_tonic)
                   info["tonic_pc"] = tonic_pc
                   info["mode"] = mode
@@ -698,7 +727,20 @@ jobs:
 
           balances = BalanceStore(DB_PATH)
           SESSIONS: Dict[str, SessionRecord] = {}
+          ACTIVE_WS_LOCK = asyncio.Lock()
+          ACTIVE_WS_OWNER: Optional[Tuple[str, WebSocket]] = None
           PLAN_PREFETCH_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+          def _prune_sessions_locked(keep_session_id: Optional[str] = None) -> None:
+              if len(SESSIONS) <= 16:
+                  return
+              ordered = sorted(
+                  SESSIONS.items(),
+                  key=lambda kv: kv[1].last_heartbeat_at or kv[1].created_at,
+              )
+              for sid, _ in ordered[:-16]:
+                  if sid != keep_session_id:
+                      SESSIONS.pop(sid, None)
 
           class WorkerAdapter:
               def __init__(self, timeout_sec: float = 30.0) -> None:
@@ -869,6 +911,7 @@ jobs:
               resolved_worker = (req.worker_url or DEFAULT_BYO_MRT3_URL or "").strip() or None
               rec = SessionRecord(session_id=sid, user_id=req.user_id, engine_mode=req.engine_mode, worker_url=resolved_worker, state=SessionState.AUTHED, remaining_seconds=balance, created_at=now)
               SESSIONS[sid] = rec
+              _prune_sessions_locked(keep_session_id=sid)
               return AuthResponse(session_id=sid, state=rec.state, remaining_seconds=rec.remaining_seconds, engine_mode=rec.engine_mode, worker_url=rec.worker_url)
 
           @app.post("/session/{session_id}/settle")
@@ -890,16 +933,26 @@ jobs:
               user_id = ws.query_params.get("user_id") or "demo_user"
               engine_mode = ws.query_params.get("engine_mode") or "local_fallback"
               worker_url = (ws.query_params.get("worker_url") or DEFAULT_BYO_MRT3_URL or "").strip() or None
+              async with ACTIVE_WS_LOCK:
+                  global ACTIVE_WS_OWNER
+                  prev_owner = ACTIVE_WS_OWNER
+                  ACTIVE_WS_OWNER = (session_id, ws)
+                  if prev_owner is not None and prev_owner[1] is not ws:
+                      try:
+                          await prev_owner[1].close(code=4000, reason="replaced_by_new_session")
+                      except Exception:
+                          pass
+                  SESSIONS.clear()
               rec = SESSIONS.get(session_id)
               if not rec:
                   now = time.time()
-                  rec = SessionRecord(session_id=session_id, user_id=user_id, engine_mode=engine_mode, worker_url=worker_url, state=SessionState.AUTHED, remaining_seconds=balances.get_balance(user_id), created_at=now)
+                  rec = SessionRecord(session_id=session_id, user_id=user_id, engine_mode=engine_mode, worker_url=worker_url, state=SessionState.AUTHED, remaining_seconds=balances.get_balance(user_id), created_at=now, last_heartbeat_at=now)
                   SESSIONS[session_id] = rec
               latest_state: Dict[str, Any] = {"bar": 0, "tempo": 120.0, "chord": "C", "section": "verse", "energy": 0.45, "singing": False}
-              vocal_buf = LiveVocalBuffer(sample_rate=22050, max_seconds=4.0)
+              vocal_buf = LiveVocalBuffer(sample_rate=16000, max_seconds=3.0)
               prev_arranger_plan: Optional[Dict[str, Any]] = None
               last_voiced_at = 0.0
-              last_pcm_rms, last_pcm_sr, pcm_chunks = 0.0, 48000, 0
+              last_pcm_rms, last_pcm_sr, pcm_chunks = 0.0, 16000, 0
               last_binary_plan_sent_at = 0.0
               prev_singing_state = False
 
@@ -972,10 +1025,10 @@ jobs:
                           if len(raw) >= 16 and raw[:4] == b"RAW1":
                               bar_u32, sr_u32, _flags = struct.unpack_from("<III", raw, 4)
                               pcm_bytes = raw[16:]
-                              vocal_buf.push_pcm16(pcm_bytes, sr=int(sr_u32 or 22050))
-                              pcm = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0
-                              if pcm.size > 0:
-                                  last_pcm_rms = float(np.sqrt(np.mean(pcm * pcm))); last_pcm_sr = int(sr_u32 or 48000); pcm_chunks += 1
+                              sr_in = int(sr_u32 or 16000)
+                              chunk_rms = vocal_buf.push_pcm16(pcm_bytes, sr=sr_in)
+                              if len(pcm_bytes) > 0:
+                                  last_pcm_rms = chunk_rms; last_pcm_sr = 16000; pcm_chunks += 1
                                   latest_state["bar"] = max(int(latest_state.get("bar", 0)), int(bar_u32))
                                   if last_pcm_rms >= 0.012:
                                       last_voiced_at = now
@@ -1025,9 +1078,13 @@ jobs:
               except Exception:
                   logger.exception("ws_session error session_id=%s", session_id)
               finally:
+                  vocal_buf.samples.clear()
                   _accrue_active_time(rec, time.time())
                   if rec.engine_mode == "paid_relay": balances.set_balance(rec.user_id, rec.remaining_seconds)
                   if rec.state != SessionState.SETTLED: rec.state = SessionState.PAUSED_ON_DROP; rec.active_started_at = None
+                  async with ACTIVE_WS_LOCK:
+                      if ACTIVE_WS_OWNER is not None and ACTIVE_WS_OWNER[1] is ws:
+                          ACTIVE_WS_OWNER = None
           EOF
 
           cat > Source/Config.h <<'EOF'
@@ -1667,7 +1724,7 @@ jobs:
               double nowMs = juce::Time::getMillisecondCounterHiRes(); double dtSec = juce::jlimit(0.0, 0.5, (nowMs - lastLockEvalMs) / 1000.0);
               lastLockEvalMs = nowMs; micLevelNormalized = juce::jlimit(0.0, 1.0, (double)currentEnergy.load() * 6.0);
               int curBar = scheduler.getCurrentBar();
-              bool srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 8000.0);
+              bool srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 15000.0);
               if (currentSinging.load()) {
                   voicedListenSec += dtSec; double estTempo = tempoEstimator.estimate().bpm;
                   if (!grooveLockedLocal && voicedListenSec >= 2.5) {
@@ -1695,10 +1752,31 @@ jobs:
                   if ((nowMs - lastReconnectAttemptMs) >= effectiveDelay) {
                       lastReconnectAttemptMs = nowMs; ++consecutiveWsFailures;
                       reconnectBackoffMs = juce::jmin(30000.0, 4000.0 * std::pow(2.0, (double)juce::jmin(consecutiveWsFailures - 1, 3)));
+                      const auto baseUrl = AppConfig::serverUrl().trim();
+                      if (baseUrl.isNotEmpty()) {
+                          juce::String authUrl = baseUrl.replaceFirstOccurrenceOf("wss://", "https://").replaceFirstOccurrenceOf("ws://", "http://");
+                          int slash = authUrl.indexOf("/ws/");
+                          if (slash > 0) authUrl = authUrl.substring(0, slash) + "/session/auth";
+                          juce::URL u(authUrl);
+                          juce::DynamicObject::Ptr req = new juce::DynamicObject();
+                          req->setProperty("user_id", sessionId);
+                          req->setProperty("engine_mode", AppConfig::engineMode());
+                          if (AppConfig::byoMrt3Url().isNotEmpty()) req->setProperty("worker_url", AppConfig::byoMrt3Url());
+                          auto postU = u.withPOSTData(juce::JSON::toString(juce::var(req.get()), false));
+                          auto opts = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inAddress)
+                                          .withExtraHeaders("Content-Type: application/json\r\n")
+                                          .withConnectionTimeoutMs(5000)
+                                          .withHttpRequestCmd("POST");
+                          if (auto stream = postU.createInputStream(opts)) {
+                              auto parsed = juce::JSON::parse(stream->readEntireStreamAsString());
+                              if (parsed.isObject() && parsed.getProperty("session_id", "").toString().isNotEmpty())
+                                  sessionId = parsed.getProperty("session_id", sessionId).toString();
+                          }
+                      }
                       arranger->start();
                   }
               }
-              if (arranger && arranger->isConnected() && (nowMs - lastHeartbeatMs) >= 10000.0) {
+              if (arranger && arranger->isConnected() && (nowMs - lastHeartbeatMs) >= 16000.0) {
                   lastHeartbeatMs = nowMs; juce::DynamicObject::Ptr hb = new juce::DynamicObject();
                   hb->setProperty("action", "heartbeat"); hb->setProperty("session_id", sessionId);
                   arranger->sendStateJson(juce::JSON::toString(juce::var(hb.get()), false));
@@ -1740,7 +1818,7 @@ jobs:
               chordLabel.setText("Chord: " + (serverChordText.isNotEmpty() ? serverChordText : chordInference.getChord()), juce::dontSendNotification);
               auto kr = keyEstimator.estimate();
               keyLabel.setText("Key: " + juce::String(GM_KEYS[kr.tonic]) + (kr.isMinor ? "m" : ""), juce::dontSendNotification);
-              srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 8000.0);
+              srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 15000.0);
               if (audioSessionActive.load() && !srvOwns && curBar != lastScheduledLocalBar) {
                   lastScheduledLocalBar = curBar;
                   SingerContext ctx{ scheduler.getTempo(), kr.tonic, kr.isMinor, chordInference.getChord(), SongSection::Verse, (float)micLevelNormalized, currentSinging.load(), currentLiveMidi.load(), phraseEnd, 0.5f, true };
@@ -1867,7 +1945,7 @@ jobs:
                   state.store(SessionState::Streaming); notify(); return true;
               }
               void handleNetworkDrop() {
-                  if (state.load() == SessionState::Settled) return;
+                  if (state.load() == SessionState.Settled) return;
                   state.store(SessionState::PausedOnDrop); switchToFallback();
                   retryCountdown = backoffSeconds; backoffSeconds = juce::jmin(backoffSeconds * 2, 16); notify();
               }
@@ -2589,7 +2667,7 @@ jobs:
               double getTempo() const { return tempo.load(std::memory_order_relaxed); } void setFollowServerTempo(bool f) { followServerTempo.store(f, std::memory_order_release); }
               int getCurrentBar() const { return currentBar.load(std::memory_order_acquire); } double getBeatPosition() const { return beatPosition.load(std::memory_order_acquire); }
               void start(); void stop(); void queuePlan(const RawPlan& plan); void queueSliderChange(int channel, float value); void triggerLiveCue(LiveCue cue);
-              void setServerPlanFresh(int bar, double nowMs); bool hasFreshServerPlan(int bar, double nowMs, double maxAgeMs = 8000.0) const;
+              void setServerPlanFresh(int bar, double nowMs); bool hasFreshServerPlan(int bar, double nowMs, double maxAgeMs = 15000.0) const;
               InstrumentSnapshot getInstrumentSnapshot() const; void processBlock(int numSamples, SoundFontSynth& synth); void processBlockStereo(float* left, float* right, int numSamples, SoundFontSynth& synth);
           private:
               double sampleRate = 44100.0, beatsPerBar = 4.0; std::atomic<bool> startRequested{false}, running{false}, followServerTempo{false};
@@ -3493,68 +3571,36 @@ jobs:
               open(cmake_path, "w", encoding="utf-8").write(content)
           PYEOF
 
-          python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/build.gradle" "$KOTLIN_VERSION" <<'PYEOF'
-          import pathlib, re, sys
-          app_gradle, root_gradle, kotlin_ver = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
-          app_text = app_gradle.read_text(encoding="utf-8")
-          if "kotlin-android" not in app_text and "org.jetbrains.kotlin.android" not in app_text:
-              if "apply plugin: 'com.android.application'" in app_text:
-                  app_text = app_text.replace("apply plugin: 'com.android.application'", "apply plugin: 'com.android.application'\napply plugin: 'kotlin-android'", 1)
-          if "sourceSets" not in app_text and "android {" in app_text:
-              app_text = app_text.replace("android {\n", "android {\n    sourceSets {\n        main.java.srcDirs += 'src/main/kotlin'\n    }\n", 1)
-          if "compileOptions {" in app_text:
-              app_text = re.sub(r"sourceCompatibility\s+JavaVersion\.VERSION_\S+", "sourceCompatibility JavaVersion.VERSION_17", app_text)
-              app_text = re.sub(r"targetCompatibility\s+JavaVersion\.VERSION_\S+", "targetCompatibility JavaVersion.VERSION_17", app_text)
-          else:
-              app_text = app_text.replace("android {\n", "android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n        targetCompatibility JavaVersion.VERSION_17\n    }\n", 1)
-          if "kotlinOptions {" in app_text:
-              app_text = re.sub(r"jvmTarget\s*=\s*['\"][^'\"]+['\"]", "jvmTarget = '17'", app_text)
-          else:
-              app_text = app_text.replace("android {\n", "android {\n    kotlinOptions {\n        jvmTarget = '17'\n    }\n", 1)
-          abi_line = 'abiFilters "arm64-v8a", "armeabi-v7a", "x86_64", "x86"'
-          if "abiFilters" not in app_text:
-              if "ndk {" in app_text:
-                  app_text = app_text.replace("ndk {", f"ndk {{\n            {abi_line}", 1)
-              elif "defaultConfig {" in app_text:
-                  app_text = app_text.replace("defaultConfig {", f"defaultConfig {{\n        ndk {{\n            {abi_line}\n        }}", 1)
-          if "jniLibs" not in app_text and "android {" in app_text:
-              app_text = app_text.replace(
-                  "android {\n",
-                  "android {\n    packagingOptions {\n        jniLibs {\n            useLegacyPackaging = false\n        }\n    }\n",
-                  1,
-              )
-          for dep in ["    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n", f"    implementation 'org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}'\n"]:
-              pkg = dep.split("'")[1]
-              if pkg not in app_text:
-                  app_text = app_text.replace("dependencies {\n", "dependencies {\n" + dep, 1) if "dependencies {" in app_text else app_text + "\ndependencies {\n" + dep + "}\n"
-          app_gradle.write_text(app_text, encoding="utf-8")
-          if root_gradle.exists():
-              root_text = root_gradle.read_text(encoding="utf-8")
-              if "kotlin-gradle-plugin" not in root_text and "com.android.tools.build:gradle" in root_text:
-                  root_text = root_text.replace("com.android.tools.build:gradle", f"org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}'\n        classpath 'com.android.tools.build:gradle", 1)
-                  root_gradle.write_text(root_text, encoding="utf-8")
-          PYEOF
+          python3 - "$PWD/Builds/Android/app/build.gradle" "$KOTLIN_VERSION" <<'PYEOF'
+          import re, sys
+          path, kt_ver = sys.argv[1], sys.argv[2]; txt = open(path, "r", encoding="utf-8").read()
+          if "kotlin-android" not in txt:
+              txt = re.sub(r"(plugins\s*\{)", r"\1\n    id 'org.jetbrains.kotlin.android' version '" + kt_ver + "' apply false", txt, count=1) if "plugins {" in txt else "buildscript {\n    ext.kotlin_version = '" + kt_ver + "'\n    repositories { google(); mavenCentral() }\n    dependencies { classpath \"org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version\" }\n}\n" + txt
+          open(path, "w", encoding="utf-8").write(txt)
+          EOF
 
-          cd Builds/Android
-          echo "sdk.dir=${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}" > local.properties
-          mkdir -p "$HOME/.android"
-          if [ ! -f "$HOME/.android/debug.keystore" ]; then
-            keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-          fi
-          chmod +x gradlew
-          rm -rf app/build/intermediates/apk app/build/outputs/apk
-          df -h
-          ./gradlew --no-daemon --stacktrace \
-            -Pandroid.injected.signing.store.file="$HOME/.android/debug.keystore" \
-            -Pandroid.injected.signing.store.password=android \
-            -Pandroid.injected.signing.key.alias=androiddebugkey \
-            -Pandroid.injected.signing.key.password=android \
-            assembleDebug
+          python3 - "$PWD/Builds/Android/app/build.gradle" "$KOTLIN_VERSION" <<'PYEOF'
+          import re, sys
+          path, kt_ver = sys.argv[1], sys.argv[2]; txt = open(path, "r", encoding="utf-8").read()
+          txt = re.sub(r"(ndk\s*\{[^}]*abiFilters\s+)[^\n]+", r"\1'arm64-v8a', 'armeabi-v7a'", txt)
+          if "abiFilters" not in txt:
+              txt = re.sub(r"(externalNativeBuild\s*\{[^}]*cmake\s*\{)", r"\1\n                abiFilters 'arm64-v8a', 'armeabi-v7a'", txt)
+          if "apply plugin: 'kotlin-android'" not in txt and "org.jetbrains.kotlin.android" not in txt:
+              txt = "apply plugin: 'kotlin-android'\n" + txt
+          if "kotlinOptions" not in txt:
+              txt = re.sub(r"(compileOptions\s*\{[^}]*\})", r"\1\n    kotlinOptions { jvmTarget = '17' }", txt, count=1)
+          for dep in ("implementation 'com.squareup.okhttp3:okhttp:4.12.0'", "implementation 'com.squareup.okio:okio:3.9.0'", f"implementation 'org.jetbrains.kotlin:kotlin-stdlib:{kt_ver}'"):
+              if dep not in txt:
+                  txt = re.sub(r"(dependencies\s*\{)", r"\1\n    " + dep, txt, count=1)
+          open(path, "w", encoding="utf-8").write(txt)
+          EOF
 
-          mkdir -p "$GITHUB_WORKSPACE/apk-dist"
-          find app/build/outputs/apk -name "*.apk" -exec cp {} "$GITHUB_WORKSPACE/apk-dist/" \;
-          ls -lh "$GITHUB_WORKSPACE/apk-dist/"
-          cd "$GITHUB_WORKSPACE"
-          zip -rj AILiveBand-android.zip apk-dist/*.apk
+          echo "sdk.dir=${ANDROID_HOME:-$ANDROID_SDK_ROOT}" > "$PWD/Builds/Android/local.properties"
+          chmod +x "$PWD/Builds/Android/gradlew"
+          (cd "$PWD/Builds/Android" && ./gradlew --no-daemon assembleDebug -Porg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g")
+          mkdir -p apk-dist
+          find "$PWD/Builds/Android/app/build/outputs/apk" -name "*.apk" -exec cp -v {} apk-dist/ \;
+          ls -lh apk-dist/
+          zip -rj AILiveBand-android.zip apk-dist/
       - uses: actions/upload-artifact@v4
         with: { name: AILiveBand-android, path: AILiveBand-android.zip }
