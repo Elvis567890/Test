@@ -3435,7 +3435,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v25-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v26-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3593,28 +3593,85 @@ jobs:
           RAW_FLAG=1
           if [ "${AFRINODE_SEND_RAW_AUDIO}" = "false" ]; then RAW_FLAG=0; fi
 
-          python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/gradle.properties" "${KOTLIN_VERSION}" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" "${RAW_FLAG}" <<'PYEOF'
+          python3 - "$PWD/Builds/Android" "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/gradle.properties" "${KOTLIN_VERSION}" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" "${RAW_FLAG}" <<'PYEOF'
           import pathlib, re, sys
-          gradle_path, props_path, kotlin_ver, ws_url, midi_url, tok, mode, byo, raw_flag = sys.argv[1:10]
+          android_root, gradle_path, props_path, kotlin_ver, ws_url, midi_url, tok, mode, byo, raw_flag = sys.argv[1:11]
           def esc(s: str) -> str: return s.replace("\\", "\\\\").replace('"', '\\"')
 
+          # 1. gradle.properties
           props = pathlib.Path(props_path)
           p_text = props.read_text(encoding="utf-8") if props.exists() else ""
           if "android.useAndroidX=" not in p_text: p_text += "\nandroid.useAndroidX=true\n"
           if "android.nonTransitiveRClass=false" not in p_text: p_text += "android.nonTransitiveRClass=false\n"
           props.write_text(p_text, encoding="utf-8")
 
-          text = pathlib.Path(gradle_path).read_text(encoding="utf-8")
-          text = re.sub(r"org\.jetbrains\.kotlin:kotlin-gradle-plugin:[^\s'\"]+", f"org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}", text)
-          text = re.sub(r'id\s+["\']org\.jetbrains\.kotlin\.android["\']\s+version\s+["\'][^"\']+["\']', f'id "org.jetbrains.kotlin.android" version "{kotlin_ver}"', text)
-          if "kotlin-android" not in text:
-              text = ("apply plugin: 'kotlin-android'\n" if "apply plugin:" in text else "") + text
+          # 2. settings.gradle fallback if pluginManagement repositories are missing
+          settings_file = pathlib.Path(android_root) / "settings.gradle"
+          if settings_file.exists():
+              s_text = settings_file.read_text(encoding="utf-8")
+              if "pluginManagement" not in s_text:
+                  s_text = (
+                      "pluginManagement {\n"
+                      "    repositories {\n"
+                      "        google()\n"
+                      "        mavenCentral()\n"
+                      "        gradlePluginPortal()\n"
+                      "    }\n"
+                      "}\n\n"
+                      + s_text
+                  )
+                  settings_file.write_text(s_text, encoding="utf-8")
+
+          # 3. Root Builds/Android/build.gradle -> ensure kotlin-gradle-plugin classpath exists
+          root_gradle = pathlib.Path(android_root) / "build.gradle"
+          kotlin_cp = f"classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}'"
+          if root_gradle.exists():
+              r_text = root_gradle.read_text(encoding="utf-8")
+              if "kotlin-gradle-plugin" in r_text:
+                  r_text = re.sub(r"org\.jetbrains\.kotlin:kotlin-gradle-plugin:[^\s'\"]+", f"org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}", r_text)
+              elif re.search(r"buildscript\s*\{[\s\S]*?dependencies\s*\{", r_text):
+                  r_text = re.sub(r"(buildscript\s*\{[\s\S]*?dependencies\s*\{)", rf"\1\n        {kotlin_cp}", r_text, count=1)
+              else:
+                  r_text = (
+                      "buildscript {\n"
+                      "    repositories {\n"
+                      "        google()\n"
+                      "        mavenCentral()\n"
+                      "    }\n"
+                      "    dependencies {\n"
+                      f"        {kotlin_cp}\n"
+                      "    }\n"
+                      "}\n\n"
+                      + r_text
+                  )
+              root_gradle.write_text(r_text, encoding="utf-8")
+
+          # 4. app/build.gradle -> apply kotlin-android AFTER com.android.application (or in plugins DSL)
+          app_gradle = pathlib.Path(gradle_path)
+          text = app_gradle.read_text(encoding="utf-8")
+          text = re.sub(r"^apply plugin:\s*['\"]kotlin-android['\"]\s*\n", "", text)
+
+          if re.search(r"plugins\s*\{", text):
+              if "org.jetbrains.kotlin.android" not in text and "kotlin-android" not in text:
+                  text = re.sub(r"(plugins\s*\{)", rf'\1\n    id "org.jetbrains.kotlin.android" version "{kotlin_ver}" apply false', text, count=1)
+              if "apply plugin: 'kotlin-android'" not in text and 'apply plugin: "kotlin-android"' not in text:
+                  if "android {" in text:
+                      text = text.replace("android {", "apply plugin: 'kotlin-android'\n\nandroid {", 1)
+                  else:
+                      text = text + "\napply plugin: 'kotlin-android'\n"
+          else:
+              if "apply plugin: 'kotlin-android'" not in text and 'apply plugin: "kotlin-android"' not in text:
+                  if "com.android.application" in text:
+                      text = re.sub(r"(apply\s+plugin:\s*['\"]com\.android\.application['\"][^\n]*\n)", r"\1apply plugin: 'kotlin-android'\n", text, count=1)
+                  else:
+                      text = "apply plugin: 'kotlin-android'\n" + text
+
           if "kotlin-stdlib" not in text:
               dep_block = (
                   "dependencies {\n"
-                  f"    implementation \"org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}\"\n"
-                  "    implementation \"com.squareup.okhttp3:okhttp:4.12.0\"\n"
-                  "    implementation \"com.squareup.okio:okio:3.9.0\"\n"
+                  f'    implementation "org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}"\n'
+                  '    implementation "com.squareup.okhttp3:okhttp:4.12.0"\n'
+                  '    implementation "com.squareup.okio:okio:3.9.0"\n'
               )
               text = text.replace("dependencies {\n", dep_block, 1) if "dependencies {\n" in text else text + "\n" + dep_block + "}\n"
 
@@ -3642,12 +3699,7 @@ jobs:
               if "AFRINODE_DEFAULT_SERVER_URL" not in block:
                   extra_cpp = '            cppFlags.addAll([' + ", ".join(f'"{d}"' for d in defs) + '])\n'
                   if "externalNativeBuild" in block:
-                      block = re.sub(
-                          r"(externalNativeBuild\s*\{\s*cmake\s*\{)",
-                          r"\1\n" + extra_cpp,
-                          block,
-                          count=1,
-                      )
+                      block = re.sub(r"(externalNativeBuild\s*\{\s*cmake\s*\{)", r"\1\n" + extra_cpp, block, count=1)
                   else:
                       block += (
                           "\n        externalNativeBuild {\n"
@@ -3659,13 +3711,8 @@ jobs:
                   text = text[:start] + block + text[idx - 1:]
 
           if "kotlinOptions" not in text and "android {" in text:
-              text = re.sub(
-                  r"(android\s*\{)",
-                  r"\1\n    kotlinOptions {\n        jvmTarget = '17'\n    }",
-                  text,
-                  count=1,
-              )
-          pathlib.Path(gradle_path).write_text(text, encoding="utf-8")
+              text = re.sub(r"(android\s*\{)", r"\1\n    kotlinOptions {\n        jvmTarget = '17'\n    }", text, count=1)
+          app_gradle.write_text(text, encoding="utf-8")
           PYEOF
 
           python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$PWD/android_bridge/cpp" <<'PYEOF'
@@ -3688,13 +3735,32 @@ jobs:
           [ -x "$GRADLE_CMD" ] || GRADLE_CMD="gradle"
           "$GRADLE_CMD" --no-daemon assembleDebug -Pkotlin.compiler.execution.strategy=in-process -Porg.gradle.jvmargs=-Xmx3g
 
-      - name: Package Android APK artifact
+      - name: Collect APK artifacts
         run: |
           set -euo pipefail
           mkdir -p apk-dist
-          find Builds/Android -name "*.apk" -exec cp -v {} apk-dist/ \;
+          find Builds/Android -name "*.apk" -type f -exec cp -v {} apk-dist/ \;
           ls -lh apk-dist/
-          zip -rj AILiveBand-android.zip apk-dist/
 
-      - uses: actions/upload-artifact@v4
-        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
+      - name: Upload Android APK bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: AILiveBand-android
+          path: apk-dist/*.apk
+
+  release-summary:
+    needs: [build-linux, build-windows, build-android]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Verify all build jobs succeeded
+        run: |
+          set -euo pipefail
+          echo "Linux: ${{ needs.build-linux.result }}"
+          echo "Windows: ${{ needs.build-windows.result }}"
+          echo "Android: ${{ needs.build-android.result }}"
+          if [ "${{ needs.build-linux.result }}" != "success" ] || \
+             [ "${{ needs.build-windows.result }}" != "success" ] || \
+             [ "${{ needs.build-android.result }}" != "success" ]; then
+            exit 1
+          fi
