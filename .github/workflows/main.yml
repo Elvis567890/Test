@@ -3439,7 +3439,7 @@ jobs:
             ~/.gradle/wrapper
             /usr/local/lib/android/sdk/ndk/26.2.11394342
             build-android-arm64-v8a/_deps
-          key: android-cache-v34-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v35-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3609,6 +3609,20 @@ jobs:
           p = pathlib.Path(path)
           txt = p.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\ufeff")
 
+          # Remove any prior kotlin-android plugin lines so we place it cleanly once
+          txt = re.sub(r'^[ \t]*apply\s+plugin:\s*["\']kotlin-android["\']\s*\n?', '', txt, flags=re.MULTILINE)
+
+          # Place apply plugin: "kotlin-android" immediately after com.android.application
+          if re.search(r"apply\s+plugin:\s*['\"]com\.android\.application['\"]", txt):
+              txt = re.sub(
+                  r"(apply\s+plugin:\s*['\"]com\.android\.application['\"][ \t]*\n)",
+                  r'\1apply plugin: "kotlin-android"\n',
+                  txt,
+                  count=1,
+              )
+          else:
+              txt = 'apply plugin: "kotlin-android"\n' + txt
+
           def find_block_span(text: str, header_pattern: str):
               m = re.search(header_pattern, text, flags=re.MULTILINE)
               if not m:
@@ -3625,21 +3639,6 @@ jobs:
                       if depth == 0:
                           return (m.start(), i + 1, brace_start + 1, i)
               return None
-
-          while True:
-              bf_outside = find_block_span(txt, r'^[ \t]*buildFeatures\s*\{')
-              android_span = find_block_span(txt, r'^[ \t]*android\s*\{')
-              if bf_outside is None or android_span is None:
-                  break
-              if bf_outside[1] <= android_span[0] and txt[bf_outside[1]:android_span[0]].strip() == "":
-                  txt = txt[:bf_outside[0]] + txt[bf_outside[1]:].lstrip("\n")
-                  continue
-              break
-
-          if 'apply plugin: "kotlin-android"' not in txt and "apply plugin: 'kotlin-android'" not in txt:
-              android_span = find_block_span(txt, r'^[ \t]*android\s*\{')
-              if android_span is not None:
-                  txt = txt[:android_span[0]] + 'apply plugin: "kotlin-android"\n\n' + txt[android_span[0]:]
 
           def upsert_block_inside(text: str, parent_span, block_name: str, body_lines: list[str]) -> str:
               _, _, inner_start, inner_end = parent_span
@@ -3696,8 +3695,6 @@ jobs:
           p.write_text(txt, encoding="utf-8")
           PYEOF
 
-          nl -ba "$PWD/Builds/Android/app/build.gradle" | sed -n '1,25p'
-
           python3 - "$PWD/Builds/Android/app/build.gradle" "$APP_SRC_CPP/AndroidWsBridge.cpp" <<'PYEOF'
           import pathlib, sys
           gradle_path, bridge_cpp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
@@ -3731,6 +3728,9 @@ jobs:
               root_gradle.write_text(rt, encoding="utf-8")
           PYEOF
 
+          nl -ba "$PWD/Builds/Android/app/build.gradle" | sed -n '1,20p'
+          grep -nE 'android\s*\{|apply ' "$PWD/Builds/Android/app/build.gradle" || true
+
           python3 - "$PWD/Builds/Android/gradle.properties" <<'PYEOF'
           import pathlib, sys
           gp = pathlib.Path(sys.argv[1])
@@ -3751,6 +3751,11 @@ jobs:
           find app/build/outputs/apk -name "*.apk" -exec cp -v {} "$GITHUB_WORKSPACE/apk-dist/" \;
           ls -lh "$GITHUB_WORKSPACE/apk-dist/"
 
-      - name: Upload Android APK
-        uses: actions/upload-artifact@v4
-        with: { name: AILiveBand-android-apk, path: apk-dist/*.apk }
+      - name: Package Android APK artifact
+        run: |
+          set -euo pipefail
+          ls -la "$GITHUB_WORKSPACE/apk-dist/"
+          zip -j AILiveBand-android.zip "$GITHUB_WORKSPACE/apk-dist/"*.apk
+
+      - uses: actions/upload-artifact@v4
+        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
