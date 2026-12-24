@@ -3561,20 +3561,20 @@ jobs:
           bridge_cpp_dir = os.path.abspath(bridge_cpp_dir).replace("\\", "/")
           content = open(cmake_path, "r", encoding="utf-8").read()
           if "AFRINODE_DEFAULT_SERVER_URL" not in content:
-              extra = (
-                  f'\nset(AFRINODE_BRIDGE_CPP "{bridge_cpp_dir}/AndroidWsBridge.cpp")\n'
-                  f'set(AFRINODE_BRIDGE_INC "{bridge_cpp_dir}")\n'
-                  'get_property(_juce_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)\n'
-                  'foreach(_t IN LISTS _juce_targets)\n'
-                  '  get_target_property(_t_type ${_t} TYPE)\n'
-                  '  if(_t_type STREQUAL "SHARED_LIBRARY" OR _t_type STREQUAL "MODULE_LIBRARY")\n'
-                  '    target_sources(${_t} PRIVATE ${AFRINODE_BRIDGE_CPP})\n'
-                  '    target_include_directories(${_t} PRIVATE ${AFRINODE_BRIDGE_INC})\n'
-                  f'    target_compile_definitions(${_t} PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_DEFAULT_MIDI_PLAN_URL="{midi_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag} AFRINODE_DEFAULT_ENGINE_MODE="{engine_mode}" AFRINODE_DEFAULT_BYO_MRT3_URL="{byo_url}")\n'
-                  '    target_link_libraries(${_t} PRIVATE log)\n'
-                  '  endif()\n'
-                  'endforeach()\n'
-              )
+              extra = f"""
+          set(AFRINODE_BRIDGE_CPP "{bridge_cpp_dir}/AndroidWsBridge.cpp")
+          set(AFRINODE_BRIDGE_INC "{bridge_cpp_dir}")
+          get_property(_juce_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+          foreach(_t IN LISTS _juce_targets)
+            get_target_property(_t_type ${{_t}} TYPE)
+            if(_t_type STREQUAL "SHARED_LIBRARY" OR _t_type STREQUAL "MODULE_LIBRARY")
+              target_sources(${{_t}} PRIVATE ${{AFRINODE_BRIDGE_CPP}})
+              target_include_directories(${{_t}} PRIVATE ${{AFRINODE_BRIDGE_INC}})
+              target_compile_definitions(${{_t}} PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_DEFAULT_MIDI_PLAN_URL="{midi_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag} AFRINODE_DEFAULT_ENGINE_MODE="{engine_mode}" AFRINODE_DEFAULT_BYO_MRT3_URL="{byo_url}")
+              target_link_libraries(${{_t}} PRIVATE log)
+            endif()
+          endforeach()
+          """
               content = content + extra
           open(cmake_path, "w", encoding="utf-8").write(content)
           PYEOF
