@@ -1,4 +1,4 @@
-name: Build AI Live Band (Raw Audio + Universal)
+Name: Build AI Live Band (Raw Audio + Universal)
 
 on:
   push:
@@ -3603,14 +3603,12 @@ jobs:
           android_root, gradle_path, props_path, kotlin_ver, ws_url, midi_url, tok, mode, byo, raw_flag = sys.argv[1:11]
           def esc(s: str) -> str: return s.replace("\\", "\\\\").replace('"', '\\"')
 
-          # 1. gradle.properties
           props = pathlib.Path(props_path)
           p_text = props.read_text(encoding="utf-8") if props.exists() else ""
           if "android.useAndroidX=" not in p_text: p_text += "\nandroid.useAndroidX=true\n"
           if "android.nonTransitiveRClass=false" not in p_text: p_text += "android.nonTransitiveRClass=false\n"
           props.write_text(p_text, encoding="utf-8")
 
-          # 2. settings.gradle fallback if pluginManagement repositories are missing
           settings_file = pathlib.Path(android_root) / "settings.gradle"
           if settings_file.exists():
               s_text = settings_file.read_text(encoding="utf-8")
@@ -3627,7 +3625,6 @@ jobs:
                   )
                   settings_file.write_text(s_text, encoding="utf-8")
 
-          # 3. Root Builds/Android/build.gradle -> ensure kotlin-gradle-plugin classpath exists
           root_gradle = pathlib.Path(android_root) / "build.gradle"
           kotlin_cp = f"classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}'"
           if root_gradle.exists():
@@ -3651,7 +3648,6 @@ jobs:
                   )
               root_gradle.write_text(r_text, encoding="utf-8")
 
-          # 4. app/build.gradle -> apply kotlin-android AFTER com.android.application (or in plugins DSL)
           app_gradle = pathlib.Path(gradle_path)
           text = app_gradle.read_text(encoding="utf-8")
           text = re.sub(r"^apply plugin:\s*['\"]kotlin-android['\"]\s*\n", "", text)
@@ -3680,7 +3676,6 @@ jobs:
               )
               text = text.replace("dependencies {\n", dep_block, 1) if "dependencies {\n" in text else text + "\n" + dep_block + "}\n"
 
-          # Balance braces inside defaultConfig so cppFlags/externalNativeBuild stay in valid scope
           def_match = re.search(r"defaultConfig\s*\{", text)
           if def_match:
               start = def_match.end()
@@ -3718,7 +3713,6 @@ jobs:
           if "kotlinOptions" not in text and "android {" in text:
               text = re.sub(r"(android\s*\{)", r"\1\n    kotlinOptions {\n        jvmTarget = '17'\n    }", text, count=1)
 
-          # Align Java compileOptions with kotlinOptions (Java 17) to avoid JVM target mismatch
           java17_block = (
               "compileOptions {\n"
               "        sourceCompatibility JavaVersion.VERSION_17\n"
@@ -3734,7 +3728,7 @@ jobs:
           PYEOF
 
           python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$PWD/android_bridge/cpp" <<'PYEOF'
-          import pathlib, sys
+          import pathlib, re, sys
           cmake_path, bridge_cpp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
           if not cmake_path.exists(): sys.exit(0)
           txt = cmake_path.read_text(encoding="utf-8")
@@ -3742,8 +3736,24 @@ jobs:
           src_cpp = (bridge_cpp / "AndroidWsBridge.cpp").as_posix()
           inc = f'target_include_directories(juce_jni PRIVATE "{bridge_cpp.as_posix()}")\n'
           add_srcs = f'target_sources(juce_jni PRIVATE "{src_h}" "{src_cpp}")\n'
-          if "AndroidWsBridge.cpp" not in txt:
-              txt += "\n" + inc + add_srcs + "find_library(log-lib log)\ntarget_link_libraries(juce_jni PRIVATE ${log-lib})\n"
+          marker = "# --- AI_LIVE_WS_BRIDGE_PATCH ---"
+          if marker not in txt:
+              uses_keyword_on_juce_jni = bool(
+                  re.search(r"target_link_libraries\s*\(\s*juce_jni\s+(?:PUBLIC|PRIVATE|INTERFACE)\b", txt)
+              )
+              link_line = (
+                  "target_link_libraries(juce_jni PRIVATE ${log-lib})\n"
+                  if uses_keyword_on_juce_jni
+                  else "target_link_libraries(juce_jni ${log-lib})\n"
+              )
+              block = (
+                  f"\n{marker}\n"
+                  + (inc if "AndroidWsBridge.h" not in txt else "")
+                  + (add_srcs if "AndroidWsBridge.cpp" not in txt else "")
+                  + "find_library(log-lib log)\n"
+                  + link_line
+              )
+              txt += block
               cmake_path.write_text(txt, encoding="utf-8")
           PYEOF
 
@@ -3752,22 +3762,20 @@ jobs:
           GRADLE_CMD="./gradlew"
           [ -x "$GRADLE_CMD" ] || GRADLE_CMD="gradle"
           "$GRADLE_CMD" --no-daemon assembleDebug -Pkotlin.compiler.execution.strategy=in-process -Porg.gradle.jvmargs=-Xmx3g
-
       - name: Package Android APK artifact
         run: |
           set -euo pipefail
           mkdir -p apk-dist
-          find Builds/Android -name "*.apk" -exec cp -v {} apk-dist/ \;
-          ls -la apk-dist/
+          find Builds/Android/app/build/outputs/apk -type f -name "*.apk" -exec cp {} apk-dist/ \;
+          ls -lh apk-dist/
           zip -rj AILiveBand-android.zip apk-dist/
-
       - uses: actions/upload-artifact@v4
         with: { name: AILiveBand-android, path: AILiveBand-android.zip }
 
   summary:
-    needs: [check-render-backend, prepare-sources, build-linux, build-windows, build-android]
-    if: always()
+    needs: [build-linux, build-windows, build-android]
     runs-on: ubuntu-latest
+    if: always()
     steps:
       - run: |
           set -euo pipefail
