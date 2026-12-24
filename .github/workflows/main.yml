@@ -3623,30 +3623,112 @@ jobs:
 
           python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/gradle.properties" "$PWD/Source" "${KOTLIN_VERSION}" <<'PYEOF'
           import os, re, sys
+
           gradle_path, props_path, src_root, kotlin_ver = sys.argv[1:5]
+
           if os.path.exists(props_path):
-              with open(props_path, "r", encoding="utf-8") as f: ptxt = f.read()
+              with open(props_path, "r", encoding="utf-8") as f:
+                  ptxt = f.read()
               for kv in ("android.useAndroidX=true", "android.enableJetifier=true"):
-                  if kv not in ptxt: ptxt += "\n" + kv + "\n"
-              with open(props_path, "w", encoding="utf-8") as f: f.write(ptxt)
-          with open(gradle_path, "r", encoding="utf-8") as f: gtxt = f.read()
-          if "id 'kotlin-android'" not in gtxt:
-              gtxt = re.sub(r"(plugins\s*\{[^}]*)", r"\1\n    id 'kotlin-android'", gtxt, count=1)
-          if "apply plugin: 'kotlin-android'" not in gtxt and "plugins {" not in gtxt:
-              gtxt = "apply plugin: 'kotlin-android'\n" + gtxt
+                  if kv not in ptxt:
+                      ptxt += "\n" + kv + "\n"
+              with open(props_path, "w", encoding="utf-8") as f:
+                  f.write(ptxt)
+
+          with open(gradle_path, "r", encoding="utf-8") as f:
+              gtxt = f.read()
+
+          # Normalize any previously broken injection right after "android {"
+          gtxt = re.sub(
+              r'(android\s*\{\s*)\n\s*kotlinOptions\s*\{\s*jvmTarget\s*=\s*[\'"]17[\'"]\s*\}\s*',
+              r'\1\n',
+              gtxt,
+          )
+
+          # Ensure kotlin-android plugin is present
+          if "id 'kotlin-android'" not in gtxt and "apply plugin: 'kotlin-android'" not in gtxt:
+              if re.search(r"plugins\s*\{", gtxt):
+                  gtxt = re.sub(r"(plugins\s*\{)", r"\1\n    id 'kotlin-android'", gtxt, count=1)
+              else:
+                  gtxt = "apply plugin: 'kotlin-android'\n" + gtxt
+
           if "buildscript {" in gtxt and "kotlin-gradle-plugin" not in gtxt:
-              gtxt = re.sub(r"(dependencies\s*\{)", r"\1\n        classpath \"org.jetbrains.kotlin:kotlin-gradle-plugin:" + kotlin_ver + "\"", gtxt, count=1)
-          if "kotlinOptions" not in gtxt:
-              gtxt = re.sub(r"(android\s*\{)", r"\1\n    kotlinOptions { jvmTarget = '17' }", gtxt, count=1)
-          gtxt = re.sub(r'(ndk\s*\{[^}]*abiFilters[^\n]*)', r'ndk { abiFilters "arm64-v8a", "armeabi-v7a" }', gtxt)
-          if 'abiFilters' not in gtxt:
-              gtxt = re.sub(r'(defaultConfig\s*\{)', r'\1\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }', gtxt, count=1)
-          for dep in ("implementation 'com.squareup.okhttp3:okhttp:4.12.0'", "implementation 'com.squareup.okio:okio:3.9.0'"):
-              if dep not in gtxt:
-                  gtxt = re.sub(r"(dependencies\s*\{)", r"\1\n    " + dep, gtxt, count=1)
+              gtxt = re.sub(
+                  r"(buildscript\s*\{[\s\S]*?dependencies\s*\{)",
+                  r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"',
+                  gtxt,
+                  count=1,
+              )
+
+          def find_block_span(text, header_pattern):
+              m = re.search(header_pattern, text)
+              if not m:
+                  return None
+              brace_start = text.find("{", m.end() - 1)
+              if brace_start == -1:
+                  return None
+              depth = 0
+              for i in range(brace_start, len(text)):
+                  c = text[i]
+                  if c == "{":
+                      depth += 1
+                  elif c == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return (brace_start, i)
+              return None
+
+          android_span = find_block_span(gtxt, r"(?m)^\s*android\s*\{")
+          if android_span:
+              a_start, a_end = android_span
+              android_body = gtxt[a_start + 1:a_end]
+
+              if "kotlinOptions" not in android_body:
+                  android_body += "\n    kotlinOptions {\n        jvmTarget = '17'\n    }\n"
+
+              dc_span = find_block_span(android_body, r"\bdefaultConfig\s*\{")
+              if dc_span:
+                  d_start, d_end = dc_span
+                  dc_body = android_body[d_start + 1:d_end]
+                  if "ndk" in dc_body:
+                      dc_body = re.sub(
+                          r"ndk\s*\{[^}]*\}",
+                          'ndk {\n                abiFilters "arm64-v8a", "armeabi-v7a"\n            }',
+                          dc_body,
+                          count=1,
+                      )
+                  else:
+                      dc_body += '\n            ndk {\n                abiFilters "arm64-v8a", "armeabi-v7a"\n            }\n'
+                  android_body = android_body[:d_start + 1] + dc_body + android_body[d_end:]
+
+              gtxt = gtxt[:a_start + 1] + android_body + gtxt[a_end:]
+
+          deps = [
+              "implementation 'com.squareup.okhttp3:okhttp:4.12.0'",
+              "implementation 'com.squareup.okio:okio:3.9.0'",
+          ]
+          deps_span = find_block_span(gtxt, r"(?m)^\s*dependencies\s*\{")
+          if deps_span:
+              p_start, p_end = deps_span
+              p_body = gtxt[p_start + 1:p_end]
+              for dep in deps:
+                  if dep not in p_body:
+                      p_body += f"\n    {dep}"
+              gtxt = gtxt[:p_start + 1] + p_body + "\n" + gtxt[p_end:]
+          else:
+              gtxt += "\ndependencies {\n" + "\n".join(f"    {d}" for d in deps) + "\n}\n"
+
           src_abs = os.path.abspath(src_root).replace("\\", "/")
-          gtxt = re.sub(r'(externalNativeBuild\s*\{[\s\S]*?arguments[^\n]*\n)', r'\1                "-DAFRINODE_SOURCE_ROOT=' + src_abs + '",\n', gtxt, count=1)
-          with open(gradle_path, "w", encoding="utf-8") as f: f.write(gtxt)
+          if "AFRINODE_SOURCE_ROOT=" not in gtxt:
+              gtxt = re.sub(
+                  r'(externalNativeBuild\s*\{[\s\S]*?arguments[^\n]*\n)',
+                  r'\1                "-DAFRINODE_SOURCE_ROOT=' + src_abs + '",\n',
+                  gtxt,
+                  count=1,
+              )
+
+          with open(gradle_path, "w", encoding="utf-8") as f:
+              f.write(gtxt)
           PYEOF
 
           cd "$PWD/Builds/Android"
@@ -3657,5 +3739,14 @@ jobs:
           ls -lh "$GITHUB_WORKSPACE/apk-dist/"
           cd "$GITHUB_WORKSPACE"
           zip -rj AILiveBand-android.zip apk-dist/*.apk
+
       - uses: actions/upload-artifact@v4
         with: { name: AILiveBand-android, path: AILiveBand-android.zip }
+
+  summary:
+    needs: [prepare-sources, build-linux, build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build matrix summary
+        run: |
+          echo "Linux, Windows, and Android (OkHttp WSS bridge + RAW1 + librosa/music21/neural + Render ai-live-d5us) build jobs completed."
