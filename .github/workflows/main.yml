@@ -3439,7 +3439,7 @@ jobs:
             ~/.gradle/wrapper
             /usr/local/lib/android/sdk/ndk/26.2.11394342
             build-android-arm64-v8a/_deps
-          key: android-cache-v28-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v29-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3603,44 +3603,37 @@ jobs:
             false|0|no|off) RAW_FLAG=0 ;;
           esac
 
-          # Ensure root/buildscript Kotlin Gradle plugin is available if JUCE omitted it
           ROOT_GRADLE="$PWD/Builds/Android/build.gradle"
           if [ -f "$ROOT_GRADLE" ]; then
-            python3 - "$ROOT_GRADLE" "${KOTLIN_VERSION}" <<'PYEOF'
-            import re, sys
-            path, kt_ver = sys.argv[1], sys.argv[2]
-            txt = open(path, encoding="utf-8").read()
-            if "org.jetbrains.kotlin:kotlin-gradle-plugin" not in txt:
-                if re.search(r'buildscript\s*\{[\s\S]*?dependencies\s*\{', txt):
-                    txt = re.sub(
-                        r'(buildscript\s*\{[\s\S]*?dependencies\s*\{)',
-                        rf'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kt_ver}"',
-                        txt,
-                        count=1,
-                    )
-                elif "plugins {" not in txt:
-                    txt = (
-                        "buildscript {\n"
-                        "    repositories { google(); mavenCentral() }\n"
-                        "    dependencies {\n"
-                        f'        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kt_ver}"\n'
-                        "    }\n"
-                        "}\n\n" + txt
-                    )
-            open(path, "w", encoding="utf-8").write(txt)
-            PYEOF
+          python3 - "$ROOT_GRADLE" "${KOTLIN_VERSION}" <<'PYEOF'
+          import re, sys
+          path, kt_ver = sys.argv[1], sys.argv[2]
+          txt = open(path, encoding="utf-8").read()
+          if "org.jetbrains.kotlin:kotlin-gradle-plugin" not in txt:
+              if re.search(r'buildscript\s*\{[\s\S]*?dependencies\s*\{', txt):
+                  txt = re.sub(
+                      r'(buildscript\s*\{[\s\S]*?dependencies\s*\{)',
+                      rf'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kt_ver}"',
+                      txt,
+                      count=1,
+                  )
+              elif "plugins {" not in txt:
+                  txt = (
+                      "buildscript {\n"
+                      "    repositories { google(); mavenCentral() }\n"
+                      "    dependencies {\n"
+                      f'        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kt_ver}"\n'
+                      "    }\n"
+                      "}\n\n" + txt
+                  )
+          open(path, "w", encoding="utf-8").write(txt)
+          PYEOF
           fi
 
           python3 - "$PWD/Builds/Android/app/build.gradle" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" "$RAW_FLAG" "${KOTLIN_VERSION}" <<'PYEOF'
           import re, sys
           path, ws_url, midi_url, tok, mode, byo_url, raw_flag, kt_ver = sys.argv[1:]
           txt = open(path, encoding="utf-8").read()
-
-          if 'id "org.jetbrains.kotlin.android"' not in txt and "kotlin-android" not in txt:
-              if re.search(r'plugins\s*\{', txt):
-                  txt = re.sub(r'(plugins\s*\{)', rf'\1\n    id "org.jetbrains.kotlin.android" version "{kt_ver}" apply false', txt, count=1)
-              else:
-                  txt = 'apply plugin: "kotlin-android"\n' + txt
 
           if "apply plugin: 'kotlin-android'" not in txt and 'apply plugin: "kotlin-android"' not in txt:
               if re.search(r'android\s*\{', txt):
