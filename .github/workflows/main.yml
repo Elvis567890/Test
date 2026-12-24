@@ -3561,86 +3561,86 @@ jobs:
           bridge_cpp_dir = os.path.abspath(bridge_cpp_dir).replace("\\", "/")
           content = open(cmake_path, "r", encoding="utf-8").read()
           if "AFRINODE_DEFAULT_SERVER_URL" not in content:
-              extra = f"""
-          set(AFRINODE_BRIDGE_CPP "{bridge_cpp_dir}/AndroidWsBridge.cpp")
-          set(AFRINODE_BRIDGE_INC "{bridge_cpp_dir}")
+              extra = (
+                  r"""
+          set(AFRINODE_BRIDGE_CPP "__BRIDGE_CPP__/AndroidWsBridge.cpp")
+          set(AFRINODE_BRIDGE_INC "__BRIDGE_INC__")
           get_property(_juce_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
           foreach(_t IN LISTS _juce_targets)
-            get_target_property(_t_type ${{_t}} TYPE)
+            get_target_property(_t_type ${_t} TYPE)
             if(_t_type STREQUAL "SHARED_LIBRARY" OR _t_type STREQUAL "MODULE_LIBRARY")
-              target_sources(${{_t}} PRIVATE ${{AFRINODE_BRIDGE_CPP}})
-              target_include_directories(${{_t}} PRIVATE ${{AFRINODE_BRIDGE_INC}})
-              target_compile_definitions(${{_t}} PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_DEFAULT_MIDI_PLAN_URL="{midi_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag} AFRINODE_DEFAULT_ENGINE_MODE="{engine_mode}" AFRINODE_DEFAULT_BYO_MRT3_URL="{byo_url}")
-              target_link_libraries(${{_t}} PRIVATE log)
+              target_sources(${_t} PRIVATE ${AFRINODE_BRIDGE_CPP})
+              target_include_directories(${_t} PRIVATE ${AFRINODE_BRIDGE_INC})
+              target_compile_definitions(${_t} PRIVATE AFRINODE_DEFAULT_SERVER_URL="__WS_URL__" AFRINODE_DEFAULT_MIDI_PLAN_URL="__MIDI_URL__" AFRINODE_BUILD_TOKEN="__WS_TOKEN__" AFRINODE_SEND_RAW_AUDIO_DEFAULT=__RAW_FLAG__ AFRINODE_DEFAULT_ENGINE_MODE="__ENGINE_MODE__" AFRINODE_DEFAULT_BYO_MRT3_URL="__BYO_URL__")
+              target_link_libraries(${_t} PRIVATE log)
             endif()
           endforeach()
           """
-              content = content + extra
-          open(cmake_path, "w", encoding="utf-8").write(content)
+                  .replace("__BRIDGE_CPP__", bridge_cpp_dir)
+                  .replace("__BRIDGE_INC__", bridge_cpp_dir)
+                  .replace("__WS_URL__", ws_url)
+                  .replace("__MIDI_URL__", midi_url)
+                  .replace("__WS_TOKEN__", ws_token)
+                  .replace("__RAW_FLAG__", str(raw_flag))
+                  .replace("__ENGINE_MODE__", engine_mode)
+                  .replace("__BYO_URL__", byo_url)
+              )
+              open(cmake_path, "w", encoding="utf-8").write(content + extra)
           PYEOF
 
-          python3 - "$PWD/Builds/Android/app/build.gradle" "$ENV{KOTLIN_VERSION}" <<'PYEOF'
-          import re, sys
-          gradle_path, kotlin_ver = sys.argv[1], sys.argv[2]
-          text = open(gradle_path, "r", encoding="utf-8").read()
-
-          # Normalize Gradle plugin/Kotlin versions and Android SDK settings once
-          text = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 34', text)
-          text = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', text)
-          text = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 29', text)
-          text = re.sub(r'com\.android\.tools\.build:gradle:[0-9.]+', 'com.android.tools.build:gradle:8.5.2', text)
-          text = re.sub(r'org\.jetbrains\.kotlin:kotlin-gradle-plugin:[0-9.]+', f'org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}', text)
-
-          if "id 'kotlin-android'" not in text and "apply plugin: 'kotlin-android'" not in text:
-              if "apply plugin: 'com.android.application'" in text:
-                  text = text.replace("apply plugin: 'com.android.application'", "apply plugin: 'com.android.application'\napply plugin: 'kotlin-android'", 1)
-              else:
-                  text = "apply plugin: 'kotlin-android'\n" + text
-
-          if "kotlinOptions" not in text:
-              text = re.sub(
-                  r'(compileOptions\s*\{[^}]*\})',
-                  r'\1\n    kotlinOptions { jvmTarget = "17" }',
-                  text,
-                  count=1,
-                  flags=re.S,
-              )
-
-          if "ndkVersion" not in text:
-              text = re.sub(r'(compileSdkVersion\s+34)', r'\1\n    ndkVersion "27.3.13750724"', text, count=1)
-
-          # Keep universal Android ABI support (64-bit + 32-bit entry-level devices)
-          abi_block = "        ndk {\n            abiFilters 'arm64-v8a', 'armeabi-v7a'\n        }"
-          if "abiFilters" not in text:
-              text = re.sub(r'(defaultConfig\s*\{)', r'\1\n' + abi_block, text, count=1)
-
-          # Inject OkHttp + Kotlin stdlib dependencies once
-          if "com.squareup.okhttp3:okhttp:" not in text:
-              dep_lines = (
-                  f"    implementation \"org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}\"\n"
-                  "    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n"
-                  "    implementation 'com.squareup.okio:okio:3.6.0'\n"
-              )
-              if "dependencies {" in text:
-                  text = text.replace("dependencies {", "dependencies {\n" + dep_lines, 1)
-              else:
-                  text += "\ndependencies {\n" + dep_lines + "}\n"
-
-          open(gradle_path, "w", encoding="utf-8").write(text)
+          python3 - "$PWD/Builds/Android" "$PWD/android_bridge/java/com/ailive/band/OkHttpWsBridge.kt" "$PWD/android_bridge/cpp/AndroidWsBridge.cpp" "${KOTLIN_VERSION}" <<'PYEOF'
+          import pathlib, re, sys
+          proj_dir = pathlib.Path(sys.argv[1]); kt_src = pathlib.Path(sys.argv[2]); cpp_src = pathlib.Path(sys.argv[3]); kotlin_ver = sys.argv[4]
+          build_gradle = proj_dir / "build.gradle"; app_gradle = proj_dir / "app/build.gradle"
+          if build_gradle.exists():
+              txt = build_gradle.read_text(encoding="utf-8")
+              txt = re.sub(r'org\.jetbrains\.kotlin:kotlin-gradle-plugin:[0-9.]+', f'org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}', txt)
+              if "kotlin-gradle-plugin" not in txt:
+                  txt = re.sub(r'(dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
+              build_gradle.write_text(txt, encoding="utf-8")
+          if app_gradle.exists():
+              txt = app_gradle.read_text(encoding="utf-8")
+              txt = re.sub(r'kotlinOptions\s*\{[^}]*\}', '', txt, flags=re.S)
+              txt = re.sub(r'compileOptions\s*\{[^}]*\}', 'compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n        targetCompatibility JavaVersion.VERSION_17\n    }', txt, flags=re.S)
+              txt = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 29', txt)
+              txt = re.sub(r'minSdk\s+\d+', 'minSdk 29', txt)
+              txt = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', txt)
+              txt = re.sub(r'targetSdk\s+\d+', 'targetSdk 34', txt)
+              txt = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 34', txt)
+              txt = re.sub(r'compileSdk\s+\d+', 'compileSdk 34', txt)
+              if "id 'kotlin-android'" not in txt and "apply plugin: 'kotlin-android'" not in txt:
+                  txt = re.sub(r"(apply plugin:\s*['\"]com\.android\.application['\"])", r"\1\napply plugin: 'kotlin-android'", txt, count=1)
+              if "okhttp" not in txt:
+                  dep = "    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n"
+                  txt = re.sub(r'(dependencies\s*\{)', r'\1\n' + dep, txt, count=1)
+              if "proguard-rules.pro" not in txt:
+                  txt = re.sub(r'(buildTypes\s*\{[^}]*release\s*\{)', r'\1\n            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"', txt, count=1)
+              if "ndk" not in txt and "android {" in txt:
+                  txt = re.sub(r'(android\s*\{)', r'\1\n    ndkVersion "27.3.13750724"', txt, count=1)
+              app_gradle.write_text(txt, encoding="utf-8")
+          for gradle_prop in [proj_dir / "gradle.properties", proj_dir.parent / "gradle.properties"]:
+              props = gradle_prop.read_text(encoding="utf-8") if gradle_prop.exists() else ""
+              for line in ["org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m", "android.useAndroidX=true", "android.nonTransitiveRClass=false"]:
+                  if line.split("=")[0] not in props: props += ("\n" if props and not props.endswith("\n") else "") + line + "\n"
+              gradle_prop.write_text(props, encoding="utf-8")
+          dst_kt = proj_dir / "app/src/main/java/com/ailive/band/OkHttpWsBridge.kt"; dst_kt.parent.mkdir(parents=True, exist_ok=True)
+          dst_kt.write_text(kt_src.read_text(encoding="utf-8"), encoding="utf-8")
+          dst_cpp = proj_dir / "app/src/main/cpp/ws_bridge/AndroidWsBridge.cpp"; dst_cpp.parent.mkdir(parents=True, exist_ok=True)
+          dst_cpp.write_text(cpp_src.read_text(encoding="utf-8"), encoding="utf-8")
           PYEOF
-
-          cat > "$PWD/Builds/Android/local.properties" <<EOF
-          sdk.dir=${ANDROID_HOME:-${ANDROID_SDK_ROOT}}
-          ndk.dir=${ANDROID_NDK_ROOT:-${ANDROID_HOME:-${ANDROID_SDK_ROOT}}/ndk/27.3.13750724}
-          EOF
 
           cd "$PWD/Builds/Android"
-          chmod +x gradlew || true
-          gradle assembleDebug --no-daemon --stacktrace
-          mkdir -p "$GITHUB_WORKSPACE/apk-dist"
-          find app/build/outputs/apk -name "*.apk" -exec cp -v {} "$GITHUB_WORKSPACE/apk-dist/" \;
-          ls -lh "$GITHUB_WORKSPACE/apk-dist/"
-          cd "$GITHUB_WORKSPACE"
-          zip -rj AILiveBand-android.zip apk-dist/*.apk
-      - uses: actions/upload-artifact@v4
-        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
+          chmod +x ./gradlew
+          ./gradlew --no-daemon assembleDebug -Pkotlin.compiler.execution.strategy=in-process -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m" -Pandroid.injected.abis=arm64-v8a
+
+          mkdir -p "$PWD/apk-dist"
+          find "$PWD/Builds/Android/app/build/outputs/apk" -name "*.apk" -exec cp -v {} "$PWD/apk-dist/" \;
+          ls -lh "$PWD/apk-dist/"
+          test -n "$(ls -A "$PWD/apk-dist/")"
+          zip -rj "$PWD/AILiveBand-android.zip" "$PWD/apk-dist/"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AILiveBand-android
+          path: AILiveBand-android.zip
