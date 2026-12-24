@@ -1685,10 +1685,11 @@ jobs:
                   juce::MessageManager::callAsync([self, res]() {
                       if (!self) return;
                       self->midiPlanProbeInFlight.store(false);
-                      if (res.httpOk && res.report.ok)
+                      if (res.httpOk && res.report.ok) {
                           DBG("midi-plan shadow ok: events=" + juce::String((int) res.report.events.size()) + " warnings=" + juce::String(res.report.warnings.size()));
-                      else
+                      } else {
                           DBG("midi-plan shadow warn: status=" + juce::String(res.httpStatus) + " " + res.report.warnings.joinIntoString(" | "));
+                      }
                   });
               });
           }
@@ -1704,7 +1705,8 @@ jobs:
                   int s1 = 0, n1 = 0, s2 = 0, n2 = 0; rawAudioFifo.prepareToWrite(numSamples, s1, n1, s2, n2);
                   if (n1 > 0) std::copy_n(in[0], n1, rawAudioRing.data() + s1);
                   if (n2 > 0) std::copy_n(in[0] + n1, n2, rawAudioRing.data() + s2);
-                  if (n1 + n2 > 0) rawAudioFifo.finishedWrite(n1 + n2); if (detector) detector->feed(in[0], numSamples);
+                  if (n1 + n2 > 0) rawAudioFifo.finishedWrite(n1 + n2);
+                  if (detector) detector->feed(in[0], numSamples);
               }
               currentEnergy.store(std::sqrt(sum / (float)numSamples)); currentPeak.store(peak);
               PitchDetector::Frame f = detector ? detector->latestFrame() : PitchDetector::Frame{};
@@ -1945,7 +1947,7 @@ jobs:
                   state.store(SessionState::Streaming); notify(); return true;
               }
               void handleNetworkDrop() {
-                  if (state.load() == SessionState.Settled) return;
+                  if (state.load() == SessionState::Settled) return;
                   state.store(SessionState::PausedOnDrop); switchToFallback();
                   retryCountdown = backoffSeconds; backoffSeconds = juce::jmin(backoffSeconds * 2, 16); notify();
               }
@@ -3395,7 +3397,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v21-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v22-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3516,21 +3518,23 @@ jobs:
           proj = pathlib.Path(sys.argv[1]); main = proj / "app/src/main"
           prov = main / "java/com/ailive/band/WsBridgeInitProvider.java"
           prov.parent.mkdir(parents=True, exist_ok=True)
-          prov.write_text("""package com.ailive.band;
-          import android.content.ContentProvider; import android.content.ContentValues; import android.database.Cursor; import android.net.Uri; import android.util.Log;
-          public class WsBridgeInitProvider extends ContentProvider {
-              @Override public boolean onCreate() {
-                  try { OkHttpWsBridge.initBridge(getContext()); Log.i("AiLiveWsBridge", "WsBridgeInitProvider called initBridge()"); }
-                  catch (Throwable t) { Log.e("AiLiveWsBridge", "WsBridgeInitProvider failed", t); }
-                  return true;
-              }
-              @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }
-              @Override public String getType(Uri u) { return null; }
-              @Override public Uri insert(Uri u, ContentValues v) { return null; }
-              @Override public int delete(Uri u, String s, String[] a) { return 0; }
-              @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
-          }
-          """, encoding="utf-8")
+          prov.write_text(
+              "package com.ailive.band;\n"
+              "import android.content.ContentProvider; import android.content.ContentValues; import android.database.Cursor; import android.net.Uri; import android.util.Log;\n"
+              "public class WsBridgeInitProvider extends ContentProvider {\n"
+              "    @Override public boolean onCreate() {\n"
+              "        try { OkHttpWsBridge.initBridge(getContext()); Log.i(\"AiLiveWsBridge\", \"WsBridgeInitProvider called initBridge()\"); }\n"
+              "        catch (Throwable t) { Log.e(\"AiLiveWsBridge\", \"WsBridgeInitProvider failed\", t); }\n"
+              "        return true;\n"
+              "    }\n"
+              "    @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }\n"
+              "    @Override public String getType(Uri u) { return null; }\n"
+              "    @Override public Uri insert(Uri u, ContentValues v) { return null; }\n"
+              "    @Override public int delete(Uri u, String s, String[] a) { return 0; }\n"
+              "    @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }\n"
+              "}\n",
+              encoding="utf-8",
+          )
           manifest = main / "AndroidManifest.xml"; m_text = manifest.read_text(encoding="utf-8")
           entry = '    <provider android:name="com.ailive.band.WsBridgeInitProvider" android:authorities="${applicationId}.wsbridgeinit" android:exported="false" android:initOrder="100" />\n'
           if "WsBridgeInitProvider" not in m_text and "</application>" in m_text:
@@ -3556,51 +3560,87 @@ jobs:
           cmake_path, bridge_cpp_dir, ws_url, ws_token, raw_flag, engine_mode, byo_url, midi_url = sys.argv[1:9]
           bridge_cpp_dir = os.path.abspath(bridge_cpp_dir).replace("\\", "/")
           content = open(cmake_path, "r", encoding="utf-8").read()
-          if "AFRINODE_OKHTTP_BRIDGE_INJECTED" not in content:
-              snippet = "\n".join([
-                  "# AFRINODE_OKHTTP_BRIDGE_INJECTED",
-                  f'target_sources(juce_jni PRIVATE "{bridge_cpp_dir}/AndroidWsBridge.cpp")',
-                  f'target_include_directories(juce_jni PRIVATE "{bridge_cpp_dir}")',
-                  'find_library(log-lib log)',
-                  'target_link_libraries(juce_jni ${log-lib})',
-                  f'target_compile_definitions(juce_jni PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_DEFAULT_MIDI_PLAN_URL="{midi_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_DEFAULT_ENGINE_MODE="{engine_mode}" AFRINODE_DEFAULT_BYO_MRT3_URL="{byo_url}" AFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag} AFRINODE_LOW_RAM_SF2=1)',
-              ]) + "\n"
-              marker = "target_link_libraries(juce_jni"
-              idx = content.find(marker)
-              content = (content[:idx] + snippet + "\n" + content[idx:]) if idx != -1 else (content + "\n" + snippet)
-              open(cmake_path, "w", encoding="utf-8").write(content)
+          if "AFRINODE_DEFAULT_SERVER_URL" not in content:
+              extra = (
+                  f'\nset(AFRINODE_BRIDGE_CPP "{bridge_cpp_dir}/AndroidWsBridge.cpp")\n'
+                  f'set(AFRINODE_BRIDGE_INC "{bridge_cpp_dir}")\n'
+                  'get_property(_juce_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)\n'
+                  'foreach(_t IN LISTS _juce_targets)\n'
+                  '  get_target_property(_t_type ${_t} TYPE)\n'
+                  '  if(_t_type STREQUAL "SHARED_LIBRARY" OR _t_type STREQUAL "MODULE_LIBRARY")\n'
+                  '    target_sources(${_t} PRIVATE ${AFRINODE_BRIDGE_CPP})\n'
+                  '    target_include_directories(${_t} PRIVATE ${AFRINODE_BRIDGE_INC})\n'
+                  f'    target_compile_definitions(${_t} PRIVATE AFRINODE_DEFAULT_SERVER_URL="{ws_url}" AFRINODE_DEFAULT_MIDI_PLAN_URL="{midi_url}" AFRINODE_BUILD_TOKEN="{ws_token}" AFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag} AFRINODE_DEFAULT_ENGINE_MODE="{engine_mode}" AFRINODE_DEFAULT_BYO_MRT3_URL="{byo_url}")\n'
+                  '    target_link_libraries(${_t} PRIVATE log)\n'
+                  '  endif()\n'
+                  'endforeach()\n'
+              )
+              content = content + extra
+          open(cmake_path, "w", encoding="utf-8").write(content)
           PYEOF
 
-          python3 - "$PWD/Builds/Android/app/build.gradle" "$KOTLIN_VERSION" <<'PYEOF'
+          python3 - "$PWD/Builds/Android/app/build.gradle" "$ENV{KOTLIN_VERSION}" <<'PYEOF'
           import re, sys
-          path, kt_ver = sys.argv[1], sys.argv[2]; txt = open(path, "r", encoding="utf-8").read()
-          if "kotlin-android" not in txt:
-              txt = re.sub(r"(plugins\s*\{)", r"\1\n    id 'org.jetbrains.kotlin.android' version '" + kt_ver + "' apply false", txt, count=1) if "plugins {" in txt else "buildscript {\n    ext.kotlin_version = '" + kt_ver + "'\n    repositories { google(); mavenCentral() }\n    dependencies { classpath \"org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version\" }\n}\n" + txt
-          open(path, "w", encoding="utf-8").write(txt)
+          gradle_path, kotlin_ver = sys.argv[1], sys.argv[2]
+          text = open(gradle_path, "r", encoding="utf-8").read()
+
+          # Normalize Gradle plugin/Kotlin versions and Android SDK settings once
+          text = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 34', text)
+          text = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', text)
+          text = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 29', text)
+          text = re.sub(r'com\.android\.tools\.build:gradle:[0-9.]+', 'com.android.tools.build:gradle:8.5.2', text)
+          text = re.sub(r'org\.jetbrains\.kotlin:kotlin-gradle-plugin:[0-9.]+', f'org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}', text)
+
+          if "id 'kotlin-android'" not in text and "apply plugin: 'kotlin-android'" not in text:
+              if "apply plugin: 'com.android.application'" in text:
+                  text = text.replace("apply plugin: 'com.android.application'", "apply plugin: 'com.android.application'\napply plugin: 'kotlin-android'", 1)
+              else:
+                  text = "apply plugin: 'kotlin-android'\n" + text
+
+          if "kotlinOptions" not in text:
+              text = re.sub(
+                  r'(compileOptions\s*\{[^}]*\})',
+                  r'\1\n    kotlinOptions { jvmTarget = "17" }',
+                  text,
+                  count=1,
+                  flags=re.S,
+              )
+
+          if "ndkVersion" not in text:
+              text = re.sub(r'(compileSdkVersion\s+34)', r'\1\n    ndkVersion "27.3.13750724"', text, count=1)
+
+          # Keep universal Android ABI support (64-bit + 32-bit entry-level devices)
+          abi_block = "        ndk {\n            abiFilters 'arm64-v8a', 'armeabi-v7a'\n        }"
+          if "abiFilters" not in text:
+              text = re.sub(r'(defaultConfig\s*\{)', r'\1\n' + abi_block, text, count=1)
+
+          # Inject OkHttp + Kotlin stdlib dependencies once
+          if "com.squareup.okhttp3:okhttp:" not in text:
+              dep_lines = (
+                  f"    implementation \"org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}\"\n"
+                  "    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n"
+                  "    implementation 'com.squareup.okio:okio:3.6.0'\n"
+              )
+              if "dependencies {" in text:
+                  text = text.replace("dependencies {", "dependencies {\n" + dep_lines, 1)
+              else:
+                  text += "\ndependencies {\n" + dep_lines + "}\n"
+
+          open(gradle_path, "w", encoding="utf-8").write(text)
+          PYEOF
+
+          cat > "$PWD/Builds/Android/local.properties" <<EOF
+          sdk.dir=${ANDROID_HOME:-${ANDROID_SDK_ROOT}}
+          ndk.dir=${ANDROID_NDK_ROOT:-${ANDROID_HOME:-${ANDROID_SDK_ROOT}}/ndk/27.3.13750724}
           EOF
 
-          python3 - "$PWD/Builds/Android/app/build.gradle" "$KOTLIN_VERSION" <<'PYEOF'
-          import re, sys
-          path, kt_ver = sys.argv[1], sys.argv[2]; txt = open(path, "r", encoding="utf-8").read()
-          txt = re.sub(r"(ndk\s*\{[^}]*abiFilters\s+)[^\n]+", r"\1'arm64-v8a', 'armeabi-v7a'", txt)
-          if "abiFilters" not in txt:
-              txt = re.sub(r"(externalNativeBuild\s*\{[^}]*cmake\s*\{)", r"\1\n                abiFilters 'arm64-v8a', 'armeabi-v7a'", txt)
-          if "apply plugin: 'kotlin-android'" not in txt and "org.jetbrains.kotlin.android" not in txt:
-              txt = "apply plugin: 'kotlin-android'\n" + txt
-          if "kotlinOptions" not in txt:
-              txt = re.sub(r"(compileOptions\s*\{[^}]*\})", r"\1\n    kotlinOptions { jvmTarget = '17' }", txt, count=1)
-          for dep in ("implementation 'com.squareup.okhttp3:okhttp:4.12.0'", "implementation 'com.squareup.okio:okio:3.9.0'", f"implementation 'org.jetbrains.kotlin:kotlin-stdlib:{kt_ver}'"):
-              if dep not in txt:
-                  txt = re.sub(r"(dependencies\s*\{)", r"\1\n    " + dep, txt, count=1)
-          open(path, "w", encoding="utf-8").write(txt)
-          EOF
-
-          echo "sdk.dir=${ANDROID_HOME:-$ANDROID_SDK_ROOT}" > "$PWD/Builds/Android/local.properties"
-          chmod +x "$PWD/Builds/Android/gradlew"
-          (cd "$PWD/Builds/Android" && ./gradlew --no-daemon assembleDebug -Porg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g")
-          mkdir -p apk-dist
-          find "$PWD/Builds/Android/app/build/outputs/apk" -name "*.apk" -exec cp -v {} apk-dist/ \;
-          ls -lh apk-dist/
-          zip -rj AILiveBand-android.zip apk-dist/
+          cd "$PWD/Builds/Android"
+          chmod +x gradlew || true
+          gradle assembleDebug --no-daemon --stacktrace
+          mkdir -p "$GITHUB_WORKSPACE/apk-dist"
+          find app/build/outputs/apk -name "*.apk" -exec cp -v {} "$GITHUB_WORKSPACE/apk-dist/" \;
+          ls -lh "$GITHUB_WORKSPACE/apk-dist/"
+          cd "$GITHUB_WORKSPACE"
+          zip -rj AILiveBand-android.zip apk-dist/*.apk
       - uses: actions/upload-artifact@v4
         with: { name: AILiveBand-android, path: AILiveBand-android.zip }
