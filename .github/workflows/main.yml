@@ -1092,12 +1092,15 @@ jobs:
           #include <JuceHeader.h>
           #include <cstdlib>
 
+          #define AFRINODE_STR_IMPL(x) #x
+          #define AFRINODE_STR(x) AFRINODE_STR_IMPL(x)
+
           class AppConfig {
           public:
               static juce::String serverUrl() {
                   if (const char* envUrl = std::getenv("AFRINODE_SERVER_URL")) { juce::String u = juce::String::fromUTF8(envUrl).trim(); if (u.isNotEmpty()) return u; }
                  #ifdef AFRINODE_DEFAULT_SERVER_URL
-                  juce::String defUrl = juce::String(AFRINODE_DEFAULT_SERVER_URL).trim(); if (defUrl.isNotEmpty()) return defUrl;
+                  juce::String defUrl = juce::String(AFRINODE_STR(AFRINODE_DEFAULT_SERVER_URL)).unquoted().trim(); if (defUrl.isNotEmpty()) return defUrl;
                  #endif
                   juce::String stored = load().getValue("serverUrl_v2", "").trim(); if (stored.isNotEmpty()) return stored;
                   return juce::String("wss://ai-live-d5us.onrender.com/ws/session");
@@ -1105,7 +1108,7 @@ jobs:
               static juce::String midiPlanUrl() {
                   if (const char* envUrl = std::getenv("AFRINODE_MIDI_PLAN_URL")) { juce::String u = juce::String::fromUTF8(envUrl).trim(); if (u.isNotEmpty()) return u; }
                  #ifdef AFRINODE_DEFAULT_MIDI_PLAN_URL
-                  juce::String defUrl = juce::String(AFRINODE_DEFAULT_MIDI_PLAN_URL).trim(); if (defUrl.isNotEmpty()) return defUrl;
+                  juce::String defUrl = juce::String(AFRINODE_STR(AFRINODE_DEFAULT_MIDI_PLAN_URL)).unquoted().trim(); if (defUrl.isNotEmpty()) return defUrl;
                  #endif
                   juce::String stored = load().getValue("midiPlanUrl_v1", "").trim(); if (stored.isNotEmpty()) return stored;
                   return juce::String("https://ai-live-d5us.onrender.com/plan");
@@ -1113,7 +1116,7 @@ jobs:
               static juce::String accessToken() {
                   if (const char* envTok = std::getenv("AFRINODE_ACCESS_TOKEN")) { juce::String t = juce::String::fromUTF8(envTok).trim(); if (t.isNotEmpty()) return t; }
                  #ifdef AFRINODE_BUILD_TOKEN
-                  juce::String defTok = juce::String(AFRINODE_BUILD_TOKEN).trim(); if (defTok.isNotEmpty()) return defTok;
+                  juce::String defTok = juce::String(AFRINODE_STR(AFRINODE_BUILD_TOKEN)).unquoted().trim(); if (defTok.isNotEmpty()) return defTok;
                  #endif
                   juce::String stored = load().getValue("accessToken_v2", "").trim(); if (stored.isNotEmpty()) return stored;
                   return juce::String("ai-live-band-2024");
@@ -1121,7 +1124,7 @@ jobs:
               static juce::String engineMode() {
                   if (const char* envMode = std::getenv("AFRINODE_ENGINE_MODE")) { juce::String m = juce::String::fromUTF8(envMode).trim(); if (m.isNotEmpty()) return m; }
                  #ifdef AFRINODE_DEFAULT_ENGINE_MODE
-                  juce::String defMode = juce::String(AFRINODE_DEFAULT_ENGINE_MODE).trim(); if (defMode.isNotEmpty()) return defMode;
+                  juce::String defMode = juce::String(AFRINODE_STR(AFRINODE_DEFAULT_ENGINE_MODE)).unquoted().trim(); if (defMode.isNotEmpty()) return defMode;
                  #endif
                   juce::String stored = load().getValue("engineMode_v2", "").trim(); if (stored.isNotEmpty()) return stored;
                   return juce::String("local_fallback");
@@ -1129,7 +1132,7 @@ jobs:
               static juce::String byoMrt3Url() {
                   if (const char* envUrl = std::getenv("AFRINODE_BYO_MRT3_URL")) { juce::String u = juce::String::fromUTF8(envUrl).trim(); if (u.isNotEmpty()) return u; }
                  #ifdef AFRINODE_DEFAULT_BYO_MRT3_URL
-                  juce::String defByo = juce::String(AFRINODE_DEFAULT_BYO_MRT3_URL).trim(); if (defByo.isNotEmpty()) return defByo;
+                  juce::String defByo = juce::String(AFRINODE_STR(AFRINODE_DEFAULT_BYO_MRT3_URL)).unquoted().trim(); if (defByo.isNotEmpty()) return defByo;
                  #endif
                   juce::String stored = load().getValue("byoMrt3Url_v2", "").trim(); if (stored.isNotEmpty()) return stored;
                   return juce::String("");
@@ -3436,7 +3439,7 @@ jobs:
             ~/.gradle/wrapper
             /usr/local/lib/android/sdk/ndk/26.2.11394342
             build-android-arm64-v8a/_deps
-          key: android-cache-v27-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v28-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3688,16 +3691,18 @@ jobs:
                       depth -= 1
                   idx += 1
               block = text[start:idx - 1]
-              defs = [
-                  f'-DAFRINODE_DEFAULT_SERVER_URL=\\"{esc(ws_url)}\\"',
-                  f'-DAFRINODE_DEFAULT_MIDI_PLAN_URL=\\"{esc(midi_url)}\\"',
-                  f'-DAFRINODE_BUILD_TOKEN=\\"{esc(tok)}\\"',
-                  f'-DAFRINODE_DEFAULT_ENGINE_MODE=\\"{esc(mode)}\\"',
-                  f'-DAFRINODE_DEFAULT_BYO_MRT3_URL=\\"{esc(byo)}\\"',
-                  f'-DAFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag}',
-              ]
+              q = chr(92) + chr(34)  # \"
               if "AFRINODE_DEFAULT_SERVER_URL" not in block:
-                  extra_cpp = '            cppFlags.addAll([' + ", ".join(f'"{d}"' for d in defs) + '])\n'
+                  extra_cpp = (
+                      "            cppFlags.addAll([\n"
+                      f'                "-DAFRINODE_DEFAULT_SERVER_URL={q}{esc(ws_url)}{q}",\n'
+                      f'                "-DAFRINODE_DEFAULT_MIDI_PLAN_URL={q}{esc(midi_url)}{q}",\n'
+                      f'                "-DAFRINODE_BUILD_TOKEN={q}{esc(tok)}{q}",\n'
+                      f'                "-DAFRINODE_DEFAULT_ENGINE_MODE={q}{esc(mode)}{q}",\n'
+                      f'                "-DAFRINODE_DEFAULT_BYO_MRT3_URL={q}{esc(byo)}{q}",\n'
+                      f'                "-DAFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag}"\n'
+                      "            ])\n"
+                  )
                   if "externalNativeBuild" in block:
                       block = re.sub(r"(externalNativeBuild\s*\{\s*cmake\s*\{)", r"\1\n" + extra_cpp, block, count=1)
                   else:
@@ -3762,20 +3767,22 @@ jobs:
           GRADLE_CMD="./gradlew"
           [ -x "$GRADLE_CMD" ] || GRADLE_CMD="gradle"
           "$GRADLE_CMD" --no-daemon assembleDebug -Pkotlin.compiler.execution.strategy=in-process -Porg.gradle.jvmargs=-Xmx3g
-      - name: Package Android APK artifact
+
+      - name: Collect debug APK into artifact directory
         run: |
           set -euo pipefail
           mkdir -p apk-dist
-          find Builds/Android/app/build/outputs/apk -type f -name "*.apk" -exec cp {} apk-dist/ \;
+          find Builds/Android/app/build/outputs/apk -name "*.apk" -exec cp -v {} apk-dist/ \;
           ls -lh apk-dist/
-          zip -rj AILiveBand-android.zip apk-dist/
-      - uses: actions/upload-artifact@v4
-        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
 
-  summary:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AILiveBand-android-apk
+          path: apk-dist/*.apk
+
+  release-summary:
     needs: [build-linux, build-windows, build-android]
     runs-on: ubuntu-latest
-    if: always()
     steps:
       - run: |
           set -euo pipefail
