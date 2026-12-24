@@ -3439,7 +3439,7 @@ jobs:
             ~/.gradle/wrapper
             /usr/local/lib/android/sdk/ndk/26.2.11394342
             build-android-arm64-v8a/_deps
-          key: android-cache-v33-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v34-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3535,6 +3535,7 @@ jobs:
           tree.write(jucer_path, encoding="utf-8", xml_declaration=True)
           PYEOF
 
+          rm -rf "$PWD/Builds/Android/app/build.gradle"
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
 
           cat > "$PWD/Builds/Android/local.properties" <<EOF
@@ -3602,10 +3603,11 @@ jobs:
           if [ "${AFRINODE_SEND_RAW_AUDIO}" = "false" ]; then RAW_FLAG=0; fi
 
           python3 - "$PWD/Builds/Android/app/build.gradle" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" "$RAW_FLAG" "${KOTLIN_VERSION}" <<'PYEOF'
-          import re, sys
+          import pathlib, re, sys
 
           path, ws_url, midi_url, tok, mode, byo_url, raw_flag, kt_ver = sys.argv[1:]
-          txt = open(path, encoding="utf-8").read()
+          p = pathlib.Path(path)
+          txt = p.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\ufeff")
 
           def find_block_span(text: str, header_pattern: str):
               m = re.search(header_pattern, text, flags=re.MULTILINE)
@@ -3624,20 +3626,16 @@ jobs:
                           return (m.start(), i + 1, brace_start + 1, i)
               return None
 
-          # Remove any orphaned buildFeatures { ... } block sitting outside android { ... }
           while True:
               bf_outside = find_block_span(txt, r'^[ \t]*buildFeatures\s*\{')
               android_span = find_block_span(txt, r'^[ \t]*android\s*\{')
               if bf_outside is None or android_span is None:
                   break
-              if bf_outside[1] <= android_span[0]:
-                  after = txt[bf_outside[1]:android_span[0]]
-                  if after.strip() == "":
-                      txt = txt[:bf_outside[0]] + txt[bf_outside[1]:].lstrip("\r\n")
-                      continue
+              if bf_outside[1] <= android_span[0] and txt[bf_outside[1]:android_span[0]].strip() == "":
+                  txt = txt[:bf_outside[0]] + txt[bf_outside[1]:].lstrip("\n")
+                  continue
               break
 
-          # Ensure kotlin-android plugin is applied before android { ... }
           if 'apply plugin: "kotlin-android"' not in txt and "apply plugin: 'kotlin-android'" not in txt:
               android_span = find_block_span(txt, r'^[ \t]*android\s*\{')
               if android_span is not None:
@@ -3656,44 +3654,31 @@ jobs:
               return text[:inner_start] + new_inner + text[inner_end:]
 
           android_span = find_block_span(txt, r'^[ \t]*android\s*\{')
-          if android_span is not None:
-              txt = upsert_block_inside(txt, android_span, "buildFeatures", ["buildConfig true"])
-
-          android_span = find_block_span(txt, r'^[ \t]*android\s*\{')
-          if android_span is not None:
-              txt = upsert_block_inside(
-                  txt,
-                  android_span,
-                  "compileOptions",
-                  [
-                      "sourceCompatibility JavaVersion.VERSION_17",
-                      "targetCompatibility JavaVersion.VERSION_17",
-                  ],
-              )
-
-          android_span = find_block_span(txt, r'^[ \t]*android\s*\{')
-          if android_span is not None:
-              txt = upsert_block_inside(
-                  txt,
-                  android_span,
-                  "kotlinOptions",
-                  ['jvmTarget = "17"'],
-              )
-
-          build_fields = (
-              f'        buildConfigField "String", "AFRINODE_SERVER_URL", "\\"{ws_url}\\""\n'
-              f'        buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "\\"{midi_url}\\""\n'
-              f'        buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "\\"{tok}\\""\n'
-              f'        buildConfigField "String", "AFRINODE_ENGINE_MODE", "\\"{mode}\\""\n'
-              f'        buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "\\"{byo_url}\\""\n'
-              f'        buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{ "true" if raw_flag == "1" else "false" }"\n'
-              '        externalNativeBuild {\n'
-              '            cmake {\n'
-              f'                cppFlags "-std=c++17 -DAFRINODE_DEFAULT_SERVER_URL=\\\\\\"{ws_url}\\\\\\" -DAFRINODE_DEFAULT_MIDI_PLAN_URL=\\\\\\"{midi_url}\\\\\\" -DAFRINODE_BUILD_TOKEN=\\\\\\"{tok}\\\\\\" -DAFRINODE_DEFAULT_ENGINE_MODE=\\\\\\"{mode}\\\\\\" -DAFRINODE_DEFAULT_BYO_MRT3_URL=\\\\\\"{byo_url}\\\\\\" -DAFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag}"\n'
-              '            }\n'
-              '        }'
+          assert android_span is not None, "Missing android { block"
+          txt = upsert_block_inside(txt, find_block_span(txt, r'^[ \t]*android\s*\{'), "buildFeatures", ["buildConfig true"])
+          txt = upsert_block_inside(
+              txt,
+              find_block_span(txt, r'^[ \t]*android\s*\{'),
+              "compileOptions",
+              ["sourceCompatibility JavaVersion.VERSION_17", "targetCompatibility JavaVersion.VERSION_17"],
           )
+          txt = upsert_block_inside(txt, find_block_span(txt, r'^[ \t]*android\s*\{'), "kotlinOptions", ['jvmTarget = "17"'])
+
           if "AFRINODE_SERVER_URL" not in txt:
+              raw_bool = "true" if raw_flag == "1" else "false"
+              build_fields = (
+                  f'        buildConfigField "String", "AFRINODE_SERVER_URL", "\\"{ws_url}\\""\n'
+                  f'        buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "\\"{midi_url}\\""\n'
+                  f'        buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "\\"{tok}\\""\n'
+                  f'        buildConfigField "String", "AFRINODE_ENGINE_MODE", "\\"{mode}\\""\n'
+                  f'        buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "\\"{byo_url}\\""\n'
+                  f'        buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}"\n'
+                  '        externalNativeBuild {\n'
+                  '            cmake {\n'
+                  f'                cppFlags "-std=c++17 -DAFRINODE_DEFAULT_SERVER_URL=\\\\\\"{ws_url}\\\\\\" -DAFRINODE_DEFAULT_MIDI_PLAN_URL=\\\\\\"{midi_url}\\\\\\" -DAFRINODE_BUILD_TOKEN=\\\\\\"{tok}\\\\\\" -DAFRINODE_DEFAULT_ENGINE_MODE=\\\\\\"{mode}\\\\\\" -DAFRINODE_DEFAULT_BYO_MRT3_URL=\\\\\\"{byo_url}\\\\\\" -DAFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag}"\n'
+                  '            }\n'
+                  '        }'
+              )
               txt = re.sub(r'(defaultConfig\s*\{)', r'\1\n' + build_fields, txt, count=1)
 
           if "org.jetbrains.kotlin:kotlin-stdlib" not in txt:
@@ -3706,49 +3691,66 @@ jobs:
                   ]
                   txt = upsert_block_inside(txt, deps_span, "dependencies", deps_lines)
 
-          android_headers = list(re.finditer(r'^[ \t]*android\s*\{', txt, flags=re.MULTILINE))
-          assert len(android_headers) == 1, f"Expected 1 android block, found {len(android_headers)}"
-
-          open(path, "w", encoding="utf-8").write(txt)
+          assert len(list(re.finditer(r'^[ \t]*android\s*\{', txt, flags=re.MULTILINE))) == 1
+          assert txt.count("{") == txt.count("}"), f"Unbalanced braces: {txt.count('{')} vs {txt.count('}')}"
+          p.write_text(txt, encoding="utf-8")
           PYEOF
 
-          echo "--- Verifying JVM target alignment in Builds/Android/app/build.gradle ---"
-          grep -nE "sourceCompatibility|targetCompatibility|jvmTarget|compileOptions|kotlinOptions|buildFeatures" "$PWD/Builds/Android/app/build.gradle" || true
-          head -n 30 "$PWD/Builds/Android/app/build.gradle"
+          nl -ba "$PWD/Builds/Android/app/build.gradle" | sed -n '1,25p'
 
-          python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/build.gradle" <<'PYEOF'
+          python3 - "$PWD/Builds/Android/app/build.gradle" "$APP_SRC_CPP/AndroidWsBridge.cpp" <<'PYEOF'
           import pathlib, sys
-          app_gradle = pathlib.Path(sys.argv[1]); root_gradle = pathlib.Path(sys.argv[2])
-          txt = app_gradle.read_text(encoding="utf-8")
-          cpp_snippet = 'src/main/cpp/ws_bridge/AndroidWsBridge.cpp'
+          gradle_path, bridge_cpp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          txt = gradle_path.read_text(encoding="utf-8")
+          cpp_snippet = "src/main/cpp/ws_bridge/AndroidWsBridge.cpp"
           if cpp_snippet not in txt and "sourceSets.main.java.srcDirs += ['src/main/kotlin']" not in txt:
               txt = txt.replace("externalNativeBuild {", "sourceSets.main.java.srcDirs += ['src/main/kotlin']\n    externalNativeBuild {", 1)
-          app_gradle.write_text(txt, encoding="utf-8")
-          rtxt = root_gradle.read_text(encoding="utf-8")
-          if "kotlin-gradle-plugin" not in rtxt:
-              rtxt = rtxt.replace("dependencies {", "dependencies {\n        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.24'", 1)
-              root_gradle.write_text(rtxt, encoding="utf-8")
+          gradle_path.write_text(txt, encoding="utf-8")
+          cmake_lists = list(gradle_path.parent.parent.rglob("CMakeLists.txt"))
+          rel_bridge = bridge_cpp.as_posix()
+          for cm in cmake_lists:
+              ct = cm.read_text(encoding="utf-8")
+              if "juce_jni" in ct and "AndroidWsBridge.cpp" not in ct:
+                  cm.write_text(ct + f'\ntarget_sources(juce_jni PRIVATE "{rel_bridge}")\ntarget_include_directories(juce_jni PRIVATE "{bridge_cpp.parent.as_posix()}")\n', encoding="utf-8")
           PYEOF
 
-          python3 - "$PWD/Builds/Android/app/src/main/cpp" <<'PYEOF'
+          python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/build.gradle" "${KOTLIN_VERSION}" <<'PYEOF'
+          import pathlib, re, sys
+          app_gradle, root_gradle, kt_ver = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+          at = app_gradle.read_text(encoding="utf-8")
+          at = re.sub(r'ndkVersion\s+["\'][^"\']+["\']', 'ndkVersion "26.2.11394342"', at)
+          if "ndkVersion " not in at:
+              at = at.replace("android {", 'android {\n    ndkVersion "26.2.11394342"', 1)
+          if "abiFilters" not in at:
+              at = re.sub(r'(defaultConfig\s*\{)', r'\1\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }', at, count=1)
+          app_gradle.write_text(at, encoding="utf-8")
+          if root_gradle.exists():
+              rt = root_gradle.read_text(encoding="utf-8")
+              if "kotlin-gradle-plugin" not in rt:
+                  rt = re.sub(r'(dependencies\s*\{)', rf'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kt_ver}"', rt, count=1)
+              root_gradle.write_text(rt, encoding="utf-8")
+          PYEOF
+
+          python3 - "$PWD/Builds/Android/gradle.properties" <<'PYEOF'
           import pathlib, sys
-          cpp_root = pathlib.Path(sys.argv[1]); bridge_cpp = "ws_bridge/AndroidWsBridge.cpp"
-          for cm in cpp_root.rglob("CMakeLists.txt"):
-              txt = cm.read_text(encoding="utf-8")
-              if bridge_cpp not in txt:
-                  txt = txt.replace("add_library(", "set(WS_BRIDGE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/ws_bridge/AndroidWsBridge.cpp)\nadd_library(", 1)
-                  txt = txt.replace("juce_jni SHARED", "juce_jni SHARED ${WS_BRIDGE_SRC}", 1)
-                  cm.write_text(txt, encoding="utf-8")
+          gp = pathlib.Path(sys.argv[1])
+          txt = gp.read_text(encoding="utf-8") if gp.exists() else ""
+          for line in ("android.useAndroidX=true", "android.enableJetifier=true", "org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m"):
+              key = line.split("=", 1)[0]
+              if key not in txt: txt += ("\n" if txt and not txt.endswith("\n") else "") + line + "\n"
+          gp.write_text(txt, encoding="utf-8")
           PYEOF
 
           cd "$PWD/Builds/Android"
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          chmod +x ./gradlew || true
+          GRADLE_CMD="./gradlew"
+          [ -x ./gradlew ] || GRADLE_CMD="gradle"
+          $GRADLE_CMD --no-daemon --stacktrace assembleDebug
 
           mkdir -p "$GITHUB_WORKSPACE/apk-dist"
           find app/build/outputs/apk -name "*.apk" -exec cp -v {} "$GITHUB_WORKSPACE/apk-dist/" \;
           ls -lh "$GITHUB_WORKSPACE/apk-dist/"
-          cd "$GITHUB_WORKSPACE"
-          zip -rj AILiveBand-android.zip apk-dist/*.apk
-      - uses: actions/upload-artifact@v4
-        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with: { name: AILiveBand-android-apk, path: apk-dist/*.apk }
