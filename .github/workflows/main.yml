@@ -3667,8 +3667,10 @@ jobs:
               inner_start, inner_end = android_span[2], android_span[3]
               inner = txt[inner_start:inner_end]
               if "buildFeatures" not in inner:
-                  inner = "    buildFeatures {\n        buildConfig true\n    }\n" + inner.lstrip("\n")
+                  inner = "\n    buildFeatures {\n        buildConfig true\n    }\n" + inner.lstrip("\n")
                   txt = txt[:inner_start] + inner + txt[inner_end:]
+
+          txt = re.sub(r'(\bandroid\s*\{)[ \t]*(buildFeatures\s*\{)', r'\1\n    \2', txt)
 
           build_fields = (
               f'        buildConfigField "String", "AFRINODE_SERVER_URL", "\\"{ws_url}\\""\n'
@@ -3700,7 +3702,7 @@ jobs:
           PYEOF
 
           echo "--- Verifying JVM target alignment in Builds/Android/app/build.gradle ---"
-          grep -nE "sourceCompatibility|targetCompatibility|jvmTarget|compileOptions|kotlinOptions" "$PWD/Builds/Android/app/build.gradle" || true
+          grep -nE "sourceCompatibility|targetCompatibility|jvmTarget|compileOptions|kotlinOptions|buildFeatures" "$PWD/Builds/Android/app/build.gradle" || true
 
           python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/build.gradle" <<'PYEOF'
           import pathlib, sys
