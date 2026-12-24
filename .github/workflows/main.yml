@@ -3434,8 +3434,9 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
+            /usr/local/lib/android/sdk/ndk/26.2.11394342
             build-android-arm64-v8a/_deps
-          key: android-cache-v26-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v27-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3444,7 +3445,7 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           accept-android-sdk-licenses: true
-          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.3.13750724"
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.3.13750724 ndk;26.2.11394342"
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
@@ -3532,6 +3533,10 @@ jobs:
           PYEOF
 
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
+
+          cat > "$PWD/Builds/Android/local.properties" <<EOF
+          sdk.dir=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}
+          EOF
 
           python3 - "$PWD/Builds/Android/app/src/main/AndroidManifest.xml" <<'PYEOF'
           import sys, xml.etree.ElementTree as ET
@@ -3712,6 +3717,19 @@ jobs:
 
           if "kotlinOptions" not in text and "android {" in text:
               text = re.sub(r"(android\s*\{)", r"\1\n    kotlinOptions {\n        jvmTarget = '17'\n    }", text, count=1)
+
+          # Align Java compileOptions with kotlinOptions (Java 17) to avoid JVM target mismatch
+          java17_block = (
+              "compileOptions {\n"
+              "        sourceCompatibility JavaVersion.VERSION_17\n"
+              "        targetCompatibility JavaVersion.VERSION_17\n"
+              "    }"
+          )
+          if re.search(r"compileOptions\s*\{", text):
+              text = re.sub(r"compileOptions\s*\{[\s\S]*?\}", java17_block, text, count=1)
+          elif "android {" in text:
+              text = re.sub(r"(android\s*\{)", rf"\1\n    {java17_block}", text, count=1)
+
           app_gradle.write_text(text, encoding="utf-8")
           PYEOF
 
@@ -3735,26 +3753,23 @@ jobs:
           [ -x "$GRADLE_CMD" ] || GRADLE_CMD="gradle"
           "$GRADLE_CMD" --no-daemon assembleDebug -Pkotlin.compiler.execution.strategy=in-process -Porg.gradle.jvmargs=-Xmx3g
 
-      - name: Collect APK artifacts
+      - name: Package Android APK artifact
         run: |
           set -euo pipefail
           mkdir -p apk-dist
-          find Builds/Android -name "*.apk" -type f -exec cp -v {} apk-dist/ \;
-          ls -lh apk-dist/
+          find Builds/Android -name "*.apk" -exec cp -v {} apk-dist/ \;
+          ls -la apk-dist/
+          zip -rj AILiveBand-android.zip apk-dist/
 
-      - name: Upload Android APK bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: AILiveBand-android
-          path: apk-dist/*.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
 
-  release-summary:
-    needs: [build-linux, build-windows, build-android]
-    runs-on: ubuntu-latest
+  summary:
+    needs: [check-render-backend, prepare-sources, build-linux, build-windows, build-android]
     if: always()
+    runs-on: ubuntu-latest
     steps:
-      - name: Verify all build jobs succeeded
-        run: |
+      - run: |
           set -euo pipefail
           echo "Linux: ${{ needs.build-linux.result }}"
           echo "Windows: ${{ needs.build-windows.result }}"
