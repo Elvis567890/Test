@@ -3601,7 +3601,16 @@ jobs:
           if app_gradle.exists():
               txt = app_gradle.read_text(encoding="utf-8")
               txt = re.sub(r'kotlinOptions\s*\{[^}]*\}', '', txt, flags=re.S)
-              txt = re.sub(r'compileOptions\s*\{[^}]*\}', 'compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n        targetCompatibility JavaVersion.VERSION_17\n    }', txt, flags=re.S)
+              txt = re.sub(r'compileOptions\s*\{[^}]*\}', '', txt, flags=re.S)
+              java_cfg = (
+                  "compileOptions {\n"
+                  "        sourceCompatibility JavaVersion.VERSION_17\n"
+                  "        targetCompatibility JavaVersion.VERSION_17\n"
+                  "    }\n"
+                  "    kotlinOptions {\n"
+                  "        jvmTarget = '17'\n"
+                  "    }"
+              )
               txt = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 29', txt)
               txt = re.sub(r'minSdk\s+\d+', 'minSdk 29', txt)
               txt = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', txt)
@@ -3617,6 +3626,8 @@ jobs:
                   txt = re.sub(r'(buildTypes\s*\{[^}]*release\s*\{)', r'\1\n            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"', txt, count=1)
               if "ndk" not in txt and "android {" in txt:
                   txt = re.sub(r'(android\s*\{)', r'\1\n    ndkVersion "27.3.13750724"', txt, count=1)
+              if "android {" in txt:
+                  txt = re.sub(r'(android\s*\{)', r'\1\n    ' + java_cfg, txt, count=1)
               app_gradle.write_text(txt, encoding="utf-8")
           for gradle_prop in [proj_dir / "gradle.properties", proj_dir.parent / "gradle.properties"]:
               props = gradle_prop.read_text(encoding="utf-8") if gradle_prop.exists() else ""
@@ -3662,7 +3673,23 @@ jobs:
                   mavenCentral()
               }
           }
+
+          gradle.projectsEvaluated {
+              allprojects { proj ->
+                  proj.tasks.withType(JavaCompile).configureEach { t ->
+                      t.sourceCompatibility = JavaVersion.VERSION_17.toString()
+                      t.targetCompatibility = JavaVersion.VERSION_17.toString()
+                  }
+                  proj.tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach { t ->
+                      t.kotlinOptions.jvmTarget = "17"
+                  }
+              }
+          }
           EOF
+
+          if [ ! -f "$PWD/Builds/Android/local.properties" ] && [ -n "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}" ]; then
+            printf 'sdk.dir=%s\n' "${ANDROID_SDK_ROOT:-${ANDROID_HOME}}" > "$PWD/Builds/Android/local.properties"
+          fi
 
           cd "$PWD/Builds/Android"
           chmod +x ./gradlew
@@ -3678,7 +3705,7 @@ jobs:
               exit 1
             fi
             sleep_sec=$((attempt * 15))
-            echo "::warning::Gradle attempt $attempt hit transient error (likely 429); retrying in ${sleep_sec}s..."
+            echo "::warning::Gradle attempt $attempt failed (retrying build); retrying in ${sleep_sec}s..."
             attempt=$((attempt + 1))
             sleep "$sleep_sec"
           done
@@ -3688,24 +3715,9 @@ jobs:
           ls -lh "$PWD/apk-dist/"
           test -n "$(ls -A "$PWD/apk-dist/")"
           zip -rj "$PWD/AILiveBand-android.zip" "$PWD/apk-dist/"
-
       - uses: actions/upload-artifact@v4
-        with: { name: AILiveBand-android, path: Builds/Android/AILiveBand-android.zip }
-
-  package-release:
-    needs: [prepare-sources, build-linux, build-windows, build-android]
-    runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
-    steps:
-      - uses: actions/download-artifact@v4
-        with: { name: AILiveBand-linux, path: release-assets/linux }
-      - uses: actions/download-artifact@v4
-        with: { name: AILiveBand-windows, path: release-assets/windows }
-      - uses: actions/download-artifact@v4
-        with: { name: AILiveBand-android, path: release-assets/android }
-      - name: Verify release bundle contents
-        run: |
-          ls -la release-assets/linux release-assets/windows release-assets/android
-          test -s release-assets/linux/artifacts-linux.zip
-          test -s release-assets/windows/artifacts-windows.zip
-          test -s release-assets/android/AILiveBand-android.zip
+        with:
+          name: AILiveBand-android
+          path: |
+            Builds/Android/AILiveBand-android.zip
+            Builds/Android/apk-dist/*.apk
