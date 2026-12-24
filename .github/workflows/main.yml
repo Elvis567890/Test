@@ -3439,7 +3439,7 @@ jobs:
             ~/.gradle/wrapper
             /usr/local/lib/android/sdk/ndk/26.2.11394342
             build-android-arm64-v8a/_deps
-          key: android-cache-v37-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v38-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3601,12 +3601,14 @@ jobs:
           -dontwarn okio.**
           EOF
 
-          python3 - "$PWD/Builds/Android/app/build.gradle" "${KOTLIN_VERSION}" <<'PYEOF'
+          python3 - "$PWD/Builds/Android" "${KOTLIN_VERSION}" <<'PYEOF'
           import os, pathlib, re, sys
 
-          gradle_path = pathlib.Path(sys.argv[1])
+          proj_dir = pathlib.Path(sys.argv[1])
           kotlin_ver = sys.argv[2]
-          text = gradle_path.read_text(encoding="utf-8")
+          root_gradle = proj_dir / "build.gradle"
+          app_gradle = proj_dir / "app/build.gradle"
+          gradle_props = proj_dir / "gradle.properties"
 
           server_url = os.environ.get("AFRINODE_SERVER_URL", "wss://ai-live-d5us.onrender.com/ws/session")
           midi_plan_url = os.environ.get("AFRINODE_MIDI_PLAN_URL", "https://ai-live-d5us.onrender.com/plan")
@@ -3620,37 +3622,69 @@ jobs:
           def esc_gradle(s: str) -> str:
               return s.replace("\\", "\\\\").replace('"', '\\"')
 
-          text = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 34', text)
-          text = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', text)
-          text = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 29', text)
+          if root_gradle.exists():
+              rtext = root_gradle.read_text(encoding="utf-8")
+              kotlin_cp = f'classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}"'
+              if "buildscript {" in rtext:
+                  if "org.jetbrains.kotlin:kotlin-gradle-plugin" in rtext:
+                      rtext = re.sub(
+                          r'classpath\s+[\'"]org\.jetbrains\.kotlin:kotlin-gradle-plugin:[^\'"\s]+[\'"]',
+                          kotlin_cp,
+                          rtext,
+                      )
+                  else:
+                      rtext = re.sub(r'(dependencies\s*\{)', r'\1\n        ' + kotlin_cp, rtext, count=1)
+              else:
+                  rtext = (
+                      "buildscript {\n"
+                      "    repositories { google(); mavenCentral() }\n"
+                      "    dependencies {\n"
+                      f"        {kotlin_cp}\n"
+                      "    }\n"
+                      "}\n\n" + rtext
+                  )
+              root_gradle.write_text(rtext, encoding="utf-8")
 
-          if "ndkPath" not in text and "android {" in text:
-              text = text.replace("android {", 'android {\n    ndkPath "/usr/local/lib/android/sdk/ndk/26.2.11394342"', 1)
+          if gradle_props.exists():
+              ptext = gradle_props.read_text(encoding="utf-8")
+              for k, v in [("android.compileSdk", "34"), ("android.targetSdk", "34"), ("android.minSdk", "29")]:
+                  if k not in ptext:
+                      ptext += f"\n{k}={v}\n"
+              gradle_props.write_text(ptext, encoding="utf-8")
+
+          text = app_gradle.read_text(encoding="utf-8")
+
+          text = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 34', text)
+          text = re.sub(r'compileSdk\s+\d+', 'compileSdk 34', text)
+          text = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', text)
+          text = re.sub(r'targetSdk\s+\d+', 'targetSdk 34', text)
+          text = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 29', text)
+          text = re.sub(r'minSdk\s+\d+', 'minSdk 29', text)
+
+          if "android {" in text:
+              android_inject = []
+              if "ndkPath" not in text:
+                  android_inject.append('ndkPath "/usr/local/lib/android/sdk/ndk/26.2.11394342"')
+              if "compileSdk" not in text and "compileSdkVersion" not in text:
+                  android_inject.append("compileSdk 34")
+              if android_inject:
+                  text = text.replace("android {", "android {\n    " + "\n    ".join(android_inject), 1)
 
           if "buildFeatures" not in text and "buildTypes {" in text:
               text = text.replace("buildTypes {", "buildFeatures { buildConfig true }\n    buildTypes {", 1)
 
-          if "buildscript {" in text:
-              text = re.sub(
-                  r'classpath\s+[\'"]org\.jetbrains\.kotlin:kotlin-gradle-plugin:[^\'"\s]+[\'"]',
-                  f'classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}"',
-                  text,
-              )
-              if "kotlin-gradle-plugin" not in text:
+          if "apply plugin: 'kotlin-android'" not in text and 'id "kotlin-android"' not in text and "id 'kotlin-android'" not in text:
+              if re.search(r"apply plugin:\s*['\"]com\.android\.application['\"]", text):
                   text = re.sub(
-                      r'(dependencies\s*\{)',
-                      r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"',
+                      r"(apply plugin:\s*['\"]com\.android\.application['\"])",
+                      r"\1\napply plugin: 'kotlin-android'",
                       text,
                       count=1,
                   )
-
-          if "apply plugin: 'kotlin-android'" not in text:
-              text = re.sub(
-                  r"(apply plugin:\s*['\"]com\.android\.application['\"])",
-                  r"\1\napply plugin: 'kotlin-android'",
-                  text,
-                  count=1,
-              )
+              elif "plugins {" in text:
+                  text = re.sub(r'(plugins\s*\{)', r'\1\n    id "kotlin-android"', text, count=1)
+              else:
+                  text = "apply plugin: 'kotlin-android'\n" + text
 
           if "kotlinOptions" not in text and "buildTypes {" in text:
               text = text.replace("buildTypes {", "kotlinOptions { jvmTarget = '17' }\n    buildTypes {", 1)
@@ -3660,8 +3694,11 @@ jobs:
               '    implementation "com.squareup.okhttp3:okhttp:4.12.0"\n'
               '    implementation "com.squareup.okio:okio:3.6.0"\n'
           )
-          if "com.squareup.okhttp3:okhttp" not in text:
-              text = re.sub(r'(dependencies\s*\{)', r'\1\n' + dep_block, text, count=1)
+          if "dependencies {" in text:
+              if "com.squareup.okhttp3:okhttp" not in text:
+                  text = re.sub(r'(dependencies\s*\{)', r'\1\n' + dep_block, text, count=1)
+          else:
+              text += "\ndependencies {\n" + dep_block + "}\n"
 
           if "packagingOptions" not in text and "buildTypes {" in text:
               text = text.replace(
@@ -3671,7 +3708,7 @@ jobs:
               )
 
           if "externalNativeBuild" in text and "cppFlags" in text:
-              inc_dir = f"{gradle_path.parent}/src/main/cpp/ws_bridge"
+              inc_dir = f"{app_gradle.parent}/src/main/cpp/ws_bridge"
               text = re.sub(r'cppFlags\s+"([^"]*)"', rf'cppFlags "\1 -I{inc_dir}"', text)
 
           build_cfg_fields = (
@@ -3683,7 +3720,15 @@ jobs:
               f'            buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}"\n'
           )
           if "AFRINODE_SERVER_URL" not in text:
-              text = re.sub(r'(defaultConfig\s*\{)', r'\1\n            ' + build_cfg_fields, text, count=1)
+              if "defaultConfig {" in text:
+                  text = re.sub(r'(defaultConfig\s*\{)', r'\1\n            ' + build_cfg_fields, text, count=1)
+              elif "android {" in text:
+                  text = re.sub(
+                      r'(android\s*\{)',
+                      r'\1\n    defaultConfig {\n            ' + build_cfg_fields + '    }',
+                      text,
+                      count=1,
+                  )
 
           cmake_args = (
               f'"-DAFRINODE_EMBED_DEV_DEFAULTS=ON", '
@@ -3695,14 +3740,15 @@ jobs:
               f'"-DAFRINODE_DEFAULT_BYO_MRT3_URL={esc_gradle(byo_url)}", '
               f'"-DAFRINODE_SEND_RAW_AUDIO_DEFAULT={raw_flag}"'
           )
-          text = re.sub(
-              r'(externalNativeBuild\s*\{[\s\S]*?cmake\s*\{)',
-              rf'\1\n                arguments {cmake_args}',
-              text,
-              count=1,
-          )
+          if re.search(r'externalNativeBuild\s*\{[\s\S]*?cmake\s*\{', text):
+              text = re.sub(
+                  r'(externalNativeBuild\s*\{[\s\S]*?cmake\s*\{)',
+                  rf'\1\n                arguments {cmake_args}',
+                  text,
+                  count=1,
+              )
 
-          gradle_path.write_text(text, encoding="utf-8")
+          app_gradle.write_text(text, encoding="utf-8")
           PYEOF
 
           python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$PWD/Source" "$PWD/Builds/Android/app/src/main/cpp/ws_bridge" <<'PYEOF'
@@ -3759,8 +3805,5 @@ jobs:
           ls -lh "$GITHUB_WORKSPACE/apk-dist/AILiveBand-debug.apk"
           cd "$GITHUB_WORKSPACE"
           zip -j AILiveBand-android.zip apk-dist/AILiveBand-debug.apk
-
       - uses: actions/upload-artifact@v4
-        with:
-          name: AILiveBand-android
-          path: AILiveBand-android.zip
+        with: { name: AILiveBand-android-apk, path: AILiveBand-android.zip }
