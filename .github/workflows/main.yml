@@ -3609,11 +3609,6 @@ jobs:
           txt = open(path, encoding="utf-8").read()
           if "org.jetbrains.kotlin:kotlin-stdlib" not in txt:
               txt = re.sub(r'(dependencies\s*\{)', r'\1\n    implementation "org.jetbrains.kotlin:kotlin-stdlib:1.9.24"\n    implementation "com.squareup.okhttp3:okhttp:4.12.0"\n    implementation "com.squareup.okio:okio:3.6.0"', txt, count=1)
-          if "ndkVersion" not in txt:
-              txt = re.sub(r'(compileSdkVersion\s+\d+)', r'\1\n    ndkVersion "26.2.11394342"', txt, count=1)
-          txt = re.sub(r'ndk\s*\{[^}]*abiFilters[^}]*\}', 'ndk { abiFilters "arm64-v8a", "armeabi-v7a" }', txt, count=1)
-          if "externalNativeBuild" in txt:
-              txt = re.sub(r'(cppFlags[^\n]*)', r'\1, "-DAFRINODE_DEFAULT_SERVER_URL=\\\"" + ws_url + "\\\"", "-DAFRINODE_DEFAULT_MIDI_PLAN_URL=\\\"" + midi_url + "\\\"", "-DAFRINODE_BUILD_TOKEN=\\\"" + tok + "\\\"", "-DAFRINODE_DEFAULT_ENGINE_MODE=\\\"" + mode + "\\\"", "-DAFRINODE_DEFAULT_BYO_MRT3_URL=\\\"" + byo_url + "\\\"", "-DAFRINODE_SEND_RAW_AUDIO_DEFAULT=' + raw_flag + '"', txt, count=1)
           open(path, "w", encoding="utf-8").write(txt)
           PYEOF
 
