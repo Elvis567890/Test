@@ -3397,7 +3397,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             build-android-arm64-v8a/_deps
-          key: android-cache-v22-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+          key: android-cache-v23-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3629,9 +3629,59 @@ jobs:
           dst_cpp.write_text(cpp_src.read_text(encoding="utf-8"), encoding="utf-8")
           PYEOF
 
+          cat > "$PWD/Builds/Android/init-maven-retry.gradle" <<'EOF'
+          gradle.beforeSettings { settings ->
+              settings.pluginManagement {
+                  repositories {
+                      google()
+                      gradlePluginPortal()
+                      maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
+                      mavenCentral()
+                  }
+              }
+              settings.dependencyResolutionManagement {
+                  repositories {
+                      google()
+                      maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
+                      mavenCentral()
+                  }
+              }
+          }
+
+          allprojects {
+              buildscript {
+                  repositories {
+                      google()
+                      maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
+                      mavenCentral()
+                  }
+              }
+              repositories {
+                  google()
+                  maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
+                  mavenCentral()
+              }
+          }
+          EOF
+
           cd "$PWD/Builds/Android"
           chmod +x ./gradlew
-          ./gradlew --no-daemon assembleDebug -Pkotlin.compiler.execution.strategy=in-process -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m" -Pandroid.injected.abis=arm64-v8a
+
+          attempt=1
+          max_attempts=4
+          until ./gradlew --no-daemon --init-script init-maven-retry.gradle assembleDebug \
+              -Pkotlin.compiler.execution.strategy=in-process \
+              -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m" \
+              -Pandroid.injected.abis=arm64-v8a; do
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error::Gradle assembleDebug failed after $max_attempts attempts."
+              exit 1
+            fi
+            sleep_sec=$((attempt * 15))
+            echo "::warning::Gradle attempt $attempt hit transient error (likely 429); retrying in ${sleep_sec}s..."
+            attempt=$((attempt + 1))
+            sleep "$sleep_sec"
+          done
 
           mkdir -p "$PWD/apk-dist"
           find "$PWD/Builds/Android/app/build/outputs/apk" -name "*.apk" -exec cp -v {} "$PWD/apk-dist/" \;
@@ -3639,8 +3689,23 @@ jobs:
           test -n "$(ls -A "$PWD/apk-dist/")"
           zip -rj "$PWD/AILiveBand-android.zip" "$PWD/apk-dist/"
 
-      - name: Upload Android APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: AILiveBand-android
-          path: AILiveBand-android.zip
+      - uses: actions/upload-artifact@v4
+        with: { name: AILiveBand-android, path: Builds/Android/AILiveBand-android.zip }
+
+  package-release:
+    needs: [prepare-sources, build-linux, build-windows, build-android]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: AILiveBand-linux, path: release-assets/linux }
+      - uses: actions/download-artifact@v4
+        with: { name: AILiveBand-windows, path: release-assets/windows }
+      - uses: actions/download-artifact@v4
+        with: { name: AILiveBand-android, path: release-assets/android }
+      - name: Verify release bundle contents
+        run: |
+          ls -la release-assets/linux release-assets/windows release-assets/android
+          test -s release-assets/linux/artifacts-linux.zip
+          test -s release-assets/windows/artifacts-windows.zip
+          test -s release-assets/android/AILiveBand-android.zip
