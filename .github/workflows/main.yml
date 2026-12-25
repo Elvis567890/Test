@@ -2812,10 +2812,11 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
+            ~/.android/debug.keystore
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v45-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
+          key: android-cache-v46-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3181,8 +3182,19 @@ jobs:
           PYEOF
           fi
 
-          echo "--- Builds/Android/app/build.gradle (lines 1-90) ---"
-          nl -ba "$GRADLE_FILE" | sed -n '1,90p'
+          # Ensure debug keystore exists for Projucer's juceSigning config
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkeypair \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -keypass android \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
           cd "$PWD/Builds/Android"
           chmod +x ./gradlew || true
