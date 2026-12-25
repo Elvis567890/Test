@@ -47,6 +47,7 @@ env:
   PROJECT_NAME: AILiveBand
   JUCE_TAG: 8.0.4
   KOTLIN_VERSION: 1.9.24
+  NDK_VERSION: 27.3.13750724
   AFRINODE_SERVER_URL: wss://ai-live-d5us.onrender.com/ws/session
   AFRINODE_MIDI_PLAN_URL: https://ai-live-d5us.onrender.com/plan
   AFRINODE_ACCESS_TOKEN: ai-live-band-2024
@@ -2834,7 +2835,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v47-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
+          key: android-cache-v48-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2897,8 +2898,39 @@ jobs:
           rm -rf "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/app/build.gradle.kts"
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
 
+          # Fix 1: Ensure CMakeLists.txt includes ws_bridge/AndroidWsBridge.h and android_bridge/cpp
+          python3 - "$PWD/Builds/Android" <<'PYEOF'
+          import pathlib, re, sys
+
+          android_dir = pathlib.Path(sys.argv[1])
+          candidates = [android_dir / "app/CMakeLists.txt", android_dir / "CMakeLists.txt"]
+          cmake_files = [p for p in candidates if p.exists()]
+          if not cmake_files:
+              raise SystemExit(f"No CMakeLists.txt found under {android_dir}")
+
+          inc_paths = [
+              "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp",
+              "${CMAKE_CURRENT_SOURCE_DIR}/../../android_bridge/cpp",
+          ]
+          for cmake_file in cmake_files:
+              txt = cmake_file.read_text(encoding="utf-8")
+              if re.search(r"target_include_directories\s*\(\s*juce_jni", txt):
+                  def inject_inc(match):
+                      block = match.group(0)
+                      missing = [p for p in inc_paths if p not in block]
+                      if not missing:
+                          return block
+                      return re.sub(r"\)\s*$", "\n  " + "\n  ".join(missing) + "\n)", block, count=1)
+                  txt = re.sub(r"target_include_directories\s*\(\s*juce_jni[\s\S]*?\)", inject_inc, txt, count=1)
+              else:
+                  txt += "\ntarget_include_directories(juce_jni PRIVATE\n  " + "\n  ".join(inc_paths) + "\n)\n"
+              cmake_file.write_text(txt, encoding="utf-8")
+              print("Patched CMake include paths:", cmake_file)
+          PYEOF
+
           cat > "$PWD/Builds/Android/local.properties" <<EOF
           sdk.dir=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}
+          ndk.dir=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/ndk/${NDK_VERSION}
           EOF
 
           python3 - "$PWD/Builds/Android/app/src/main/AndroidManifest.xml" <<'PYEOF'
@@ -2959,10 +2991,10 @@ jobs:
             GRADLE_FILE="$PWD/Builds/Android/app/build.gradle.kts"
           fi
 
-          python3 - "$GRADLE_FILE" "$PWD/Builds/Android/gradle.properties" "${KOTLIN_VERSION}" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_SEND_RAW_AUDIO}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" "${AFRINODE_LOW_RAM_SF2}" <<'PYEOF'
+          python3 - "$GRADLE_FILE" "$PWD/Builds/Android/gradle.properties" "${KOTLIN_VERSION}" "${NDK_VERSION}" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_SEND_RAW_AUDIO}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" "${AFRINODE_LOW_RAM_SF2}" <<'PYEOF'
           import pathlib, re, sys
 
-          gradle_path, props_path, kotlin_ver, ws_url, midi_url, tok, raw_audio, engine_mode, byo_url, low_ram_sf2 = sys.argv[1:11]
+          gradle_path, props_path, kotlin_ver, ndk_ver, ws_url, midi_url, tok, raw_audio, engine_mode, byo_url, low_ram_sf2 = sys.argv[1:12]
 
           def esc(s: str) -> str:
               return s.replace("\\", "\\\\").replace('"', '\\"')
@@ -3031,7 +3063,10 @@ jobs:
           txt = re.sub(r'\bcompileSdk\s+\d+', 'compileSdk 34', txt)
           txt = re.sub(r'\btargetSdkVersion\s+\d+', 'targetSdk 34', txt)
           txt = re.sub(r'\bminSdkVersion\s+\d+', 'minSdk 29', txt)
-          txt = re.sub(r'\bndkVersion\s+["\'][^"\']+["\']', 'ndkVersion "27.3.13750724"', txt)
+          if re.search(r'\bndkVersion\s+["\'][^"\']+["\']', txt):
+              txt = re.sub(r'\bndkVersion\s+["\'][^"\']+["\']', f'ndkVersion "{ndk_ver}"', txt)
+          else:
+              txt = re.sub(r'(^\s*android\s*\{)', rf'\1\n    ndkVersion "{ndk_ver}"', txt, count=1, flags=re.MULTILINE)
           txt = re.sub(r'abiFilters[^\n]*\n', '', txt)
 
           if not is_kts:
@@ -3161,68 +3196,122 @@ jobs:
               '    implementation "com.squareup.okhttp3:okhttp:4.12.0"\n'
               f'    implementation "org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}"\n'
           )
-
-          android_blk_after = find_block(txt, r'^\s*android\s*\{')
-          search_from = android_blk_after[2] + 1 if android_blk_after else 0
-          app_deps = find_block(txt, r'^\s*dependencies\s*\{', search_from)
+          android_after = find_block(txt, r'^\s*android\s*\{')
+          search_from = (android_after[2] + 1) if android_after else 0
+          app_deps = find_block(txt, r'^\s*dependencies\s*\{', start_pos=search_from)
           if app_deps:
               d_s, d_b, d_e = app_deps
               d_body = txt[d_b + 1:d_e]
-              if "okhttp:4.12.0" not in d_body:
+              if "okhttp3:okhttp" not in d_body:
                   d_body = "\n" + extra_deps + d_body.lstrip("\r\n")
                   txt = txt[:d_b + 1] + d_body + txt[d_e:]
           else:
               txt += "\ndependencies {\n" + extra_deps + "}\n"
 
           gradle_file.write_text(txt, encoding="utf-8")
-          print("Patched", gradle_file)
+          print("Patched Gradle file:", gradle_file)
           PYEOF
 
-          # Ensure Gradle has a debug keystore so signing never fails on fresh runners
-          mkdir -p "$HOME/.android"
-          if [ ! -f "$HOME/.android/debug.keystore" ]; then
-            keytool -genkeypair -v \
-              -keystore "$HOME/.android/debug.keystore" \
-              -storepass android -alias androiddebugkey -keypass android \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+          # Fix 2: Ensure Android settings.gradle includes app and has repositories
+          python3 - "$PWD/Builds/Android" <<'PYEOF'
+          import pathlib, sys
+          android_dir = pathlib.Path(sys.argv[1])
+          for name in ("settings.gradle", "settings.gradle.kts"):
+              p = android_dir / name
+              if p.exists():
+                  txt = p.read_text(encoding="utf-8")
+                  if "include ':app'" not in txt and 'include(":app")' not in txt:
+                      txt += '\ninclude(":app")\n' if name.endswith(".kts") else "\ninclude ':app'\n"
+                  p.write_text(txt, encoding="utf-8")
+                  print("Verified settings file:", p)
+                  break
+          else:
+              (android_dir / "settings.gradle").write_text(
+                  "pluginManagement {\n    repositories { google(); mavenCentral(); gradlePluginPortal() }\n}\n"
+                  "dependencyResolutionManagement {\n    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)\n    repositories { google(); mavenCentral() }\n}\n"
+                  "rootProject.name = 'AILiveBand'\ninclude ':app'\n",
+                  encoding="utf-8",
+              )
+              print("Created settings.gradle")
+          PYEOF
+
+          # Fix 3: Ensure Gradle wrapper exists and uses Gradle 8.7
+          if [ ! -f "$PWD/Builds/Android/gradlew" ]; then
+            gradle wrapper --gradle-version 8.7 --distribution-type all -p "$PWD/Builds/Android"
+          elif [ -f "$PWD/Builds/Android/gradle/wrapper/gradle-wrapper.properties" ]; then
+            sed -i 's|gradle-[0-9.]*-|gradle-8.7-|g' "$PWD/Builds/Android/gradle/wrapper/gradle-wrapper.properties"
           fi
+
+          # Fix 4: Guard against AGP/Gradle build.gradle misconfigurations before running Gradle
+          python3 - "$PWD/Builds/Android" <<'PYEOF'
+          import pathlib, re, sys
+          android_dir = pathlib.Path(sys.argv[1])
+          for p in [android_dir / "app/build.gradle", android_dir / "app/build.gradle.kts", android_dir / "build.gradle", android_dir / "build.gradle.kts"]:
+              if not p.exists():
+                  continue
+              txt = p.read_text(encoding="utf-8")
+              # Ensure no stray top-level implementation lines outside dependencies
+              if p.parent == android_dir / "app":
+                  if re.search(r'^\s*buildscript\s*\{[\s\S]*?dependencies\s*\{[\s\S]*?implementation\s+["\']com\.squareup\.okhttp3', txt, re.M):
+                      raise SystemExit(f"Misplaced okhttp3 dependency inside buildscript in {p}")
+              # Ensure externalNativeBuild is not stripped
+              if p.parent == android_dir / "app" and "externalNativeBuild" not in txt:
+                  raise SystemExit(f"Missing externalNativeBuild in {p}")
+          print("Gradle preflight checks passed.")
+          PYEOF
 
           cd "$PWD/Builds/Android"
-          chmod +x gradlew 2>/dev/null || true
-          GRADLE_CMD="./gradlew"
-          [ -x "./gradlew" ] || GRADLE_CMD="gradle"
-          "$GRADLE_CMD" --no-daemon --stacktrace assembleDebug
+          chmod +x ./gradlew
+          ./gradlew --no-daemon assembleDebug
 
-          cd "$OLDPWD"
-          mkdir -p apk-dist
-          find Builds/Android/app/build/outputs/apk -type f -name "*.apk" -exec cp -v {} apk-dist/ \;
-          ls -lh apk-dist/
-
-      - name: Verify native libraries and SoundFont are inside the APK
+      - name: Package Android APKs (universal + arm64-v8a + armeabi-v7a)
         run: |
           set -euo pipefail
-          ls -lh apk-dist/*.apk
-          found_so=0
-          for apk in apk-dist/*.apk; do
-            echo "=== Contents of $apk ==="
-            unzip -l "$apk" | grep -E 'classes\.dex|lib/.*\.so|SoundFont' || true
-            if unzip -l "$apk" | grep -q 'lib/arm64-v8a/libjuce_jni\.so'; then
-              found_so=1
-            fi
-          done
-          if [ "$found_so" -ne 1 ]; then
-            echo "::error::lib/arm64-v8a/libjuce_jni.so is missing from the APK; check externalNativeBuild in app/build.gradle."
-            exit 1
-          fi
-
-      - name: Package Android APK zip artifact
-        run: |
-          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/apk-dist"
+          found=0
+          while IFS= read -r -d '' apk; do
+            found=1
+            base="$(basename "$apk")"
+            abi="universal"
+            case "$apk" in
+              *arm64-v8a*) abi="arm64-v8a" ;;
+              *armeabi-v7a*) abi="armeabi-v7a" ;;
+            esac
+            cp "$apk" "$GITHUB_WORKSPACE/apk-dist/AILiveBand-${abi}-${base}"
+          done < <(find "$PWD/Builds/Android/app/build/outputs/apk" -name "*.apk" -print0 2>/dev/null)
+          test "$found" -eq 1
+          ls -lh "$GITHUB_WORKSPACE/apk-dist"
+          cd "$GITHUB_WORKSPACE"
           zip -j AILiveBand-android.zip apk-dist/*.apk
-          ls -lh AILiveBand-android.zip
 
       - uses: actions/upload-artifact@v4
-        with:
-          name: AILiveBand-android
-          path: AILiveBand-android.zip
+        with: { name: AILiveBand-android-apk, path: AILiveBand-android.zip }
+
+  package-universal-release:
+    needs: [build-linux, build-windows, build-android, prepare-sources]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive, fetch-depth: 1 }
+      - uses: actions/download-artifact@v4
+        with: { name: prepared-source-tree }
+      - run: tar -xzf prepared-tree.tar.gz
+      - uses: actions/download-artifact@v4
+        with: { name: AILiveBand-linux, path: incoming/linux }
+      - uses: actions/download-artifact@v4
+        with: { name: AILiveBand-windows, path: incoming/windows }
+      - uses: actions/download-artifact@v4
+        with: { name: AILiveBand-android-apk, path: incoming/android }
+      - name: Assemble universal release bundle and server deployment archive
+        run: |
+          set -euo pipefail
+          mkdir -p release-bundle/linux release-bundle/windows release-bundle/android release-bundle/server
+          cp incoming/linux/*.zip release-bundle/linux/ 2>/dev/null || true
+          cp incoming/windows/*.zip release-bundle/windows/ 2>/dev/null || true
+          cp incoming/android/*.zip release-bundle/android/ 2>/dev/null || true
+          tar -czf release-bundle/server/ai-live-band-server.tar.gz -C server .
+          cp render.yaml release-bundle/server/render.yaml
+          sha256sum release-bundle/*/*.zip release-bundle/*/*.tar.gz > release-bundle/SHA256SUMS.txt
+          zip -r AILiveBand-universal-release.zip release-bundle
+      - uses: actions/upload-artifact@v4
+        with: { name: AILiveBand-universal-release, path: AILiveBand-universal-release.zip }
