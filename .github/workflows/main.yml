@@ -3007,14 +3007,19 @@ jobs:
                   bs_body = bs_body[:d_b + 1] + d_body + bs_body[d_e:]
                   txt = txt[:bs_brace + 1] + bs_body + txt[bs_end:]
 
-          # 2. Normalize SDK / NDK / externalNativeBuild
+          # 2. Normalize SDK / NDK / externalNativeBuild (brace-aware)
           txt = re.sub(r'\bcompileSdkVersion\s+\d+', 'compileSdk 34', txt)
           txt = re.sub(r'\bcompileSdk\s+\d+', 'compileSdk 34', txt)
           txt = re.sub(r'\btargetSdkVersion\s+\d+', 'targetSdk 34', txt)
           txt = re.sub(r'\bminSdkVersion\s+\d+', 'minSdk 29', txt)
           txt = re.sub(r'\bndkVersion\s+["\'][^"\']+["\']', 'ndkVersion "27.3.13750724"', txt)
           txt = re.sub(r'abiFilters[^\n]*\n', '', txt)
-          txt = re.sub(r'externalNativeBuild\s*\{[\s\S]*?\n\s*\}', '', txt)
+          while True:
+              enb = find_block(txt, r'^\s*externalNativeBuild\s*\{')
+              if not enb:
+                  break
+              s, _, e = enb
+              txt = txt[:s] + txt[e + 1:]
 
           if not is_kts:
               if "apply plugin: 'kotlin-android'" not in txt:
@@ -3062,7 +3067,12 @@ jobs:
           if dc:
               dc_s, dc_b, dc_e = dc
               dc_body = txt[dc_b + 1:dc_e]
-              dc_body = re.sub(r'^\s*ndk\s*\{[\s\S]*?\n\s*\}\s*$', '', dc_body, flags=re.MULTILINE)
+              while True:
+                  ndk_blk = find_block(dc_body, r'^\s*ndk\s*\{')
+                  if not ndk_blk:
+                      break
+                  ns, _, ne = ndk_blk
+                  dc_body = dc_body[:ns] + dc_body[ne + 1:]
               if "AFRINODE_SERVER_URL" not in dc_body:
                   dc_body = "\n        " + cfg_lines + "\n" + dc_body.lstrip("\r\n")
               ndk_block = (
@@ -3109,7 +3119,7 @@ jobs:
                   a_body = "\n" + "\n".join(additions) + "\n" + a_body.lstrip("\r\n")
                   txt = txt[:a_b + 1] + a_body + txt[a_e:]
 
-          # 6. Add OkHttp + Kotlin stdlib to the *app* dependencies block (after android { })
+          # 6. Add OkHttp + Kotlin stdlib to the *app* dependencies block (after recomputed android { })
           extra_deps = (
               '    implementation("com.squareup.okhttp3:okhttp:4.12.0")\n'
               f'    implementation("org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}")\n'
@@ -3118,7 +3128,8 @@ jobs:
               f'    implementation "org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}"\n'
           )
 
-          search_from = android_blk[2] + 1 if android_blk else 0
+          android_blk_after = find_block(txt, r'^\s*android\s*\{')
+          search_from = android_blk_after[2] + 1 if android_blk_after else 0
           app_deps = find_block(txt, r'^\s*dependencies\s*\{', search_from)
           if app_deps:
               d_s, d_b, d_e = app_deps
@@ -3132,7 +3143,7 @@ jobs:
           if not is_kts and "repositories {" not in txt:
               txt = "allprojects { repositories { google(); mavenCentral() } }\n" + txt
 
-          # 7. Final brace sanity guard before Gradle runs
+          # 7. Final brace sanity guard with surrounding context before Gradle runs
           depth = 0
           for i, ch in enumerate(txt):
               if ch == "{":
@@ -3140,9 +3151,10 @@ jobs:
               elif ch == "}":
                   depth -= 1
                   if depth < 0:
-                      raise SystemExit(f"Unbalanced '}}' at char {i} in {gradle_file}")
+                      ctx = txt[max(0, i - 160):min(len(txt), i + 160)]
+                      raise SystemExit(f"Unbalanced '}}' at char {i} in {gradle_file}:\n{ctx}")
           if depth != 0:
-              raise SystemExit(f"Unclosed '{{' (final depth={depth}) in {gradle_file}")
+              raise SystemExit(f"Unclosed '{{' (final depth={depth}) in {gradle_file}:\n{txt[-320:]}")
 
           gradle_file.write_text(txt, encoding="utf-8")
           PYEOF
