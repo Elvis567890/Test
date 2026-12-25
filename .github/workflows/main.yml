@@ -52,6 +52,9 @@ env:
   AFRINODE_LOW_RAM_SF2: "false"
   MIDI_CACHE_TTL_SEC: "45"
   MIDI_BUCKET_BPM: "2.0"
+  AFRINODE_SIDECAR_TIMEOUT_SEC: "5.0"
+  AFRINODE_DB_PATH: /tmp/afrinode_sessions.db
+  PYTHON_VERSION: 3.11.9
 
 jobs:
   check-render-backend:
@@ -2821,7 +2824,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v48-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v49-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3009,8 +3012,20 @@ jobs:
 
           props = pathlib.Path(props_path)
           p_txt = props.read_text(encoding="utf-8") if props.exists() else ""
-          for kv in ("android.useAndroidX=true", "android.enableJetifier=true"):
-              if kv not in p_txt:
+          required_props = [
+              "android.useAndroidX=true",
+              "android.enableJetifier=true",
+              "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8",
+              "org.gradle.daemon=false",
+              "org.gradle.parallel=false",
+              "kotlin.daemon.jvmargs=-Xmx2g",
+              "android.enableDexingArtifactTransform.desugaring=false",
+          ]
+          for kv in required_props:
+              key = kv.split("=", 1)[0]
+              if re.search(rf"^{re.escape(key)}=", p_txt, flags=re.MULTILINE):
+                  p_txt = re.sub(rf"^{re.escape(key)}=.*$", kv, p_txt, flags=re.MULTILINE)
+              else:
                   p_txt += ("\n" if p_txt and not p_txt.endswith("\n") else "") + kv + "\n"
           props.write_text(p_txt, encoding="utf-8")
 
@@ -3158,7 +3173,7 @@ jobs:
               dc_body = dc_body.rstrip() + ndk_block
               txt = txt[:dc_b + 1] + dc_body + txt[dc_e:]
 
-          # 5. Ensure android { ... } blocks live inside android { } with matching ndkVersion
+          # 5. Ensure android { ... } blocks live inside android { } with matching ndkVersion and lean release debug symbols
           android_blk = find_block(txt, r'^\s*android\s*\{')
           if android_blk:
               a_s, a_b, a_e = android_blk
@@ -3191,6 +3206,16 @@ jobs:
                       "    buildFeatures {\n        buildConfig = true\n    }"
                       if is_kts else
                       "    buildFeatures {\n        buildConfig true\n    }"
+                  )
+              if "debugSymbolLevel" not in a_body:
+                  additions.append(
+                      "    buildTypes {\n"
+                      "        release {\n"
+                      "            ndk {\n"
+                      '                debugSymbolLevel "NONE"\n'
+                      "            }\n"
+                      "        }\n"
+                      "    }"
                   )
               a_body = "\n" + "\n".join(additions) + "\n" + a_body.lstrip("\r\n")
               txt = txt[:a_b + 1] + a_body + txt[a_e:]
@@ -3240,12 +3265,13 @@ jobs:
           PYEOF
           fi
 
-          # 8. Build debug and release APKs with Gradle
+          # 8. Build debug and release APKs separately with bounded workers and heap
           cd "$PWD/Builds/Android"
           chmod +x gradlew || true
           GRADLE_CMD="./gradlew"
           [ -x "./gradlew" ] || GRADLE_CMD="gradle"
-          "$GRADLE_CMD" --no-daemon assembleDebug assembleRelease
+          "$GRADLE_CMD" --no-daemon --max-workers=2 assembleDebug
+          "$GRADLE_CMD" --no-daemon --max-workers=2 assembleRelease --rerun-tasks
 
           # 9. Package APKs into apk-dist and AILiveBand-android.zip
           mkdir -p "$GITHUB_WORKSPACE/apk-dist"
@@ -3254,7 +3280,8 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           zip -rj AILiveBand-android.zip apk-dist/*.apk
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload Android APK archive
+        uses: actions/upload-artifact@v4
         with:
           name: AILiveBand-android
           path: AILiveBand-android.zip
