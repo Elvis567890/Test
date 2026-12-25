@@ -2815,7 +2815,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v43-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
+          key: android-cache-v44-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2970,7 +2970,8 @@ jobs:
               if "apply plugin: 'kotlin-android'" not in txt:
                   txt = "apply plugin: 'kotlin-android'\n" + txt
               if "buildscript {" in txt:
-                  txt = re.sub(r'(dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
+                  if "kotlin-gradle-plugin" not in txt:
+                      txt = re.sub(r'(dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
               else:
                   txt = (
                       "buildscript {\n"
@@ -2998,26 +2999,46 @@ jobs:
               f'buildConfigField("boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}")' if is_kts else f'buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}"',
           ]) + "\n"
 
-          if "defaultConfig {" in txt:
-              idx = txt.index("defaultConfig {")
-              brace = txt.index("{", idx)
+          m_dc = re.search(r'\bdefaultConfig\s*\{', txt)
+          if m_dc:
+              brace = txt.find("{", m_dc.start())
               depth = 0
-              end = brace
+              end = -1
+              in_str = None
+              escape = False
               for i in range(brace, len(txt)):
-                  if txt[i] == "{":
+                  ch = txt[i]
+                  if escape:
+                      escape = False
+                      continue
+                  if ch == "\\":
+                      escape = True
+                      continue
+                  if in_str:
+                      if ch == in_str:
+                          in_str = None
+                      continue
+                  if ch in ('"', "'"):
+                      in_str = ch
+                  elif ch == "{":
                       depth += 1
-                  elif txt[i] == "}":
+                  elif ch == "}":
                       depth -= 1
                       if depth == 0:
                           end = i
                           break
-              dc_body = txt[brace + 1:end]
-              dc_body = re.sub(r'abiFilters[^\n]*\n', '', dc_body)
-              if "AFRINODE_SERVER_URL" not in dc_body:
-                  dc_body = "\n        " + cfg_lines + dc_body
-              if "ndk {" not in dc_body and "abiFilters" not in dc_body:
-                  dc_body += '\n        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }\n' if is_kts else '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
-              txt = txt[:brace + 1] + dc_body + txt[end:]
+              if end != -1:
+                  dc_body = txt[brace + 1:end]
+                  dc_body = re.sub(r'^\s*ndk\s*\{[\s\S]*?\n\s*\}\s*$', '', dc_body, flags=re.MULTILINE)
+                  if "AFRINODE_SERVER_URL" not in dc_body:
+                      dc_body = "\n        " + cfg_lines + dc_body.lstrip("\r\n")
+                  ndk_block = (
+                      '\n        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }\n'
+                      if is_kts else
+                      '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
+                  )
+                  dc_body = dc_body.rstrip() + ndk_block
+                  txt = txt[:brace + 1] + dc_body + "\n    " + txt[end:]
 
           extra_deps = (
               '    implementation("com.squareup.okhttp3:okhttp:4.12.0")\n'
@@ -3027,7 +3048,8 @@ jobs:
               f'    implementation "org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}"\n'
           )
           if "dependencies {" in txt:
-              txt = re.sub(r'(dependencies\s*\{)', r'\1\n' + extra_deps, txt, count=1)
+              if "okhttp:4.12.0" not in txt:
+                  txt = re.sub(r'(dependencies\s*\{)', r'\1\n' + extra_deps, txt, count=1)
           else:
               txt += "\ndependencies {\n" + extra_deps + "}\n"
           if not is_kts and "repositories {" not in txt:
@@ -3035,17 +3057,9 @@ jobs:
           gradle_file.write_text(txt, encoding="utf-8")
           PYEOF
 
-          cd "$PWD/Builds/Android"
-          chmod +x ./gradlew || true
-          gradle assembleDebug --no-daemon --stacktrace
-
-      - name: Patch Android CMakeLists.txt for OkHttpWsBridge
-        env:
-          CMAKE_ANDROID: Builds/Android/app/CMakeLists.txt
-        run: |
-          set -euo pipefail
+          CMAKE_ANDROID="$PWD/Builds/Android/app/CMakeLists.txt"
           if [ -f "$CMAKE_ANDROID" ] && ! grep -q "AndroidWsBridge.cpp" "$CMAKE_ANDROID"; then
-            python3 -c '
+            python3 - "$CMAKE_ANDROID" <<'PYEOF'
           import pathlib, sys
           p = pathlib.Path(sys.argv[1])
           txt = p.read_text(encoding="utf-8")
@@ -3062,8 +3076,15 @@ jobs:
               "target_link_libraries(juce_jni PRIVATE log)\n"
           )
           p.write_text(txt + add_lines, encoding="utf-8")
-          ' "$CMAKE_ANDROID"
+          PYEOF
           fi
+
+          echo "--- Builds/Android/app/build.gradle (lines 1-90) ---"
+          nl -ba "$GRADLE_FILE" | sed -n '1,90p'
+
+          cd "$PWD/Builds/Android"
+          chmod +x ./gradlew || true
+          gradle assembleDebug --no-daemon --stacktrace
 
       - name: Package Android APKs
         run: |
