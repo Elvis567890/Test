@@ -3610,7 +3610,7 @@ jobs:
           engine_mode = sys.argv[7].replace("\\", "\\\\").replace('"', '\\"')
           byo_url = sys.argv[8].replace("\\", "\\\\").replace('"', '\\"')
           text = gradle_path.read_text(encoding="utf-8")
-          text = re.sub(r'buildscript\s*\{.*?\n\}\s*', '', text, count=1, flags=DOTALL)
+          text = re.sub(r'buildscript\s*\{.*?\n\}\s*', '', text, count=1, flags=re.DOTALL)
           text = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 34', text)
           text = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', text)
           text = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 26', text)
