@@ -37,6 +37,11 @@ on:
         required: false
         default: ""
         type: string
+      low_ram_sf2:
+        description: "Use single SF2 synth instance to reduce RAM on entry-level devices (true/false)"
+        required: false
+        default: "false"
+        type: string
 
 env:
   PROJECT_NAME: AILiveBand
@@ -48,6 +53,7 @@ env:
   AFRINODE_SEND_RAW_AUDIO: "true"
   AFRINODE_ENGINE_MODE: local_fallback
   AFRINODE_BYO_MRT3_URL: ""
+  AFRINODE_LOW_RAM_SF2: "false"
   MIDI_CACHE_TTL_SEC: "45"
   MIDI_BUCKET_BPM: "2.0"
 
@@ -99,7 +105,7 @@ jobs:
           path: .cache/sf2
           key: sf2-cache-v2
 
-      - name: Resolve build-time endpoint, RAW1, and engine adapter defaults
+      - name: Resolve build-time endpoint, RAW1, SF2 RAM, and engine adapter defaults
         run: |
           set -euo pipefail
           URL="${{ inputs.server_url }}"
@@ -108,6 +114,7 @@ jobs:
           RAW_AUDIO="${{ inputs.send_raw_audio }}"
           MODE="${{ inputs.engine_mode }}"
           BYO_URL="${{ inputs.byo_mrt3_url }}"
+          LOW_RAM="${{ inputs.low_ram_sf2 }}"
           [ -n "$URL" ] && echo "AFRINODE_SERVER_URL=$URL" >> "$GITHUB_ENV"
           [ -n "$MIDI_URL" ] && echo "AFRINODE_MIDI_PLAN_URL=$MIDI_URL" >> "$GITHUB_ENV"
           [ -n "$TOK" ] && echo "AFRINODE_ACCESS_TOKEN=$TOK" >> "$GITHUB_ENV"
@@ -115,6 +122,12 @@ jobs:
             case "${RAW_AUDIO,,}" in
               false|0|no|off) echo "AFRINODE_SEND_RAW_AUDIO=false" >> "$GITHUB_ENV" ;;
               *) echo "AFRINODE_SEND_RAW_AUDIO=true" >> "$GITHUB_ENV" ;;
+            esac
+          fi
+          if [ -n "$LOW_RAM" ]; then
+            case "${LOW_RAM,,}" in
+              true|1|yes|on) echo "AFRINODE_LOW_RAM_SF2=true" >> "$GITHUB_ENV" ;;
+              *) echo "AFRINODE_LOW_RAM_SF2=false" >> "$GITHUB_ENV" ;;
             esac
           fi
           [ -n "$MODE" ] && echo "AFRINODE_ENGINE_MODE=$MODE" >> "$GITHUB_ENV"
@@ -2630,6 +2643,8 @@ jobs:
                 <FILE id="f28" name="MidiPlanClient.cpp" compile="1" resource="0" file="Source/MidiPlanClient.cpp"/>
                 <FILE id="f29" name="BandFrameTempoHelper.h" compile="0" resource="0" file="Source/BandFrameTempoHelper.h"/>
                 <FILE id="f30" name="BandFrameParseSnippet.h" compile="0" resource="0" file="Source/BandFrameParseSnippet.h"/>
+                <FILE id="f31" name="AndroidWsBridge.cpp" compile="1" resource="0" file="android_bridge/cpp/AndroidWsBridge.cpp"/>
+                <FILE id="f32" name="AndroidWsBridge.h" compile="0" resource="0" file="android_bridge/cpp/AndroidWsBridge.h"/>
               </GROUP>
               <GROUP id="g2" name="BinaryData">
                 <FILE id="f25" name="SoundFont.sf2" compile="0" resource="1" file="assets/SoundFont.sf2"/>
@@ -2768,7 +2783,9 @@ jobs:
       - run: tar -xzf prepared-tree.tar.gz
       - run: |
           set -euo pipefail
-          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          LOW_RAM_FLAG="OFF"
+          [ "${AFRINODE_LOW_RAM_SF2}" = "true" ] && LOW_RAM_FLAG="ON"
+          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DAFRINODE_LOW_RAM_SF2="${LOW_RAM_FLAG}"
           cmake --build build-linux --config Release -j"$(nproc)"
           mkdir -p dist/linux
           cp -r build-linux/AILiveBand_artefacts/Release/* dist/linux/
@@ -2790,7 +2807,8 @@ jobs:
       - shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DIXWEBSOCKET_USE_TLS=OFF -DUSE_MBEDTLS=OFF
+          $lowRam = if ($env:AFRINODE_LOW_RAM_SF2 -eq "true") { "ON" } else { "OFF" }
+          cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DIXWEBSOCKET_USE_TLS=OFF -DUSE_MBEDTLS=OFF -DAFRINODE_LOW_RAM_SF2=$lowRam
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
           $artDir = "build-win/AILiveBand_artefacts/Release"
           if (-not (Test-Path $artDir)) { throw "Release artefacts directory not found: $artDir" }
@@ -2816,7 +2834,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v46-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
+          key: android-cache-v47-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2941,10 +2959,10 @@ jobs:
             GRADLE_FILE="$PWD/Builds/Android/app/build.gradle.kts"
           fi
 
-          python3 - "$GRADLE_FILE" "$PWD/Builds/Android/gradle.properties" "${KOTLIN_VERSION}" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_SEND_RAW_AUDIO}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" <<'PYEOF'
+          python3 - "$GRADLE_FILE" "$PWD/Builds/Android/gradle.properties" "${KOTLIN_VERSION}" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_SEND_RAW_AUDIO}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" "${AFRINODE_LOW_RAM_SF2}" <<'PYEOF'
           import pathlib, re, sys
 
-          gradle_path, props_path, kotlin_ver, ws_url, midi_url, tok, raw_audio, engine_mode, byo_url = sys.argv[1:10]
+          gradle_path, props_path, kotlin_ver, ws_url, midi_url, tok, raw_audio, engine_mode, byo_url, low_ram_sf2 = sys.argv[1:11]
 
           def esc(s: str) -> str:
               return s.replace("\\", "\\\\").replace('"', '\\"')
@@ -3008,19 +3026,13 @@ jobs:
                   bs_body = bs_body[:d_b + 1] + d_body + bs_body[d_e:]
                   txt = txt[:bs_brace + 1] + bs_body + txt[bs_end:]
 
-          # 2. Normalize SDK / NDK / externalNativeBuild (brace-aware)
+          # 2. Normalize SDK / NDK while PRESERVING externalNativeBuild so libjuce_jni.so compiles
           txt = re.sub(r'\bcompileSdkVersion\s+\d+', 'compileSdk 34', txt)
           txt = re.sub(r'\bcompileSdk\s+\d+', 'compileSdk 34', txt)
           txt = re.sub(r'\btargetSdkVersion\s+\d+', 'targetSdk 34', txt)
           txt = re.sub(r'\bminSdkVersion\s+\d+', 'minSdk 29', txt)
           txt = re.sub(r'\bndkVersion\s+["\'][^"\']+["\']', 'ndkVersion "27.3.13750724"', txt)
           txt = re.sub(r'abiFilters[^\n]*\n', '', txt)
-          while True:
-              enb = find_block(txt, r'^\s*externalNativeBuild\s*\{')
-              if not enb:
-                  break
-              s, _, e = enb
-              txt = txt[:s] + txt[e + 1:]
 
           if not is_kts:
               if "apply plugin: 'kotlin-android'" not in txt:
@@ -3053,8 +3065,9 @@ jobs:
                   cleaned.append(line)
               txt = txt[:pf_b + 1] + "\n" + "\n".join(cleaned) + "\n    " + txt[pf_e:]
 
-          # 4. Patch defaultConfig with buildConfigFields + ndk abiFilters
+          # 4. Patch defaultConfig with buildConfigFields + CMake args + ndk abiFilters
           raw_bool = "false" if raw_audio.strip().lower() in ("false", "0", "no", "off") else "true"
+          low_ram_bool = "true" if low_ram_sf2.strip().lower() in ("true", "1", "yes", "on") else "false"
           cfg_lines = "\n        ".join([
               f'buildConfigField("String", "AFRINODE_SERVER_URL", "\\"{esc(ws_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_SERVER_URL", "\\"{esc(ws_url)}\\""',
               f'buildConfigField("String", "AFRINODE_MIDI_PLAN_URL", "\\"{esc(midi_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "\\"{esc(midi_url)}\\""',
@@ -3062,6 +3075,7 @@ jobs:
               f'buildConfigField("String", "AFRINODE_ENGINE_MODE", "\\"{esc(engine_mode)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_ENGINE_MODE", "\\"{esc(engine_mode)}\\""',
               f'buildConfigField("String", "AFRINODE_BYO_MRT3_URL", "\\"{esc(byo_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "\\"{esc(byo_url)}\\""',
               f'buildConfigField("boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}")' if is_kts else f'buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}"',
+              f'buildConfigField("boolean", "AFRINODE_LOW_RAM_SF2", "{low_ram_bool}")' if is_kts else f'buildConfigField "boolean", "AFRINODE_LOW_RAM_SF2", "{low_ram_bool}"',
           ])
 
           dc = find_block(txt, r'^\s*defaultConfig\s*\{')
@@ -3076,12 +3090,31 @@ jobs:
                   dc_body = dc_body[:ns] + dc_body[ne + 1:]
               if "AFRINODE_SERVER_URL" not in dc_body:
                   dc_body = "\n        " + cfg_lines + "\n" + dc_body.lstrip("\r\n")
-              ndk_block = (
-                  '\n        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }\n'
-                  if is_kts else
-                  '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
+              cmake_cpp_flags = (
+                  f'-DAFRINODE_DEFAULT_SERVER_URL="{esc(ws_url)}" '
+                  f'-DAFRINODE_DEFAULT_MIDI_PLAN_URL="{esc(midi_url)}" '
+                  f'-DAFRINODE_BUILD_TOKEN="{esc(tok)}" '
+                  f'-DAFRINODE_DEFAULT_ENGINE_MODE="{esc(engine_mode)}" '
+                  f'-DAFRINODE_DEFAULT_BYO_MRT3_URL="{esc(byo_url)}" '
+                  f'-DAFRINODE_SEND_RAW_AUDIO_DEFAULT={"0" if raw_bool == "false" else "1"}'
               )
-              dc_body = dc_body.rstrip() + ndk_block
+              if low_ram_bool == "true":
+                  cmake_cpp_flags += ' -DAFRINODE_LOW_RAM_SF2=1'
+              if "externalNativeBuild" not in dc_body:
+                  dc_body += (
+                      '\n        externalNativeBuild {\n'
+                      '            cmake {\n'
+                      f'                cppFlags "{cmake_cpp_flags}"\n'
+                      '                arguments "-DANDROID_STL=c++_shared"\n'
+                      '            }\n'
+                      '        }\n'
+                  )
+              ndk_block = (
+                  '        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }\n'
+                  if is_kts else
+                  '        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
+              )
+              dc_body = dc_body.rstrip() + "\n" + ndk_block
               txt = txt[:dc_b + 1] + dc_body + txt[dc_e:]
 
           # 5. Ensure android { ... } blocks live inside android { }
@@ -3141,72 +3174,55 @@ jobs:
           else:
               txt += "\ndependencies {\n" + extra_deps + "}\n"
 
-          if not is_kts and "repositories {" not in txt:
-              txt = "allprojects { repositories { google(); mavenCentral() } }\n" + txt
-
-          # 7. Final brace sanity guard with surrounding context before Gradle runs
-          depth = 0
-          for i, ch in enumerate(txt):
-              if ch == "{":
-                  depth += 1
-              elif ch == "}":
-                  depth -= 1
-                  if depth < 0:
-                      ctx = txt[max(0, i - 160):min(len(txt), i + 160)]
-                      raise SystemExit(f"Unbalanced '}}' at char {i} in {gradle_file}:\n{ctx}")
-          if depth != 0:
-              raise SystemExit(f"Unclosed '{{' (final depth={depth}) in {gradle_file}:\n{txt[-320:]}")
-
           gradle_file.write_text(txt, encoding="utf-8")
+          print("Patched", gradle_file)
           PYEOF
 
-          CMAKE_ANDROID="$PWD/Builds/Android/app/CMakeLists.txt"
-          if [ -f "$CMAKE_ANDROID" ] && ! grep -q "AndroidWsBridge.cpp" "$CMAKE_ANDROID"; then
-            python3 - "$CMAKE_ANDROID" <<'PYEOF'
-          import pathlib, sys
-          p = pathlib.Path(sys.argv[1])
-          txt = p.read_text(encoding="utf-8")
-          if "juce_jni" not in txt:
-              print("::warning::juce_jni not found in Builds/Android/app/CMakeLists.txt; dumping target lines:")
-              for line in txt.splitlines():
-                  if "add_library" in line or "target_" in line:
-                      print(line)
-              raise SystemExit("Expected juce_jni target in Builds/Android/app/CMakeLists.txt")
-          add_lines = (
-              "\n# Added by CI: OkHttpWsBridge JNI glue\n"
-              "target_sources(juce_jni PRIVATE src/main/cpp/ws_bridge/AndroidWsBridge.cpp)\n"
-              "target_include_directories(juce_jni PRIVATE src/main/cpp/ws_bridge)\n"
-              "target_link_libraries(juce_jni PRIVATE log)\n"
-          )
-          p.write_text(txt + add_lines, encoding="utf-8")
-          PYEOF
-          fi
-
-          # Ensure debug keystore exists for Projucer's juceSigning config
+          # Ensure Gradle has a debug keystore so signing never fails on fresh runners
           mkdir -p "$HOME/.android"
           if [ ! -f "$HOME/.android/debug.keystore" ]; then
-            keytool -genkeypair \
+            keytool -genkeypair -v \
               -keystore "$HOME/.android/debug.keystore" \
-              -storepass android \
-              -keypass android \
-              -alias androiddebugkey \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
           cd "$PWD/Builds/Android"
-          chmod +x ./gradlew || true
-          gradle assembleDebug --no-daemon --stacktrace
+          chmod +x gradlew 2>/dev/null || true
+          GRADLE_CMD="./gradlew"
+          [ -x "./gradlew" ] || GRADLE_CMD="gradle"
+          "$GRADLE_CMD" --no-daemon --stacktrace assembleDebug
 
-      - name: Package Android APKs
+          cd "$OLDPWD"
+          mkdir -p apk-dist
+          find Builds/Android/app/build/outputs/apk -type f -name "*.apk" -exec cp -v {} apk-dist/ \;
+          ls -lh apk-dist/
+
+      - name: Verify native libraries and SoundFont are inside the APK
         run: |
           set -euo pipefail
-          mkdir -p apk-dist
-          find Builds/Android -name "*.apk" -exec cp -v {} apk-dist/ \;
-          ls -lh apk-dist/
-          zip -rj AILiveBand-android.zip apk-dist/
+          ls -lh apk-dist/*.apk
+          found_so=0
+          for apk in apk-dist/*.apk; do
+            echo "=== Contents of $apk ==="
+            unzip -l "$apk" | grep -E 'classes\.dex|lib/.*\.so|SoundFont' || true
+            if unzip -l "$apk" | grep -q 'lib/arm64-v8a/libjuce_jni\.so'; then
+              found_so=1
+            fi
+          done
+          if [ "$found_so" -ne 1 ]; then
+            echo "::error::lib/arm64-v8a/libjuce_jni.so is missing from the APK; check externalNativeBuild in app/build.gradle."
+            exit 1
+          fi
+
+      - name: Package Android APK zip artifact
+        run: |
+          set -euo pipefail
+          zip -j AILiveBand-android.zip apk-dist/*.apk
+          ls -lh AILiveBand-android.zip
 
       - uses: actions/upload-artifact@v4
-        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
+        with:
+          name: AILiveBand-android
+          path: AILiveBand-android.zip
