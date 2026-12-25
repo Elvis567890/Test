@@ -2815,7 +2815,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v42-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
+          key: android-cache-v43-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2875,7 +2875,7 @@ jobs:
           tree.write(jucer_path, encoding="utf-8", xml_declaration=True)
           PYEOF
 
-          rm -rf "$PWD/Builds/Android/app/build.gradle"
+          rm -rf "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/app/build.gradle.kts"
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
 
           cat > "$PWD/Builds/Android/local.properties" <<EOF
@@ -2935,7 +2935,12 @@ jobs:
           -dontwarn okio.**
           EOF
 
-          python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/gradle.properties" "${KOTLIN_VERSION}" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_SEND_RAW_AUDIO}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" <<'PYEOF'
+          GRADLE_FILE="$PWD/Builds/Android/app/build.gradle"
+          if [ ! -f "$GRADLE_FILE" ] && [ -f "$PWD/Builds/Android/app/build.gradle.kts" ]; then
+            GRADLE_FILE="$PWD/Builds/Android/app/build.gradle.kts"
+          fi
+
+          python3 - "$GRADLE_FILE" "$PWD/Builds/Android/gradle.properties" "${KOTLIN_VERSION}" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_SEND_RAW_AUDIO}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" <<'PYEOF'
           import pathlib, re, sys
           gradle_path, props_path, kotlin_ver, ws_url, midi_url, tok, raw_audio, engine_mode, byo_url = sys.argv[1:10]
           def esc(s: str) -> str:
@@ -2948,7 +2953,12 @@ jobs:
                   p_txt += ("\n" if p_txt and not p_txt.endswith("\n") else "") + kv + "\n"
           props.write_text(p_txt, encoding="utf-8")
 
-          txt = pathlib.Path(gradle_path).read_text(encoding="utf-8")
+          gradle_file = pathlib.Path(gradle_path)
+          if not gradle_file.exists():
+              raise SystemExit(f"Missing Gradle build file: {gradle_path}")
+          txt = gradle_file.read_text(encoding="utf-8")
+          is_kts = gradle_file.suffix == ".kts"
+
           txt = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 34', txt)
           txt = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', txt)
           txt = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 29', txt)
@@ -2956,17 +2966,18 @@ jobs:
           txt = re.sub(r'abiFilters[^\n]*\n', '', txt)
           txt = re.sub(r'externalNativeBuild\s*\{[\s\S]*?\n\s*\}', '', txt)
 
-          if "apply plugin: 'kotlin-android'" not in txt:
-              txt = "apply plugin: 'kotlin-android'\n" + txt
-          if "buildscript {" in txt:
-              txt = re.sub(r'(dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
-          else:
-              txt = (
-                  "buildscript {\n"
-                  "    repositories { google(); mavenCentral() }\n"
-                  f'    dependencies {{ classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}" }}\n'
-                  "}\n" + txt
-              )
+          if not is_kts:
+              if "apply plugin: 'kotlin-android'" not in txt:
+                  txt = "apply plugin: 'kotlin-android'\n" + txt
+              if "buildscript {" in txt:
+                  txt = re.sub(r'(dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
+              else:
+                  txt = (
+                      "buildscript {\n"
+                      "    repositories { google(); mavenCentral() }\n"
+                      f'    dependencies {{ classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}" }}\n'
+                      "}\n" + txt
+                  )
 
           if "packagingOptions" not in txt:
               txt = re.sub(r'(android\s*\{)', r'\1\n    packagingOptions {\n        jniLibs { useLegacyPackaging = true }\n        pickFirsts += ["META-INF/AL2.0", "META-INF/LGPL2.1"]\n    }', txt, count=1)
@@ -2975,16 +2986,16 @@ jobs:
           if "kotlinOptions" not in txt:
               txt = re.sub(r'(android\s*\{)', r'\1\n    kotlinOptions {\n        jvmTarget = "17"\n    }', txt, count=1)
           if "buildFeatures" not in txt:
-              txt = re.sub(r'(android\s*\{)', r'\1\n    buildFeatures {\n        buildConfig true\n    }', txt, count=1)
+              txt = re.sub(r'(android\s*\{)', r'\1\n    buildFeatures {\n        buildConfig = true\n    }' if is_kts else r'\1\n    buildFeatures {\n        buildConfig true\n    }', txt, count=1)
 
           raw_bool = "false" if raw_audio.strip().lower() in ("false", "0", "no", "off") else "true"
           cfg_lines = "\n        ".join([
-              f'buildConfigField "String", "AFRINODE_SERVER_URL", "\\"{esc(ws_url)}\\""',
-              f'buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "\\"{esc(midi_url)}\\""',
-              f'buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "\\"{esc(tok)}\\""',
-              f'buildConfigField "String", "AFRINODE_ENGINE_MODE", "\\"{esc(engine_mode)}\\""',
-              f'buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "\\"{esc(byo_url)}\\""',
-              f'buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}"',
+              f'buildConfigField("String", "AFRINODE_SERVER_URL", "\\"{esc(ws_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_SERVER_URL", "\\"{esc(ws_url)}\\""',
+              f'buildConfigField("String", "AFRINODE_MIDI_PLAN_URL", "\\"{esc(midi_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "\\"{esc(midi_url)}\\""',
+              f'buildConfigField("String", "AFRINODE_ACCESS_TOKEN", "\\"{esc(tok)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "\\"{esc(tok)}\\""',
+              f'buildConfigField("String", "AFRINODE_ENGINE_MODE", "\\"{esc(engine_mode)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_ENGINE_MODE", "\\"{esc(engine_mode)}\\""',
+              f'buildConfigField("String", "AFRINODE_BYO_MRT3_URL", "\\"{esc(byo_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "\\"{esc(byo_url)}\\""',
+              f'buildConfigField("boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}")' if is_kts else f'buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}"',
           ]) + "\n"
 
           if "defaultConfig {" in txt:
@@ -3004,11 +3015,14 @@ jobs:
               dc_body = re.sub(r'abiFilters[^\n]*\n', '', dc_body)
               if "AFRINODE_SERVER_URL" not in dc_body:
                   dc_body = "\n        " + cfg_lines + dc_body
-              if "ndk { abiFilters" not in dc_body:
-                  dc_body += '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
+              if "ndk {" not in dc_body and "abiFilters" not in dc_body:
+                  dc_body += '\n        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }\n' if is_kts else '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
               txt = txt[:brace + 1] + dc_body + txt[end:]
 
           extra_deps = (
+              '    implementation("com.squareup.okhttp3:okhttp:4.12.0")\n'
+              f'    implementation("org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}")\n'
+          ) if is_kts else (
               '    implementation "com.squareup.okhttp3:okhttp:4.12.0"\n'
               f'    implementation "org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}"\n'
           )
@@ -3016,31 +3030,31 @@ jobs:
               txt = re.sub(r'(dependencies\s*\{)', r'\1\n' + extra_deps, txt, count=1)
           else:
               txt += "\ndependencies {\n" + extra_deps + "}\n"
-          if "repositories {" not in txt:
+          if not is_kts and "repositories {" not in txt:
               txt = "allprojects { repositories { google(); mavenCentral() } }\n" + txt
-          pathlib.Path(gradle_path).write_text(txt, encoding="utf-8")
+          gradle_file.write_text(txt, encoding="utf-8")
           PYEOF
 
           CMAKE_ANDROID="$PWD/Builds/Android/app/CMakeLists.txt"
           if [ -f "$CMAKE_ANDROID" ] && ! grep -q "AndroidWsBridge.cpp" "$CMAKE_ANDROID"; then
             python3 - "$CMAKE_ANDROID" <<'PYEOF'
-            import pathlib, sys
-            p = pathlib.Path(sys.argv[1])
-            txt = p.read_text(encoding="utf-8")
-            add_lines = (
-                '\n# Added by CI: OkHttpWsBridge JNI glue\n'
-                'target_sources(juce_jni PRIVATE src/main/cpp/ws_bridge/AndroidWsBridge.cpp)\n'
-                'target_include_directories(juce_jni PRIVATE src/main/cpp/ws_bridge)\n'
-                'target_link_libraries(juce_jni PRIVATE log)\n'
-            )
-            if "juce_jni" not in txt:
-                print("::warning::juce_jni not found in Builds/Android/app/CMakeLists.txt; dumping target lines:")
-                for line in txt.splitlines():
-                    if "add_library" in line or "target_" in line:
-                        print(line)
-                raise SystemExit("Expected juce_jni target in Builds/Android/app/CMakeLists.txt")
-            p.write_text(txt + add_lines, encoding="utf-8")
-            PYEOF
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8")
+add_lines = (
+    '\n# Added by CI: OkHttpWsBridge JNI glue\n'
+    'target_sources(juce_jni PRIVATE src/main/cpp/ws_bridge/AndroidWsBridge.cpp)\n'
+    'target_include_directories(juce_jni PRIVATE src/main/cpp/ws_bridge)\n'
+    'target_link_libraries(juce_jni PRIVATE log)\n'
+)
+if "juce_jni" not in txt:
+    print("::warning::juce_jni not found in Builds/Android/app/CMakeLists.txt; dumping target lines:")
+    for line in txt.splitlines():
+        if "add_library" in line or "target_" in line:
+            print(line)
+    raise SystemExit("Expected juce_jni target in Builds/Android/app/CMakeLists.txt")
+p.write_text(txt + add_lines, encoding="utf-8")
+PYEOF
           fi
 
           cd "$PWD/Builds/Android"
