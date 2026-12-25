@@ -28,9 +28,9 @@ on:
         default: "true"
         type: string
       engine_mode:
-        description: "Default engine mode (local_fallback | byo_mrt3 | paid_relay)"
+        description: "Default engine mode (byo_mrt3 | local_fallback | paid_relay)"
         required: false
-        default: "local_fallback"
+        default: "byo_mrt3"
         type: string
       byo_mrt3_url:
         description: "Optional default BYO neural worker endpoint (leave blank if none)"
@@ -47,7 +47,7 @@ env:
   AFRINODE_MIDI_PLAN_URL: https://ai-live-d5us.onrender.com/plan
   AFRINODE_ACCESS_TOKEN: ai-live-band-2024
   AFRINODE_SEND_RAW_AUDIO: "true"
-  AFRINODE_ENGINE_MODE: local_fallback
+  AFRINODE_ENGINE_MODE: byo_mrt3
   AFRINODE_BYO_MRT3_URL: ""
   AFRINODE_LOW_RAM_SF2: "false"
   MIDI_CACHE_TTL_SEC: "45"
@@ -170,7 +170,7 @@ jobs:
                 - key: AFRINODE_ACCESS_TOKEN
                   value: ai-live-band-2024
                 - key: AFRINODE_ENGINE_MODE
-                  value: local_fallback
+                  value: byo_mrt3
                 - key: AFRINODE_BYO_MRT3_URL
                   value: ""
                 - key: MIDI_CACHE_TTL_SEC
@@ -462,6 +462,10 @@ jobs:
           APP_TOKEN = os.getenv("AFRINODE_ACCESS_TOKEN", "ai-live-band-2024")
           DEFAULT_BYO_MRT3_URL = os.getenv("AFRINODE_BYO_MRT3_URL", "").strip()
           DB_PATH = Path(os.getenv("AFRINODE_DB_PATH", "/tmp/afrinode_sessions.db"))
+          MAX_CONCURRENT_SESSIONS = 2
+          PCM_RING_MAX_SECONDS = 5.0
+          MAX_PREFETCH_CACHE = 8
+          PREFETCH_TTL_SEC = 60.0
           GROOVE_LOCK_SEC = 2.5
           TEMPO_RECONSTRUCT_BPM = 7.0
           VOICE_HOLD_SEC = 1.8
@@ -489,6 +493,15 @@ jobs:
               step = max(MIDI_BUCKET_BPM, 0.1)
               return (int(round(float(tempo_bpm) / step)), int(bars), int(seed))
 
+          def _prune_sidecar_plans_locked(now: float) -> None:
+              expired = [k for k, (ts, _) in _SIDECAR_PLANS.items() if (now - ts) > PREFETCH_TTL_SEC]
+              for k in expired:
+                  _SIDECAR_PLANS.pop(k, None)
+              if len(_SIDECAR_PLANS) > MAX_PREFETCH_CACHE:
+                  ordered = sorted(_SIDECAR_PLANS.items(), key=lambda kv: kv[1][0])
+                  for k, _ in ordered[:-MAX_PREFETCH_CACHE]:
+                      _SIDECAR_PLANS.pop(k, None)
+
           def _background_zerogpu_refresh(tempo_bpm: float, bars: int, seed: int) -> None:
               key = _midi_bucket_key(tempo_bpm, bars, seed)
               try:
@@ -496,8 +509,10 @@ jobs:
                       return
                   plan = _hf_get_cached_midi_plan(tempo_bpm=tempo_bpm, bars=bars, seed=seed, ttl_sec=MIDI_CACHE_TTL_SEC, bucket_bpm=MIDI_BUCKET_BPM)
                   if isinstance(plan, dict) and plan.get("source_model") != "local_fallback":
+                      now = time.monotonic()
                       with _SIDECAR_LOCK:
-                          _SIDECAR_PLANS[key] = (time.monotonic(), dict(plan))
+                          _SIDECAR_PLANS[key] = (now, dict(plan))
+                          _prune_sidecar_plans_locked(now)
               except Exception as exc:
                   logger.warning("zerogpu background refresh failed: %s", exc)
               finally:
@@ -508,8 +523,9 @@ jobs:
               key = _midi_bucket_key(tempo_bpm, bars, seed)
               now = time.monotonic()
               with _SIDECAR_LOCK:
+                  _prune_sidecar_plans_locked(now)
                   exact = _SIDECAR_PLANS.get(key)
-                  cache_hit = exact is not None and (now - exact[0]) <= MIDI_CACHE_TTL_SEC
+                  cache_hit = exact is not None and (now - exact[0]) <= PREFETCH_TTL_SEC
                   plan_entry = exact[1] if exact is not None else None
                   if plan_entry is None:
                       best_ts = -1.0
@@ -523,7 +539,8 @@ jobs:
               if spawn:
                   threading.Thread(target=_background_zerogpu_refresh, args=(tempo_bpm, bars, seed), daemon=True).start()
               if plan_entry is not None:
-                  return {"type": "plan", "plan_source": "zerogpu", "source": "zerogpu", "cache_hit": cache_hit, "retry_next_bar": False, "tempo_bpm": float(tempo_bpm), "bars": int(bars), "seed": int(seed), "events": plan_entry.get("events", []), "mixer": plan_entry.get("mixer", {}), "vocal": vocal_meta or {}}
+                  src = str(plan_entry.get("source") or plan_entry.get("plan_source") or "railway")
+                  return {"type": "plan", "plan_source": src, "source": src, "cache_hit": cache_hit, "retry_next_bar": False, "tempo_bpm": float(tempo_bpm), "bars": int(bars), "seed": int(seed), "events": plan_entry.get("events", []), "mixer": plan_entry.get("mixer", {}), "vocal": vocal_meta or {}}
               if _hf_build_sidecar_frame is not None:
                   try:
                       frame = _hf_build_sidecar_frame(tempo_bpm=tempo_bpm, bars=bars, seed=seed, vocal_meta=vocal_meta or {}, ttl_sec=MIDI_CACHE_TTL_SEC, bucket_bpm=MIDI_BUCKET_BPM)
@@ -562,7 +579,7 @@ jobs:
               return out
 
           class LiveVocalBuffer:
-              def __init__(self, sample_rate: int = 16000, max_seconds: float = 3.0) -> None:
+              def __init__(self, sample_rate: int = 16000, max_seconds: float = PCM_RING_MAX_SECONDS) -> None:
                   self.sample_rate = sample_rate
                   self.max_samples = max(1, int(sample_rate * max_seconds))
                   self.samples: deque[float] = deque(maxlen=self.max_samples)
@@ -570,7 +587,7 @@ jobs:
                   src_sr = int(sr) if (sr and sr > 0) else self.sample_rate
                   target_sr = 16000
                   self.sample_rate = target_sr
-                  self.max_samples = max(1, int(target_sr * 3.0))
+                  self.max_samples = max(1, int(target_sr * PCM_RING_MAX_SECONDS))
                   if self.samples.maxlen != self.max_samples:
                       self.samples = deque(list(self.samples)[-self.max_samples:], maxlen=self.max_samples)
                   if not payload:
@@ -611,13 +628,13 @@ jobs:
               IDLE = "IDLE"; AUTHED = "AUTHED"; STREAMING = "STREAMING"; PAUSED_ON_DROP = "PAUSED_ON_DROP"; SETTLED = "SETTLED"
 
           class SessionRecord(BaseModel):
-              session_id: str; user_id: str; engine_mode: str = "local_fallback"; worker_url: Optional[str] = None
+              session_id: str; user_id: str; engine_mode: str = "byo_mrt3"; worker_url: Optional[str] = None
               state: SessionState = SessionState.IDLE; remaining_seconds: int = 3600; billed_seconds: int = 0
               active_started_at: Optional[float] = None; last_heartbeat_at: Optional[float] = None; created_at: float
               voiced_listen_sec: float = 0.0; groove_locked: bool = False; locked_tempo: Optional[float] = None; last_tick_at: Optional[float] = None
 
           class AuthRequest(BaseModel):
-              user_id: str = "demo_user"; engine_mode: str = "local_fallback"; worker_url: Optional[str] = None
+              user_id: str = "demo_user"; engine_mode: str = "byo_mrt3"; worker_url: Optional[str] = None
 
           class AuthResponse(BaseModel):
               session_id: str; state: SessionState; remaining_seconds: int; engine_mode: str; worker_url: Optional[str] = None
@@ -650,12 +667,21 @@ jobs:
           PLAN_PREFETCH_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
           def _prune_sessions_locked(keep_session_id: Optional[str] = None) -> None:
-              if len(SESSIONS) <= 16:
+              if len(SESSIONS) <= MAX_CONCURRENT_SESSIONS:
                   return
               ordered = sorted(SESSIONS.items(), key=lambda kv: kv[1].last_heartbeat_at or kv[1].created_at)
-              for sid, _ in ordered[:-16]:
+              for sid, _ in ordered[:-MAX_CONCURRENT_SESSIONS]:
                   if sid != keep_session_id:
                       SESSIONS.pop(sid, None)
+
+          def _prune_prefetch_cache(now: float) -> None:
+              expired = [k for k, (ts, _) in PLAN_PREFETCH_CACHE.items() if (now - ts) > PREFETCH_TTL_SEC]
+              for k in expired:
+                  PLAN_PREFETCH_CACHE.pop(k, None)
+              if len(PLAN_PREFETCH_CACHE) > MAX_PREFETCH_CACHE:
+                  ordered = sorted(PLAN_PREFETCH_CACHE.items(), key=lambda kv: kv[1][0])
+                  for k, _ in ordered[:-MAX_PREFETCH_CACHE]:
+                      PLAN_PREFETCH_CACHE.pop(k, None)
 
           class WorkerAdapter:
               def __init__(self, timeout_sec: float = 30.0) -> None:
@@ -679,20 +705,26 @@ jobs:
               try:
                   plan = await worker_adapter.plan(worker_url, payload)
                   if plan is not None:
-                      PLAN_PREFETCH_CACHE[cache_key] = (time.time(), plan)
+                      now = time.time()
+                      PLAN_PREFETCH_CACHE[cache_key] = (now, plan)
+                      _prune_prefetch_cache(now)
               except Exception:
                   pass
 
           async def get_sidecar_plan_with_prefetch(cache_key: str, worker_url: str, payload: Dict[str, Any], timeout_sec: float) -> Optional[Dict[str, Any]]:
-              cached = PLAN_PREFETCH_CACHE.get(cache_key)
               now = time.time()
-              if cached and (now - cached[0]) <= 12.0:
-                  asyncio.create_task(_refresh_sidecar_cache(cache_key, worker_url, payload))
+              _prune_prefetch_cache(now)
+              cached = PLAN_PREFETCH_CACHE.get(cache_key)
+              if cached and (now - cached[0]) <= PREFETCH_TTL_SEC:
+                  if (now - cached[0]) > 12.0:
+                      asyncio.create_task(_refresh_sidecar_cache(cache_key, worker_url, payload))
                   return cached[1]
               try:
                   plan = await asyncio.wait_for(worker_adapter.plan(worker_url, payload), timeout=timeout_sec)
                   if plan is not None:
-                      PLAN_PREFETCH_CACHE[cache_key] = (time.time(), plan)
+                      now2 = time.time()
+                      PLAN_PREFETCH_CACHE[cache_key] = (now2, plan)
+                      _prune_prefetch_cache(now2)
                       return plan
               except Exception:
                   pass
@@ -825,6 +857,7 @@ jobs:
               now = time.time(); _accrue_active_time(rec, now)
               rec.state = SessionState.SETTLED; rec.active_started_at = None
               if rec.engine_mode == "paid_relay": balances.set_balance(rec.user_id, rec.remaining_seconds)
+              SESSIONS.pop(session_id, None)
               return JSONResponse({"session_id": rec.session_id, "state": rec.state, "billed_seconds": rec.billed_seconds, "remaining_seconds": rec.remaining_seconds})
 
           @app.websocket("/ws/session")
@@ -835,7 +868,7 @@ jobs:
               await ws.accept()
               session_id = ws.query_params.get("session_id") or str(uuid.uuid4())
               user_id = ws.query_params.get("user_id") or "demo_user"
-              engine_mode = ws.query_params.get("engine_mode") or "local_fallback"
+              engine_mode = ws.query_params.get("engine_mode") or "byo_mrt3"
               worker_url = (ws.query_params.get("worker_url") or DEFAULT_BYO_MRT3_URL or "").strip() or None
               async with ACTIVE_WS_LOCK:
                   global ACTIVE_WS_OWNER
@@ -850,8 +883,9 @@ jobs:
                   now = time.time()
                   rec = SessionRecord(session_id=session_id, user_id=user_id, engine_mode=engine_mode, worker_url=worker_url, state=SessionState.AUTHED, remaining_seconds=balances.get_balance(user_id), created_at=now, last_heartbeat_at=now)
                   SESSIONS[session_id] = rec
+                  _prune_sessions_locked(keep_session_id=session_id)
               latest_state: Dict[str, Any] = {"bar": 0, "tempo": 120.0, "chord": "C", "section": "verse", "energy": 0.45, "singing": False}
-              vocal_buf = LiveVocalBuffer(sample_rate=16000, max_seconds=3.0)
+              vocal_buf = LiveVocalBuffer(sample_rate=16000, max_seconds=PCM_RING_MAX_SECONDS)
               prev_arranger_plan: Optional[Dict[str, Any]] = None
               last_voiced_at = 0.0
               last_pcm_rms, last_pcm_sr, pcm_chunks = 0.0, 16000, 0
@@ -877,9 +911,10 @@ jobs:
                   prev_arranger_plan = arr_plan
                   plan = build_plan(latest_state, cue=cue, groove_locked=rec.groove_locked, locked_tempo=rec.locked_tempo, tempo_reconstructed=tempo_reconstructed, dsp_override=dsp)
                   sidecar_frame = await asyncio.to_thread(get_nonblocking_zerogpu_plan, tempo_in, int(latest_state.get("bars", 2)), int(latest_state.get("seed", 1)), {"singing": singing_in, "pcm_rms": round(last_pcm_rms, 4)})
-                  if sidecar_frame.get("source") == "zerogpu" and sidecar_frame.get("events"):
+                  src = str(sidecar_frame.get("source") or sidecar_frame.get("plan_source") or "")
+                  if src and src != "fallback" and sidecar_frame.get("events"):
                       plan["events"] = sidecar_frame["events"]
-                      plan["plan_source"] = "zerogpu"
+                      plan["plan_source"] = src
                       plan["mixer"] = normalize_mixer_16(sidecar_frame.get("mixer"), plan["mixer"])
                   if rec.engine_mode == "byo_mrt3" and rec.worker_url:
                       worker_payload = {"session_id": rec.session_id, "tempo_bpm": tempo_in, "energy": float(latest_state.get("energy", 0.45)), "state": latest_state, "cue": cue, "groove_locked": rec.groove_locked, "locked_tempo": rec.locked_tempo, "tempo_reconstructed": tempo_reconstructed, "arrangement": arr_plan, "fallback_plan": plan}
@@ -889,7 +924,7 @@ jobs:
                           fallback_mixer = plan["mixer"]
                           plan = worker_plan
                           plan.setdefault("type", "plan")
-                          plan["plan_source"] = str(worker_plan.get("plan_source") or "worker_mrt3")
+                          plan["plan_source"] = str(worker_plan.get("plan_source") or "railway")
                           plan["mixer"] = normalize_mixer_16(worker_plan.get("mixer"), fallback_mixer)
                           plan.setdefault("groove_locked", rec.groove_locked)
                           plan.setdefault("locked_tempo", rec.locked_tempo)
@@ -964,6 +999,7 @@ jobs:
                   _accrue_active_time(rec, time.time())
                   if rec.engine_mode == "paid_relay": balances.set_balance(rec.user_id, rec.remaining_seconds)
                   if rec.state != SessionState.SETTLED: rec.state = SessionState.PAUSED_ON_DROP; rec.active_started_at = None
+                  SESSIONS.pop(session_id, None)
                   async with ACTIVE_WS_LOCK:
                       if ACTIVE_WS_OWNER is not None and ACTIVE_WS_OWNER[1] is ws:
                           ACTIVE_WS_OWNER = None
@@ -1007,7 +1043,7 @@ jobs:
                   juce::String defMode = juce::String(AFRINODE_STR(AFRINODE_DEFAULT_ENGINE_MODE)).unquoted().trim(); if (defMode.isNotEmpty()) return defMode;
                  #endif
                   juce::String stored = load().getValue("engineMode_v2", "").trim(); if (stored.isNotEmpty()) return stored;
-                  return juce::String("local_fallback");
+                  return juce::String("byo_mrt3");
               }
               static juce::String byoMrt3Url() {
                   if (const char* envUrl = std::getenv("AFRINODE_BYO_MRT3_URL")) { juce::String u = juce::String::fromUTF8(envUrl).trim(); if (u.isNotEmpty()) return u; }
@@ -1106,7 +1142,7 @@ jobs:
                           auto* chObj = chItem.getDynamicObject();
                           if (!chObj) continue;
                           int ch0 = juce::jlimit(0, 15, (int) chObj->getProperty("channel"));
-                          int prog = juce::jlimit(0, 127, (int) chObj->getProperty("program"));
+                          int prog = ch0 == 9 ? 0 : juce::jlimit(0, 127, (int) chObj->getProperty("program"));
                           float gain = chObj->hasProperty("gain") ? (float)(double)chObj->getProperty("gain") : (float)(double)chObj->getProperty("volume");
                           applyMixerChannel(midiOutBuffer, ch0 + 1, prog, juce::jlimit(0.05f, 1.0f, gain), (float)(double)chObj->getProperty("pan"));
                       }
@@ -1115,7 +1151,8 @@ jobs:
                           auto* chObj = mixerObj->getProperty(juce::String(ch0)).getDynamicObject();
                           if (!chObj) continue;
                           float gain = chObj->hasProperty("volume") ? (float)(double)chObj->getProperty("volume") : (float)(double)chObj->getProperty("gain");
-                          applyMixerChannel(midiOutBuffer, ch0 + 1, juce::jlimit(0, 127, (int) chObj->getProperty("preset")), juce::jlimit(0.05f, 1.0f, gain), (float)(double)chObj->getProperty("pan"));
+                          int prog = ch0 == 9 ? 0 : juce::jlimit(0, 127, (int) chObj->getProperty("preset"));
+                          applyMixerChannel(midiOutBuffer, ch0 + 1, prog, juce::jlimit(0.05f, 1.0f, gain), (float)(double)chObj->getProperty("pan"));
                       }
                   }
               }
@@ -2583,7 +2620,7 @@ jobs:
           endif()
           set(_default_engine_mode "$ENV{AFRINODE_ENGINE_MODE}")
           if(_default_engine_mode STREQUAL "")
-              set(_default_engine_mode "local_fallback")
+              set(_default_engine_mode "byo_mrt3")
           endif()
           set(_default_byo_url "$ENV{AFRINODE_BYO_MRT3_URL}")
           set(_default_raw_audio "$ENV{AFRINODE_SEND_RAW_AUDIO}")
@@ -3161,120 +3198,89 @@ jobs:
           if dc:
               dc_s, dc_b, dc_e = dc
               dc_body = txt[dc_b + 1:dc_e]
-              while True:
-                  ndk_blk = find_block(dc_body, r'^\s*ndk\s*\{')
-                  if not ndk_blk:
-                      break
-                  ns, _, ne = ndk_blk
-                  dc_body = dc_body[:ns] + dc_body[ne + 1:]
-              if "AFRINODE_SERVER_URL" not in dc_body:
-                  dc_body = "\n        " + cfg_lines + "\n" + dc_body.lstrip("\r\n")
-              if "externalNativeBuild" not in dc_body:
-                  dc_body += (
-                      '\n        externalNativeBuild {\n'
-                      '            cmake {\n'
-                      f'                cppFlags "{cmake_cpp_flags}"\n'
-                      '                arguments "-DANDROID_STL=c++_shared"\n'
-                      '            }\n'
-                      '        }\n'
-                  )
+              dc_body = re.sub(r'buildConfigField[^\n]*\n', '', dc_body)
+              dc_body = re.sub(r'externalNativeBuild\s*\{[\s\S]*?\n\s*\}\s*\n?', '', dc_body)
               ndk_block = (
-                  '\n        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }\n'
-                  if is_kts else
-                  '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
+                  "        ndk {\n"
+                  '            abiFilters "arm64-v8a"\n'
+                  "        }\n"
               )
-              dc_body = dc_body.rstrip() + ndk_block
+              cmake_block = (
+                  "        externalNativeBuild {\n"
+                  "            cmake {\n"
+                  f'                arguments "-DAFRINODE_EMBED_DEV_DEFAULTS=ON", "-DAFRINODE_LOW_RAM_SF2={low_ram_bool.upper()}"\n'
+                  f'                cppFlags "{cmake_cpp_flags}"\n'
+                  "            }\n"
+                  "        }\n"
+              )
+              dc_body = dc_body.rstrip() + "\n        " + cfg_lines + "\n" + ndk_block + cmake_block + "    "
               txt = txt[:dc_b + 1] + dc_body + txt[dc_e:]
 
-          # 5. Ensure android { ... } blocks live inside android { } with matching ndkVersion and lean release debug symbols
-          android_blk = find_block(txt, r'^\s*android\s*\{')
-          if android_blk:
-              a_s, a_b, a_e = android_blk
+          # 5. Ensure buildFeatures.buildConfig = true and compileOptions Java 17 inside android { ... }
+          and_blk = find_block(txt, r'^\s*android\s*\{')
+          if and_blk:
+              a_s, a_b, a_e = and_blk
               a_body = txt[a_b + 1:a_e]
-              additions = [
-                  f'    ndkVersion "{ndk_ver}"' if not is_kts else f'    ndkVersion = "{ndk_ver}"'
-              ]
-              if "packagingOptions" not in a_body:
-                  additions.append(
-                      "    packagingOptions {\n"
-                      "        jniLibs { useLegacyPackaging = true }\n"
-                      '        pickFirsts += ["META-INF/AL2.0", "META-INF/LGPL2.1"]\n'
-                      "    }"
-                  )
+              if f'ndkVersion "{ndk_ver}"' not in a_body:
+                  a_body = f'\n    ndkVersion "{ndk_ver}"' + a_body
+              if "buildFeatures" not in a_body:
+                  a_body += "\n    buildFeatures { buildConfig = true }\n"
               if "compileOptions" not in a_body:
-                  additions.append(
-                      "    compileOptions {\n"
+                  a_body += (
+                      "\n    compileOptions {\n"
                       "        sourceCompatibility JavaVersion.VERSION_17\n"
                       "        targetCompatibility JavaVersion.VERSION_17\n"
-                      "    }"
+                      "    }\n"
                   )
-              if "buildFeatures" not in a_body:
-                  additions.append(
-                      "    buildFeatures {\n"
-                      "        buildConfig = true\n"
-                      "    }"
+              if "packagingOptions" not in a_body and "packaging " not in a_body:
+                  a_body += (
+                      "\n    packagingOptions {\n"
+                      "        jniLibs { useLegacyPackaging = true }\n"
+                      "    }\n"
                   )
-              bt_blk = find_block(a_body, r'^\s*buildTypes\s*\{')
-              if bt_blk:
-                  bt_s, bt_b, bt_e = bt_blk
-                  bt_body = a_body[bt_b + 1:bt_e]
-                  rel_blk = find_block(bt_body, r'^\s*release\s*\{')
-                  if rel_blk:
-                      r_s, r_b, r_e = rel_blk
-                      r_body = bt_body[r_b + 1:r_e]
-                      if "ndk" not in r_body:
-                          r_body += '\n                ndk { debugSymbolLevel "NONE" }\n'
-                      bt_body = bt_body[:r_b + 1] + r_body + bt_body[r_e:]
-                      a_body = a_body[:bt_b + 1] + bt_body + a_body[bt_e:]
-              a_body = a_body.rstrip() + "\n" + "\n".join(additions) + "\n"
               txt = txt[:a_b + 1] + a_body + txt[a_e:]
 
-          # 6. Ensure OkHttp + Kotlin stdlib in app dependencies
-          deps_match = None
-          for m in re.finditer(r'^\s*dependencies\s*\{', txt, flags=re.MULTILINE):
-              pos = m.start()
-              prefix = txt[max(0, pos - 200):pos]
-              if "buildscript" not in prefix:
-                  deps_match = find_block(txt, r'^\s*dependencies\s*\{', pos)
-          okhttp_deps = (
-              '\n    implementation("com.squareup.okhttp3:okhttp:4.12.0")'
-              '\n    implementation("org.jetbrains.kotlin:kotlin-stdlib:' + kotlin_ver + '")\n'
-              if is_kts else
-              '\n    implementation "com.squareup.okhttp3:okhttp:4.12.0"'
-              '\n    implementation "org.jetbrains.kotlin:kotlin-stdlib:' + kotlin_ver + '"\n'
-          )
-          if deps_match:
-              d_s, d_b, d_e = deps_match
-              d_body = txt[d_b + 1:d_e]
-              if "okhttp3:okhttp" not in d_body:
-                  d_body += okhttp_deps
-              if "kotlin-stdlib" not in d_body:
-                  d_body += (
-                      f'    implementation("org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}")\n'
-                      if is_kts else
-                      f'    implementation "org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}"\n'
-                  )
-              txt = txt[:d_b + 1] + d_body + txt[d_e:]
-          else:
-              txt += "\ndependencies {" + okhttp_deps + "}\n"
+          # 6. Inject OkHttp + Kotlin stdlib into app dependencies { ... } (NOT buildscript dependencies)
+          dep_matches = []
+          pos = 0
+          while True:
+              blk = find_block(txt, r'^\s*dependencies\s*\{', pos)
+              if not blk:
+                  break
+              dep_matches.append(blk)
+              pos = blk[2] + 1
 
-          # 7. Ensure repositories include mavenCentral()
-          if "mavenCentral()" not in txt:
-              txt += "\nallprojects {\n    repositories {\n        google()\n        mavenCentral()\n    }\n}\n"
+          app_deps_snippet = (
+              '\n    implementation "org.jetbrains.kotlin:kotlin-stdlib:' + kotlin_ver + '"'
+              '\n    implementation "com.squareup.okhttp3:okhttp:4.12.0"'
+              '\n    implementation "com.squareup.okio:okio:3.6.0"\n'
+          )
+          if dep_matches:
+              d_s, d_b, d_e = dep_matches[-1]
+              d_body = txt[d_b + 1:d_e]
+              for pkg in ("okhttp3:okhttp", "okio:okio", "kotlin-stdlib"):
+                  d_body = re.sub(rf'^\s*implementation[^\n]*{re.escape(pkg)}[^\n]*\n?', '', d_body, flags=re.MULTILINE)
+              txt = txt[:d_b + 1] + d_body.rstrip() + app_deps_snippet + txt[d_e:]
+          else:
+              txt += "\ndependencies {" + app_deps_snippet + "}\n"
 
           gradle_file.write_text(txt, encoding="utf-8")
+          print("PATCHED_GRADLE_OK:", gradle_file)
           PYEOF
 
           cd "$PWD/Builds/Android"
-          chmod +x gradlew
-          ./gradlew --no-daemon assembleDebug assembleRelease
+          GRADLE_CMD="./gradlew"
+          [ -x "$GRADLE_CMD" ] || GRADLE_CMD="gradle"
+          "$GRADLE_CMD" --no-daemon --stacktrace assembleDebug
 
-          mkdir -p "$GITHUB_WORKSPACE/apk-dist"
-          find app/build/outputs/apk -type f -name "*.apk" -exec cp -v {} "$GITHUB_WORKSPACE/apk-dist/" \;
-          ls -lh "$GITHUB_WORKSPACE/apk-dist/"
-
-          cd "$GITHUB_WORKSPACE"
-          zip -rj AILiveBand-android.zip apk-dist/*.apk
+      - name: Collect APK and package release bundle
+        run: |
+          set -euo pipefail
+          mkdir -p apk-dist
+          find Builds/Android -name "*.apk" -type f -exec cp -v {} apk-dist/ \;
+          ls -lh apk-dist/
+          test -n "$(ls -A apk-dist/*.apk 2>/dev/null)" || { echo "::error::No APK produced"; exit 1; }
+          zip -j AILiveBand-android.zip apk-dist/*.apk
 
       - uses: actions/upload-artifact@v4
-        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
+        with: { name: AILiveBand-android-apk, path: AILiveBand-android.zip }
