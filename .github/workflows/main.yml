@@ -1,4 +1,4 @@
-Name: Build AI Live Band (Raw Audio + Universal)
+name: Build AI Live Band (Raw Audio + Universal)
 
 on:
   push:
