@@ -2813,8 +2813,9 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             /usr/local/lib/android/sdk/ndk/27.3.13750724
+            .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v40-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
+          key: android-cache-v41-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2833,17 +2834,22 @@ jobs:
           sudo rm -rf /var/lib/apt/lists/*
           sudo apt-get update -o Acquire::Retries=5
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            make g++ pkg-config zip libfreetype6-dev libfontconfig1-dev libcurl4-openssl-dev
+            make g++ pkg-config zip \
+            libasound2-dev libjack-jackd2-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
+            libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev
       - name: Build or restore cached Projucer and JUCE modules
         run: |
           set -euo pipefail
           JUCE_SRC="$PWD/.cache/juce-src"
           if [ ! -d "$JUCE_SRC/modules" ]; then
+            rm -rf "$JUCE_SRC"
             git clone --depth 1 --branch "${JUCE_TAG}" https://github.com/juce-framework/JUCE.git "$JUCE_SRC"
           fi
           PROJUCER_BIN="$PWD/.cache/projucer-bin/Projucer"
           if [ ! -x "$PROJUCER_BIN" ]; then
             PROJUCER_MAKE_DIR="$JUCE_SRC/extras/Projucer/Builds/LinuxMakefile"
+            make -C "$PROJUCER_MAKE_DIR" clean || true
             make -C "$PROJUCER_MAKE_DIR" CONFIG=Release -j"$(nproc)"
             mkdir -p "$(dirname "$PROJUCER_BIN")"
             cp "$PROJUCER_MAKE_DIR/build/Projucer" "$PROJUCER_BIN"
