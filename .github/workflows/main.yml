@@ -3024,23 +3024,23 @@ jobs:
           CMAKE_ANDROID="$PWD/Builds/Android/app/CMakeLists.txt"
           if [ -f "$CMAKE_ANDROID" ] && ! grep -q "AndroidWsBridge.cpp" "$CMAKE_ANDROID"; then
             python3 - "$CMAKE_ANDROID" <<'PYEOF'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-txt = p.read_text(encoding="utf-8")
-add_lines = (
-    '\n# Added by CI: OkHttpWsBridge JNI glue\n'
-    'target_sources(juce_jni PRIVATE src/main/cpp/ws_bridge/AndroidWsBridge.cpp)\n'
-    'target_include_directories(juce_jni PRIVATE src/main/cpp/ws_bridge)\n'
-    'target_link_libraries(juce_jni PRIVATE log)\n'
-)
-if "juce_jni" not in txt:
-    print("::warning::juce_jni not found in Builds/Android/app/CMakeLists.txt; dumping target lines:")
-    for line in txt.splitlines():
-        if "add_library" in line or "target_" in line:
-            print(line)
-    raise SystemExit("Expected juce_jni target in Builds/Android/app/CMakeLists.txt")
-p.write_text(txt + add_lines, encoding="utf-8")
-PYEOF
+            import pathlib, sys
+            p = pathlib.Path(sys.argv[1])
+            txt = p.read_text(encoding="utf-8")
+            add_lines = (
+                '\n# Added by CI: OkHttpWsBridge JNI glue\n'
+                'target_sources(juce_jni PRIVATE src/main/cpp/ws_bridge/AndroidWsBridge.cpp)\n'
+                'target_include_directories(juce_jni PRIVATE src/main/cpp/ws_bridge)\n'
+                'target_link_libraries(juce_jni PRIVATE log)\n'
+            )
+            if "juce_jni" not in txt:
+                print("::warning::juce_jni not found in Builds/Android/app/CMakeLists.txt; dumping target lines:")
+                for line in txt.splitlines():
+                    if "add_library" in line or "target_" in line:
+                        print(line)
+                raise SystemExit("Expected juce_jni target in Builds/Android/app/CMakeLists.txt")
+            p.write_text(txt + add_lines, encoding="utf-8")
+            PYEOF
           fi
 
           cd "$PWD/Builds/Android"
