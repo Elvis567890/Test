@@ -3596,131 +3596,140 @@ jobs:
 
           cat > "$PWD/Builds/Android/app/proguard-rules.pro" <<'EOF'
           -keep class com.ailive.band.OkHttpWsBridge { *; }
-          -keepclassmembers class com.ailive.band.OkHttpWsBridge { @JvmStatic public *; }
           -keep class com.ailive.band.WsBridgeInitProvider { *; }
+          -dontwarn okhttp3.**
+          -dontwarn okio.**
           EOF
 
-          python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/KOTLIN_VERSION" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_SEND_RAW_AUDIO}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" <<'PYEOF'
+          python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/gradle.properties" "${KOTLIN_VERSION}" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_SEND_RAW_AUDIO}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" <<'PYEOF'
           import pathlib, re, sys
-          gradle_path = pathlib.Path(sys.argv[1]); kotlin_ver = sys.argv[2]
-          ws_url = sys.argv[3].replace("\\", "\\\\").replace('"', '\\"')
-          midi_url = sys.argv[4].replace("\\", "\\\\").replace('"', '\\"')
-          token = sys.argv[5].replace("\\", "\\\\").replace('"', '\\"')
-          raw_audio = "true" if sys.argv[6].strip().lower() not in ("false", "0", "no", "off") else "false"
-          engine_mode = sys.argv[7].replace("\\", "\\\\").replace('"', '\\"')
-          byo_url = sys.argv[8].replace("\\", "\\\\").replace('"', '\\"')
-          text = gradle_path.read_text(encoding="utf-8")
-          text = re.sub(r'buildscript\s*\{.*?\n\}\s*', '', text, count=1, flags=re.DOTALL)
-          text = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 34', text)
-          text = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', text)
-          text = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 26', text)
-          text = re.sub(r'ndkVersion\s+"[^"]+"', 'ndkVersion "27.3.13750724"', text)
-          if "kotlin-android" not in text:
-              text = re.sub(r"(apply plugin:\s*['\"]com\.android\.application['\"])", "\\1\napply plugin: 'kotlin-android'", text, count=1)
-          text = re.sub(r"abiFilters[^\n]*\n?", "", text)
-          text = re.sub(r"externalNativeBuild\s*\{.*?\n\s*\}", "", text, count=1, flags=re.DOTALL)
-          text = re.sub(r"packagingOptions\s*\{.*?\n\s*\}", "", text, count=1, flags=re.DOTALL)
-          text = re.sub(r"buildTypes\s*\{.*?\n\s*\}", "", text, count=1, flags=re.DOTALL)
-          build_block = (
-              "    buildTypes {\n"
-              "        debug {\n"
-              f'            buildConfigField "String", "AFRINODE_SERVER_URL", "{ws_url}"\n'
-              f'            buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "{midi_url}"\n'
-              f'            buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "{token}"\n'
-              f'            buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_audio}"\n'
-              f'            buildConfigField "String", "AFRINODE_ENGINE_MODE", "{engine_mode}"\n'
-              f'            buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "{byo_url}"\n'
-              "        }\n"
-              "        release {\n"
-              "            minifyEnabled false\n"
-              f'            buildConfigField "String", "AFRINODE_SERVER_URL", "{ws_url}"\n'
-              f'            buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "{midi_url}"\n'
-              f'            buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "{token}"\n'
-              f'            buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_audio}"\n'
-              f'            buildConfigField "String", "AFRINODE_ENGINE_MODE", "{engine_mode}"\n'
-              f'            buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "{byo_url}"\n'
-              "        }\n"
-              "    }\n"
-              "    defaultConfig {\n"
-              "        ndk {\n"
-              "            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'\n"
-              "        }\n"
-              "        externalNativeBuild {\n"
-              "            cmake {\n"
-              '                arguments "-DAFRINODE_LOW_RAM_SF2=ON", "-DANDROID_STL=c++_shared"\n'
-              '                cppFlags "-DAFRINODE_LOW_RAM_SF2=ON"\n'
-              "            }\n"
-              "        }\n"
-              "    }\n"
-              "    externalNativeBuild {\n"
-              "        cmake {\n"
-              '            path "CMakeLists.txt"\n'
-              "        }\n"
-              "    }\n"
-              "    packagingOptions {\n"
-              "        jniLibs {\n"
-              "            useLegacyPackaging true\n"
-              "        }\n"
-              "    }\n"
+          gradle_path, props_path, kotlin_ver, ws_url, midi_url, tok, raw_audio, engine_mode, byo_url = sys.argv[1:10]
+          def esc(s: str) -> str: return s.replace("\\", "\\\\").replace('"', '\\"')
+          props = pathlib.Path(props_path)
+          p_txt = props.read_text(encoding="utf-8") if props.exists() else ""
+          for kv in ("android.useAndroidX=true", "android.enableJetifier=true"):
+              if kv not in p_txt: p_txt += ("\n" if p_txt and not p_txt.endswith("\n") else "") + kv + "\n"
+          props.write_text(p_txt, encoding="utf-8")
+          txt = pathlib.Path(gradle_path).read_text(encoding="utf-8")
+          txt = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 34', txt)
+          txt = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', txt)
+          txt = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 29', txt)
+          txt = re.sub(r'ndkVersion\s+["\'][^"\']+["\']', 'ndkVersion "27.3.13750724"', txt)
+          txt = re.sub(r'abiFilters[^\n]*\n', '', txt)
+          txt = re.sub(r'externalNativeBuild\s*\{[\s\S]*?\n\s*\}', '', txt)
+          if "apply plugin: 'kotlin-android'" not in txt:
+              txt = "apply plugin: 'kotlin-android'\n" + txt
+          if "buildscript {" in txt:
+              txt = re.sub(r'(dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
+          else:
+              txt = "buildscript {\n    repositories { google(); mavenCentral() }\n    dependencies { classpath \"org.jetbrains.kotlin:kotlin-gradle-plugin:" + kotlin_ver + "\" }\n}\n" + txt
+          if "proguardFiles" not in txt:
+              txt = re.sub(r'(buildTypes\s*\{[^}]*release\s*\{[^}]*)(})', r'\1\n            minifyEnabled false\n            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"\n        \2', txt, count=1)
+          if "packagingOptions" not in txt:
+              txt = re.sub(r'(android\s*\{)', r'\1\n    packagingOptions {\n        jniLibs { useLegacyPackaging = true }\n        pickFirsts += ["META-INF/AL2.0", "META-INF/LGPL2.1"]\n    }', txt, count=1)
+          if "compileOptions" not in txt:
+              txt = re.sub(r'(android\s*\{)', r'\1\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n        targetCompatibility JavaVersion.VERSION_17\n    }', txt, count=1)
+          if "kotlinOptions" not in txt:
+              txt = re.sub(r'(android\s*\{)', r'\1\n    kotlinOptions {\n        jvmTarget = "17"\n    }', txt, count=1)
+          raw_flag = "0" if raw_audio.strip().lower() in ("false", "0", "no", "off") else "1"
+          cfg_lines = (
+              f'buildConfigField "String", "AFRINODE_SERVER_URL", "\\"{esc(ws_url)}\\""\n'
+              f'        buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "\\"{esc(midi_url)}\\""\n'
+              f'        buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "\\"{esc(tok)}\\""\n'
+              f'        buildConfigField "String", "AFRINODE_ENGINE_MODE", "\\"{esc(engine_mode)}\\""\n'
+              f'        buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "\\"{esc(byo_url)}\\""\n'
+              f'        buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{ "false" if raw_flag == "0" else "true" }"\n'
           )
-          text = re.sub(r"(defaultConfig\s*\{)", build_block + r"\1", text, count=1)
-          text = re.sub(r"(\nandroid\s*\{)", "\nandroid {\n    buildFeatures { buildConfig true }", text, count=1)
-          if "com.squareup.okhttp3:okhttp" not in text:
-              text += (
-                  "\ndependencies {\n"
-                  f'    implementation "org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}"\n'
-                  '    implementation "com.squareup.okhttp3:okhttp:4.12.0"\n'
-                  '    implementation "com.squareup.okio:okio:3.6.0"\n'
-                  "}\n"
+          if "defaultConfig {" in txt:
+              txt = re.sub(r'(defaultConfig\s*\{)', r'\1\n        ' + cfg_lines, txt, count=1)
+          if "buildFeatures" not in txt:
+              txt = re.sub(r'(android\s*\{)', r'\1\n    buildFeatures {\n        buildConfig true\n    }', txt, count=1)
+          # Brace-balanced defaultConfig / buildTypes / flavorDimensions injection
+          # (prevents regexes from over-matching nested buildTypes/signingConfigs blocks)
+          if "defaultConfig {" in txt:
+              idx = txt.index("defaultConfig {")
+              brace = txt.index("{", idx)
+              depth = 0
+              end = brace
+              for i in range(brace, len(txt)):
+                  if txt[i] == "{":
+                      depth += 1
+                  elif txt[i] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          end = i
+                          break
+              dc_body = txt[brace + 1:end]
+              dc_body = re.sub(r'abiFilters[^\n]*\n', '', dc_body)
+              dc_body += '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
+              txt = txt[:brace + 1] + dc_body + txt[end:]
+          extra_deps = (
+              '    implementation "com.squareup.okhttp3:okhttp:4.12.0"\n'
+              '    implementation "org.jetbrains.kotlin:kotlin-stdlib:' + kotlin_ver + '"\n'
+          )
+          if "dependencies {" in txt:
+              txt = re.sub(r'(dependencies\s*\{)', r'\1\n' + extra_deps, txt, count=1)
+          else:
+              txt += "\ndependencies {\n" + extra_deps + "}\n"
+          if "repositories {" not in txt:
+              txt = "allprojects { repositories { google(); mavenCentral() } }\n" + txt
+          pathlib.Path(gradle_path).write_text(txt, encoding="utf-8")
+          PYEOF
+
+          python3 - "$PWD/Builds/Android/app/src/main/java/com/ailive/band/MainActivity.java" "$PWD/Builds/Android/app/src/main/AndroidManifest.xml" <<'PYEOF'
+          import pathlib, sys
+          java_path, manifest_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          if not java_path.exists():
+              java_path.parent.mkdir(parents=True, exist_ok=True)
+              java_path.write_text(
+                  "package com.ailive.band;\n"
+                  "import android.app.Activity; import android.os.Bundle; import android.util.Log;\n"
+                  "public class MainActivity extends Activity {\n"
+                  "    @Override protected void onCreate(Bundle savedInstanceState) {\n"
+                  "        super.onCreate(savedInstanceState);\n"
+                  "        try { OkHttpWsBridge.initBridge(getApplicationContext()); } catch (Throwable t) { Log.e(\"AiLiveWsBridge\", \"initBridge\", t); }\n"
+                  "    }\n"
+                  "}\n",
+                  encoding="utf-8",
               )
-          gradle_path.write_text(text, encoding="utf-8")
           PYEOF
 
-          python3 - "$PWD/Builds/Android/app/CMakeLists.txt" "$PWD/android_bridge/cpp/AndroidWsBridge.cpp" <<'PYEOF'
-          import pathlib, re, sys
-          cmake_path = pathlib.Path(sys.argv[1]); bridge_cpp = sys.argv[2]
-          txt = cmake_path.read_text(encoding="utf-8")
-          if "AndroidWsBridge.cpp" not in txt:
-              txt = re.sub(r"(add_library\s*\(\s*juce_jni\s+SHARED[^\)]*\))", lambda m: m.group(0).rstrip(")") + f'\n    "{bridge_cpp}"\n)', txt, count=1)
-          if "target_link_libraries(juce_jni" in txt and " log " not in txt:
-              txt = txt.replace("target_link_libraries(juce_jni", "find_library(log-lib log)\ntarget_link_libraries(juce_jni", 1)
-              txt = re.sub(r"(target_link_libraries\s*\(\s*juce_jni[^\)]*\))", lambda m: m.group(0).rstrip(")") + "\n    ${log-lib}\n)", txt, count=1)
-          cmake_path.write_text(txt, encoding="utf-8")
-          PYEOF
+          for cpp_file in $(find "$PWD/Builds/Android" -name "*.cpp" -o -name "*.cxx" -o -name "*.c"); do
+            if grep -q "AndroidWsBridge.h" "$cpp_file"; then
+              sed -i 's|#include "AndroidWsBridge.h"|#include "ws_bridge/AndroidWsBridge.h"|g' "$cpp_file"
+            fi
+          done
 
-          cat > "$PWD/Builds/Android/settings.gradle" <<'EOF'
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.PREFER_PROJECT)
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-          rootProject.name = "AI Live Band"
-          include ':app'
-          EOF
-
-          cat > "$PWD/Builds/Android/gradle.properties" <<EOF
-          org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g
-          android.useAndroidX=true
-          android.enableJetifier=true
-          kotlin.stdlib.default.dependency=false
-          org.jetbrains.kotlin.version=${KOTLIN_VERSION}
-          EOF
+          CMAKE_ANDROID="$PWD/Builds/Android/app/CMakeLists.txt"
+          if [ -f "$CMAKE_ANDROID" ]; then
+            if ! grep -q "AndroidWsBridge.cpp" "$CMAKE_ANDROID"; then
+              python3 - "$CMAKE_ANDROID" <<'PYEOF'
+              import pathlib, sys
+              p = pathlib.Path(sys.argv[1]); txt = p.read_text(encoding="utf-8")
+              add_lines = (
+                  '\n# Added by CI: OkHttpWsBridge JNI glue\n'
+                  'target_sources(juce_jni PRIVATE src/main/cpp/ws_bridge/AndroidWsBridge.cpp)\n'
+                  'target_include_directories(juce_jni PRIVATE src/main/cpp/ws_bridge)\n'
+                  'target_link_libraries(juce_jni PRIVATE log)\n'
+              )
+              if "target_sources(juce_jni" in txt:
+                  txt = txt + add_lines
+              p.write_text(txt, encoding="utf-8")
+              PYEOF
+            fi
+          fi
 
           cd "$PWD/Builds/Android"
+          chmod +x ./gradlew || true
           gradle assembleDebug --no-daemon --stacktrace
-          mkdir -p "$GITHUB_WORKSPACE/apk-dist"
-          find app/build/outputs/apk -name "*.apk" -exec cp -v {} "$GITHUB_WORKSPACE/apk-dist/" \;
-          ls -lh "$GITHUB_WORKSPACE/apk-dist/"
-          cd "$GITHUB_WORKSPACE"
-          zip -j AILiveBand-android.zip apk-dist/*.apk
+
+      - name: Package Android APKs
+        run: |
+          set -euo pipefail
+          mkdir -p apk-dist
+          find Builds/Android -name "*.apk" -exec cp -v {} apk-dist/ \;
+          ls -lh apk-dist/
+          zip -rj AILiveBand-android.zip apk-dist/
+
       - uses: actions/upload-artifact@v4
         with: { name: AILiveBand-android, path: AILiveBand-android.zip }
