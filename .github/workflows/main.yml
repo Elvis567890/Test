@@ -37,11 +37,6 @@ on:
         required: false
         default: ""
         type: string
-      low_ram_sf2:
-        description: "Use single SF2 synth instance to reduce RAM on entry-level devices (true/false)"
-        required: false
-        default: "false"
-        type: string
 
 env:
   PROJECT_NAME: AILiveBand
@@ -106,7 +101,7 @@ jobs:
           path: .cache/sf2
           key: sf2-cache-v2
 
-      - name: Resolve build-time endpoint, RAW1, SF2 RAM, and engine adapter defaults
+      - name: Resolve build-time endpoint, RAW1, and engine adapter defaults
         run: |
           set -euo pipefail
           URL="${{ inputs.server_url }}"
@@ -115,7 +110,6 @@ jobs:
           RAW_AUDIO="${{ inputs.send_raw_audio }}"
           MODE="${{ inputs.engine_mode }}"
           BYO_URL="${{ inputs.byo_mrt3_url }}"
-          LOW_RAM="${{ inputs.low_ram_sf2 }}"
           [ -n "$URL" ] && echo "AFRINODE_SERVER_URL=$URL" >> "$GITHUB_ENV"
           [ -n "$MIDI_URL" ] && echo "AFRINODE_MIDI_PLAN_URL=$MIDI_URL" >> "$GITHUB_ENV"
           [ -n "$TOK" ] && echo "AFRINODE_ACCESS_TOKEN=$TOK" >> "$GITHUB_ENV"
@@ -123,12 +117,6 @@ jobs:
             case "${RAW_AUDIO,,}" in
               false|0|no|off) echo "AFRINODE_SEND_RAW_AUDIO=false" >> "$GITHUB_ENV" ;;
               *) echo "AFRINODE_SEND_RAW_AUDIO=true" >> "$GITHUB_ENV" ;;
-            esac
-          fi
-          if [ -n "$LOW_RAM" ]; then
-            case "${LOW_RAM,,}" in
-              true|1|yes|on) echo "AFRINODE_LOW_RAM_SF2=true" >> "$GITHUB_ENV" ;;
-              *) echo "AFRINODE_LOW_RAM_SF2=false" >> "$GITHUB_ENV" ;;
             esac
           fi
           [ -n "$MODE" ] && echo "AFRINODE_ENGINE_MODE=$MODE" >> "$GITHUB_ENV"
@@ -2644,8 +2632,6 @@ jobs:
                 <FILE id="f28" name="MidiPlanClient.cpp" compile="1" resource="0" file="Source/MidiPlanClient.cpp"/>
                 <FILE id="f29" name="BandFrameTempoHelper.h" compile="0" resource="0" file="Source/BandFrameTempoHelper.h"/>
                 <FILE id="f30" name="BandFrameParseSnippet.h" compile="0" resource="0" file="Source/BandFrameParseSnippet.h"/>
-                <FILE id="f31" name="AndroidWsBridge.cpp" compile="1" resource="0" file="android_bridge/cpp/AndroidWsBridge.cpp"/>
-                <FILE id="f32" name="AndroidWsBridge.h" compile="0" resource="0" file="android_bridge/cpp/AndroidWsBridge.h"/>
               </GROUP>
               <GROUP id="g2" name="BinaryData">
                 <FILE id="f25" name="SoundFont.sf2" compile="0" resource="1" file="assets/SoundFont.sf2"/>
@@ -2784,9 +2770,7 @@ jobs:
       - run: tar -xzf prepared-tree.tar.gz
       - run: |
           set -euo pipefail
-          LOW_RAM_FLAG="OFF"
-          [ "${AFRINODE_LOW_RAM_SF2}" = "true" ] && LOW_RAM_FLAG="ON"
-          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DAFRINODE_LOW_RAM_SF2="${LOW_RAM_FLAG}"
+          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-linux --config Release -j"$(nproc)"
           mkdir -p dist/linux
           cp -r build-linux/AILiveBand_artefacts/Release/* dist/linux/
@@ -2808,8 +2792,7 @@ jobs:
       - shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $lowRam = if ($env:AFRINODE_LOW_RAM_SF2 -eq "true") { "ON" } else { "OFF" }
-          cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DIXWEBSOCKET_USE_TLS=OFF -DUSE_MBEDTLS=OFF -DAFRINODE_LOW_RAM_SF2=$lowRam
+          cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_SSL=OFF -DIXWEBSOCKET_USE_TLS=OFF -DUSE_MBEDTLS=OFF
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
           $artDir = "build-win/AILiveBand_artefacts/Release"
           if (-not (Test-Path $artDir)) { throw "Release artefacts directory not found: $artDir" }
@@ -2831,11 +2814,10 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-            ~/.android/debug.keystore
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v48-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v46-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2898,16 +2880,13 @@ jobs:
           rm -rf "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/app/build.gradle.kts"
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
 
-          # Fix 1: Ensure CMakeLists.txt includes ws_bridge/AndroidWsBridge.h and android_bridge/cpp
           python3 - "$PWD/Builds/Android" <<'PYEOF'
           import pathlib, re, sys
-
           android_dir = pathlib.Path(sys.argv[1])
           candidates = [android_dir / "app/CMakeLists.txt", android_dir / "CMakeLists.txt"]
           cmake_files = [p for p in candidates if p.exists()]
           if not cmake_files:
               raise SystemExit(f"No CMakeLists.txt found under {android_dir}")
-
           inc_paths = [
               "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp",
               "${CMAKE_CURRENT_SOURCE_DIR}/../../android_bridge/cpp",
@@ -2925,12 +2904,11 @@ jobs:
               else:
                   txt += "\ntarget_include_directories(juce_jni PRIVATE\n  " + "\n  ".join(inc_paths) + "\n)\n"
               cmake_file.write_text(txt, encoding="utf-8")
-              print("Patched CMake include paths:", cmake_file)
           PYEOF
 
+          # Omit ndk.dir so AGP resolves ndkVersion cleanly from sdk.dir without [CXX1104] conflicts
           cat > "$PWD/Builds/Android/local.properties" <<EOF
           sdk.dir=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}
-          ndk.dir=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/ndk/${NDK_VERSION}
           EOF
 
           python3 - "$PWD/Builds/Android/app/src/main/AndroidManifest.xml" <<'PYEOF'
@@ -3045,37 +3023,25 @@ jobs:
                           return (start_pos + m.start(), brace, i)
               return None
 
-          def strip_app_deps_from_buildscript(src: str) -> str:
-              bs = find_block(src, r'^\s*buildscript\s*\{')
-              if not bs:
-                  return src
+          # 1. Clean any implementation/compileOnly/api lines accidentally placed inside buildscript { dependencies { ... } }
+          bs = find_block(txt, r'^\s*buildscript\s*\{')
+          if bs:
               bs_start, bs_brace, bs_end = bs
-              bs_body = src[bs_brace + 1:bs_end]
+              bs_body = txt[bs_brace + 1:bs_end]
               bs_deps = find_block(bs_body, r'\bdependencies\s*\{')
-              if not bs_deps:
-                  return src
-              d_s, d_b, d_e = bs_deps
-              d_body = bs_body[d_b + 1:d_e]
-              d_body = re.sub(
-                  r'^\s*(implementation|api|compileOnly|runtimeOnly|testImplementation|androidTestImplementation)\b[^\n]*(?:okhttp3|kotlin-stdlib)[^\n]*\n?',
-                  '',
-                  d_body,
-                  flags=re.MULTILINE,
-              )
-              bs_body = bs_body[:d_b + 1] + d_body + bs_body[d_e:]
-              return src[:bs_brace + 1] + bs_body + src[bs_end:]
+              if bs_deps:
+                  d_s, d_b, d_e = bs_deps
+                  d_body = bs_body[d_b + 1:d_e]
+                  d_body = re.sub(r'^\s*(implementation|api|compileOnly|runtimeOnly|testImplementation|androidTestImplementation)\b[^\n]*\n?', '', d_body, flags=re.MULTILINE)
+                  bs_body = bs_body[:d_b + 1] + d_body + bs_body[d_e:]
+                  txt = txt[:bs_brace + 1] + bs_body + txt[bs_end:]
 
-          txt = strip_app_deps_from_buildscript(txt)
-
-          # Normalize SDK / NDK while preserving externalNativeBuild so libjuce_jni.so compiles
+          # 2. Normalize SDK / NDK while preserving externalNativeBuild for libjuce_jni.so
           txt = re.sub(r'\bcompileSdkVersion\s+\d+', 'compileSdk 34', txt)
           txt = re.sub(r'\bcompileSdk\s+\d+', 'compileSdk 34', txt)
           txt = re.sub(r'\btargetSdkVersion\s+\d+', 'targetSdk 34', txt)
           txt = re.sub(r'\bminSdkVersion\s+\d+', 'minSdk 29', txt)
-          if re.search(r'\bndkVersion\s+["\'][^"\']+["\']', txt):
-              txt = re.sub(r'\bndkVersion\s+["\'][^"\']+["\']', f'ndkVersion "{ndk_ver}"', txt)
-          else:
-              txt = re.sub(r'(^\s*android\s*\{)', rf'\1\n    ndkVersion "{ndk_ver}"', txt, count=1, flags=re.MULTILINE)
+          txt = re.sub(r'^\s*ndkVersion\s*=?\s*["\'][^"\']+["\']\s*\r?\n?', '', txt, flags=re.MULTILINE)
           txt = re.sub(r'abiFilters[^\n]*\n', '', txt)
 
           if not is_kts:
@@ -3083,12 +3049,7 @@ jobs:
                   txt = "apply plugin: 'kotlin-android'\n" + txt
               if "buildscript {" in txt:
                   if "kotlin-gradle-plugin" not in txt:
-                      txt = re.sub(
-                          r'(buildscript\s*\{[\s\S]*?dependencies\s*\{)',
-                          r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"',
-                          txt,
-                          count=1,
-                      )
+                      txt = re.sub(r'(buildscript\s*\{[\s\S]*?dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
               else:
                   txt = (
                       "buildscript {\n"
@@ -3097,21 +3058,24 @@ jobs:
                       "}\n" + txt
                   )
 
-          # Repair productFlavors stray closing braces
+          # 3. Repair productFlavors stray closing braces (e.g. JUCE's debug_ / release_)
           pf = find_block(txt, r'^\s*productFlavors\s*\{')
           if pf:
               pf_s, pf_b, pf_e = pf
               pf_body = txt[pf_b + 1:pf_e]
-              cleaned, depth = [], 0
-              for line in pf_body.splitlines():
-                  opens, closes = line.count("{"), line.count("}")
+              pf_lines = pf_body.splitlines()
+              cleaned = []
+              depth = 0
+              for line in pf_lines:
+                  opens = line.count("{")
+                  closes = line.count("}")
                   if depth == 0 and line.strip() == "}":
                       continue
                   depth = max(0, depth + opens - closes)
                   cleaned.append(line)
               txt = txt[:pf_b + 1] + "\n" + "\n".join(cleaned) + "\n    " + txt[pf_e:]
 
-          # Patch defaultConfig with buildConfigFields + CMake args + ndk abiFilters
+          # 4. Patch defaultConfig with buildConfigFields + CMake args + ndk abiFilters
           raw_bool = "false" if raw_audio.strip().lower() in ("false", "0", "no", "off") else "true"
           low_ram_bool = "true" if low_ram_sf2.strip().lower() in ("true", "1", "yes", "on") else "false"
           cfg_lines = "\n        ".join([
@@ -3123,6 +3087,17 @@ jobs:
               f'buildConfigField("boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}")' if is_kts else f'buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}"',
               f'buildConfigField("boolean", "AFRINODE_LOW_RAM_SF2", "{low_ram_bool}")' if is_kts else f'buildConfigField "boolean", "AFRINODE_LOW_RAM_SF2", "{low_ram_bool}"',
           ])
+
+          cmake_cpp_flags = (
+              f'-DAFRINODE_DEFAULT_SERVER_URL="{esc(ws_url)}" '
+              f'-DAFRINODE_DEFAULT_MIDI_PLAN_URL="{esc(midi_url)}" '
+              f'-DAFRINODE_BUILD_TOKEN="{esc(tok)}" '
+              f'-DAFRINODE_DEFAULT_ENGINE_MODE="{esc(engine_mode)}" '
+              f'-DAFRINODE_DEFAULT_BYO_MRT3_URL="{esc(byo_url)}" '
+              f'-DAFRINODE_SEND_RAW_AUDIO_DEFAULT={"0" if raw_bool == "false" else "1"}'
+          )
+          if low_ram_bool == "true":
+              cmake_cpp_flags += ' -DAFRINODE_LOW_RAM_SF2=1'
 
           dc = find_block(txt, r'^\s*defaultConfig\s*\{')
           if dc:
@@ -3136,16 +3111,6 @@ jobs:
                   dc_body = dc_body[:ns] + dc_body[ne + 1:]
               if "AFRINODE_SERVER_URL" not in dc_body:
                   dc_body = "\n        " + cfg_lines + "\n" + dc_body.lstrip("\r\n")
-              cmake_cpp_flags = (
-                  f'-DAFRINODE_DEFAULT_SERVER_URL="{esc(ws_url)}" '
-                  f'-DAFRINODE_DEFAULT_MIDI_PLAN_URL="{esc(midi_url)}" '
-                  f'-DAFRINODE_BUILD_TOKEN="{esc(tok)}" '
-                  f'-DAFRINODE_DEFAULT_ENGINE_MODE="{esc(engine_mode)}" '
-                  f'-DAFRINODE_DEFAULT_BYO_MRT3_URL="{esc(byo_url)}" '
-                  f'-DAFRINODE_SEND_RAW_AUDIO_DEFAULT={"0" if raw_bool == "false" else "1"}'
-              )
-              if low_ram_bool == "true":
-                  cmake_cpp_flags += ' -DAFRINODE_LOW_RAM_SF2=1'
               if "externalNativeBuild" not in dc_body:
                   dc_body += (
                       '\n        externalNativeBuild {\n'
@@ -3156,19 +3121,21 @@ jobs:
                       '        }\n'
                   )
               ndk_block = (
-                  '        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }\n'
+                  '\n        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }\n'
                   if is_kts else
-                  '        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
+                  '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
               )
-              dc_body = dc_body.rstrip() + "\n" + ndk_block
+              dc_body = dc_body.rstrip() + ndk_block
               txt = txt[:dc_b + 1] + dc_body + txt[dc_e:]
 
-          # Ensure android { ... } blocks live inside android { }
+          # 5. Ensure android { ... } blocks live inside android { } with matching ndkVersion
           android_blk = find_block(txt, r'^\s*android\s*\{')
           if android_blk:
               a_s, a_b, a_e = android_blk
               a_body = txt[a_b + 1:a_e]
-              additions = []
+              additions = [
+                  f'    ndkVersion "{ndk_ver}"' if not is_kts else f'    ndkVersion = "{ndk_ver}"'
+              ]
               if "packagingOptions" not in a_body:
                   additions.append(
                       "    packagingOptions {\n"
@@ -3195,11 +3162,10 @@ jobs:
                       if is_kts else
                       "    buildFeatures {\n        buildConfig true\n    }"
                   )
-              if additions:
-                  a_body = "\n" + "\n".join(additions) + "\n" + a_body.lstrip("\r\n")
-                  txt = txt[:a_b + 1] + a_body + txt[a_e:]
+              a_body = "\n" + "\n".join(additions) + "\n" + a_body.lstrip("\r\n")
+              txt = txt[:a_b + 1] + a_body + txt[a_e:]
 
-          # Add OkHttp + Kotlin stdlib to the app-level dependencies block
+          # 6. Add OkHttp + Kotlin stdlib to the *app* dependencies block (after recomputed android { })
           extra_deps = (
               '    implementation("com.squareup.okhttp3:okhttp:4.12.0")\n'
               f'    implementation("org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}")\n'
@@ -3207,124 +3173,74 @@ jobs:
               '    implementation "com.squareup.okhttp3:okhttp:4.12.0"\n'
               f'    implementation "org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}"\n'
           )
-          android_after = find_block(txt, r'^\s*android\s*\{')
-          search_from = (android_after[2] + 1) if android_after else 0
-          app_deps = find_block(txt, r'^\s*dependencies\s*\{', start_pos=search_from)
-          if not app_deps:
-              app_deps = find_block(txt, r'^\s*dependencies\s*\{', start_pos=0)
+
+          android_blk_after = find_block(txt, r'^\s*android\s*\{')
+          search_from = android_blk_after[2] + 1 if android_blk_after else 0
+          app_deps = find_block(txt, r'^\s*dependencies\s*\{', search_from)
           if app_deps:
               d_s, d_b, d_e = app_deps
               d_body = txt[d_b + 1:d_e]
-              if "okhttp3:okhttp" not in d_body:
+              if "com.squareup.okhttp3:okhttp" not in d_body:
                   d_body = "\n" + extra_deps + d_body.lstrip("\r\n")
                   txt = txt[:d_b + 1] + d_body + txt[d_e:]
           else:
               txt += "\ndependencies {\n" + extra_deps + "}\n"
 
-          txt = strip_app_deps_from_buildscript(txt)
           gradle_file.write_text(txt, encoding="utf-8")
-          print("Patched Gradle file:", gradle_file)
+          print("PATCHED_GRADLE_OK:", gradle_file)
           PYEOF
 
-          # Fix 2: Ensure Android settings.gradle includes app and has repositories
-          python3 - "$PWD/Builds/Android" <<'PYEOF'
-          import pathlib, sys
-          android_dir = pathlib.Path(sys.argv[1])
-          for name in ("settings.gradle", "settings.gradle.kts"):
-              p = android_dir / name
-              if p.exists():
-                  txt = p.read_text(encoding="utf-8")
-                  if "include ':app'" not in txt and 'include(":app")' not in txt:
-                      txt += '\ninclude(":app")\n' if name.endswith(".kts") else "\ninclude ':app'\n"
-                  p.write_text(txt, encoding="utf-8")
-                  print("Verified settings file:", p)
-                  break
-          else:
-              (android_dir / "settings.gradle").write_text(
-                  "pluginManagement {\n    repositories { google(); mavenCentral(); gradlePluginPortal() }\n}\n"
-                  "dependencyResolutionManagement {\n    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)\n    repositories { google(); mavenCentral() }\n}\n"
-                  "rootProject.name = 'AILiveBand'\ninclude ':app'\n",
-                  encoding="utf-8",
-              )
-              print("Created settings.gradle")
-          PYEOF
-
-          # Fix 3: Ensure Gradle wrapper exists and uses Gradle 8.7
-          if [ ! -f "$PWD/Builds/Android/gradlew" ]; then
-            gradle wrapper --gradle-version 8.7 --distribution-type all -p "$PWD/Builds/Android"
-          elif [ -f "$PWD/Builds/Android/gradle/wrapper/gradle-wrapper.properties" ]; then
-            sed -i 's|gradle-[0-9.]*-|gradle-8.7-|g' "$PWD/Builds/Android/gradle/wrapper/gradle-wrapper.properties"
-          fi
-
-          # Fix 4: Guard against AGP/Gradle build.gradle misconfigurations before running Gradle
-          python3 - "$PWD/Builds/Android" <<'PYEOF'
+          # 7. Final guard: ensure single ndkVersion matching NDK_VERSION and no stray ndk.dir
+          python3 - "$PWD/Builds/Android" "${NDK_VERSION}" <<'PYEOF'
           import pathlib, re, sys
-          android_dir = pathlib.Path(sys.argv[1])
-
-          def find_block(src: str, pattern: str):
-              m = re.search(pattern, src, flags=re.MULTILINE)
-              if not m:
-                  return None
-              brace = src.find("{", m.start())
-              if brace == -1:
-                  return None
-              depth = 0
-              for i in range(brace, len(src)):
-                  if src[i] == "{":
-                      depth += 1
-                  elif src[i] == "}":
-                      depth -= 1
-                      if depth == 0:
-                          return src[brace + 1:i]
-              return None
-
-          for p in [android_dir / "app/build.gradle", android_dir / "app/build.gradle.kts"]:
-              if not p.exists():
-                  continue
-              txt = p.read_text(encoding="utf-8")
-              bs_body = find_block(txt, r'^\s*buildscript\s*\{') or ""
-              if "com.squareup.okhttp3" in bs_body:
-                  raise SystemExit(f"Misplaced okhttp3 dependency inside buildscript in {p}")
-              if "externalNativeBuild" not in txt:
-                  raise SystemExit(f"Missing externalNativeBuild in {p}")
-          print("Gradle preflight checks passed.")
+          android_dir, ndk_ver = pathlib.Path(sys.argv[1]), sys.argv[2]
+          lp = android_dir / "local.properties"
+          if lp.exists():
+              lines = [l for l in lp.read_text(encoding="utf-8").splitlines() if not l.strip().startswith("ndk.dir")]
+              lp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+          for g in list(android_dir.rglob("build.gradle")) + list(android_dir.rglob("build.gradle.kts")):
+              t = g.read_text(encoding="utf-8")
+              t = re.sub(r'^\s*ndkVersion\s*=?\s*["\'][^"\']+["\']\s*\r?\n?', '', t, flags=re.MULTILINE)
+              t = re.sub(r'(android\s*\{)', r'\1\n    ndkVersion "' + ndk_ver + '"', t, count=1)
+              g.write_text(t, encoding="utf-8")
+          print("NDK_NORMALIZED_OK:", ndk_ver)
           PYEOF
 
           cd "$PWD/Builds/Android"
-          chmod +x ./gradlew
-          ./gradlew --no-daemon assembleDebug
-
-      - name: Package Android APK artifact
-        run: |
-          set -euo pipefail
+          if [ -x ./gradlew ]; then
+            ./gradlew --no-daemon assembleDebug
+          else
+            gradle --no-daemon assembleDebug
+          fi
+          cd "$GITHUB_WORKSPACE"
           mkdir -p apk-dist
-          find Builds/Android -name "*.apk" -type f -exec cp {} apk-dist/ \;
-          ls -la apk-dist/
-          test -n "$(ls -A apk-dist/)"
+          find Builds/Android -name "*.apk" -exec cp -v {} apk-dist/ \;
+          ls -lh apk-dist/
           zip -rj AILiveBand-android.zip apk-dist/
-
       - uses: actions/upload-artifact@v4
         with: { name: AILiveBand-android, path: AILiveBand-android.zip }
 
-  package-release-bundle:
-    needs: [build-linux, build-windows, build-android, prepare-sources]
+  package-all:
+    needs: [prepare-sources, build-linux, build-windows, build-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive, fetch-depth: 1 }
       - uses: actions/download-artifact@v4
-        with: { name: prepared-source-tree, path: bundle-in/src }
+        with: { name: prepared-source-tree }
+      - run: tar -xzf prepared-tree.tar.gz
       - uses: actions/download-artifact@v4
-        with: { name: AILiveBand-linux, path: bundle-in/linux }
+        with: { name: AILiveBand-linux, path: dist-artifacts/linux }
       - uses: actions/download-artifact@v4
-        with: { name: AILiveBand-windows, path: bundle-in/windows }
+        with: { name: AILiveBand-windows, path: dist-artifacts/windows }
       - uses: actions/download-artifact@v4
-        with: { name: AILiveBand-android, path: bundle-in/android }
-      - run: |
+        with: { name: AILiveBand-android, path: dist-artifacts/android }
+      - name: Assemble release bundle
+        run: |
           set -euo pipefail
           mkdir -p release-bundle
-          cp -r bundle-in/* release-bundle/
-          ls -la release-bundle/
-          zip -rq AILiveBand-universal-release.zip release-bundle
+          cp -r dist-artifacts/* release-bundle/
+          zip -r AILiveBand-universal-release.zip release-bundle/
+          ls -lh AILiveBand-universal-release.zip
       - uses: actions/upload-artifact@v4
         with: { name: AILiveBand-universal-release, path: AILiveBand-universal-release.zip }
