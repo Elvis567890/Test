@@ -2633,6 +2633,10 @@ jobs:
                 <FILE id="f29" name="BandFrameTempoHelper.h" compile="0" resource="0" file="Source/BandFrameTempoHelper.h"/>
                 <FILE id="f30" name="BandFrameParseSnippet.h" compile="0" resource="0" file="Source/BandFrameParseSnippet.h"/>
               </GROUP>
+              <GROUP id="g3" name="AndroidBridge">
+                <FILE id="f31" name="AndroidWsBridge.h" compile="0" resource="0" file="android_bridge/cpp/AndroidWsBridge.h"/>
+                <FILE id="f32" name="AndroidWsBridge.cpp" compile="1" resource="0" file="android_bridge/cpp/AndroidWsBridge.cpp"/>
+              </GROUP>
               <GROUP id="g2" name="BinaryData">
                 <FILE id="f25" name="SoundFont.sf2" compile="0" resource="1" file="assets/SoundFont.sf2"/>
               </GROUP>
@@ -2817,7 +2821,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v46-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v47-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2877,8 +2881,15 @@ jobs:
           tree.write(jucer_path, encoding="utf-8", xml_declaration=True)
           PYEOF
 
-          rm -rf "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/app/build.gradle.kts"
+          rm -rf "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/app/build.gradle.kts" "$PWD/Builds/Android/app/.cxx"
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
+
+          APP_SRC_JAVA="$PWD/Builds/Android/app/src/main/java/com/ailive/band"
+          APP_SRC_CPP="$PWD/Builds/Android/app/src/main/cpp/ws_bridge"
+          mkdir -p "$APP_SRC_JAVA" "$APP_SRC_CPP"
+          cp "$PWD/android_bridge/java/com/ailive/band/OkHttpWsBridge.kt" "$APP_SRC_JAVA/OkHttpWsBridge.kt"
+          cp "$PWD/android_bridge/cpp/AndroidWsBridge.h" "$APP_SRC_CPP/AndroidWsBridge.h"
+          cp "$PWD/android_bridge/cpp/AndroidWsBridge.cpp" "$APP_SRC_CPP/AndroidWsBridge.cpp"
 
           python3 - "$PWD/Builds/Android" <<'PYEOF'
           import pathlib, re, sys
@@ -2891,6 +2902,7 @@ jobs:
               "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp",
               "${CMAKE_CURRENT_SOURCE_DIR}/../../android_bridge/cpp",
           ]
+          bridge_src = "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/ws_bridge/AndroidWsBridge.cpp"
           for cmake_file in cmake_files:
               txt = cmake_file.read_text(encoding="utf-8")
               if re.search(r"target_include_directories\s*\(\s*juce_jni", txt):
@@ -2903,6 +2915,16 @@ jobs:
                   txt = re.sub(r"target_include_directories\s*\(\s*juce_jni[\s\S]*?\)", inject_inc, txt, count=1)
               else:
                   txt += "\ntarget_include_directories(juce_jni PRIVATE\n  " + "\n  ".join(inc_paths) + "\n)\n"
+              if "AndroidWsBridge.cpp" not in txt:
+                  if re.search(r"target_sources\s*\(\s*juce_jni", txt):
+                      txt = re.sub(
+                          r"(target_sources\s*\(\s*juce_jni[\s\S]*?)(\))",
+                          rf"\1\n  {bridge_src}\n\2",
+                          txt,
+                          count=1,
+                      )
+                  else:
+                      txt += f"\ntarget_sources(juce_jni PRIVATE\n  {bridge_src}\n)\n"
               cmake_file.write_text(txt, encoding="utf-8")
           PYEOF
 
@@ -2920,13 +2942,6 @@ jobs:
                   p = ET.Element("uses-permission"); p.set(f"{{{NS}}}name", perm); root.insert(0, p)
           tree.write(path, encoding="utf-8", xml_declaration=True)
           PYEOF
-
-          APP_SRC_JAVA="$PWD/Builds/Android/app/src/main/java/com/ailive/band"
-          APP_SRC_CPP="$PWD/Builds/Android/app/src/main/cpp/ws_bridge"
-          mkdir -p "$APP_SRC_JAVA" "$APP_SRC_CPP"
-          cp "$PWD/android_bridge/java/com/ailive/band/OkHttpWsBridge.kt" "$APP_SRC_JAVA/OkHttpWsBridge.kt"
-          cp "$PWD/android_bridge/cpp/AndroidWsBridge.h" "$APP_SRC_CPP/AndroidWsBridge.h"
-          cp "$PWD/android_bridge/cpp/AndroidWsBridge.cpp" "$APP_SRC_CPP/AndroidWsBridge.cpp"
 
           python3 - "$PWD/Builds/Android" <<'PYEOF'
           import pathlib, sys
@@ -3179,41 +3194,28 @@ jobs:
           if app_deps:
               d_s, d_b, d_e = app_deps
               d_body = txt[d_b + 1:d_e]
-              if "com.squareup.okhttp3:okhttp" not in d_body:
+              if "okhttp3:okhttp" not in d_body:
                   d_body = "\n" + extra_deps + d_body.lstrip("\r\n")
-                  txt = txt[:d_b + 1] + d_body + txt[d_e:]
+              txt = txt[:d_b + 1] + d_body + txt[d_e:]
           else:
               txt += "\ndependencies {\n" + extra_deps + "}\n"
 
-          gradle_file.write_text(txt, encoding="utf-8")
-          print("PATCHED_GRADLE_OK:", gradle_file)
-          PYEOF
+          # 7. Ensure repositories include mavenCentral() and google()
+          if "mavenCentral()" not in txt:
+              txt = "allprojects { repositories { google(); mavenCentral() } }\n" + txt
 
-          # 7. Final guard: ensure single ndkVersion matching NDK_VERSION and no stray ndk.dir
-          python3 - "$PWD/Builds/Android" "${NDK_VERSION}" <<'PYEOF'
-          import pathlib, re, sys
-          android_dir, ndk_ver = pathlib.Path(sys.argv[1]), sys.argv[2]
-          lp = android_dir / "local.properties"
-          if lp.exists():
-              lines = [l for l in lp.read_text(encoding="utf-8").splitlines() if not l.strip().startswith("ndk.dir")]
-              lp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-          for gf in list(android_dir.rglob("build.gradle")) + list(android_dir.rglob("build.gradle.kts")):
-              txt = gf.read_text(encoding="utf-8")
-              txt = re.sub(r'^\s*ndkVersion\s*=?\s*["\'][^"\']+["\']\s*\r?\n?', '', txt, flags=re.MULTILINE)
-              txt = re.sub(r'(android\s*\{)', r'\1\n    ndkVersion "' + ndk_ver + '"', txt, count=1)
-              gf.write_text(txt, encoding="utf-8")
+          gradle_file.write_text(txt, encoding="utf-8")
           PYEOF
 
           cd "$PWD/Builds/Android"
-          chmod +x gradlew || true
-          GRADLE_CMD="./gradlew"
-          [ -x "./gradlew" ] || GRADLE_CMD="gradle"
-          "$GRADLE_CMD" --no-daemon assembleDebug
-
+          gradle --no-daemon --stacktrace assembleDebug assembleRelease
           cd "$OLDPWD"
           mkdir -p apk-dist
           find Builds/Android -name "*.apk" -exec cp -v {} apk-dist/ \;
           ls -lh apk-dist/
-          zip -rj AILiveBand-android.zip apk-dist/*.apk
-      - uses: actions/upload-artifact@v4
-        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
+
+      - name: Upload Android APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AILiveBand-android
+          path: apk-dist/*.apk
