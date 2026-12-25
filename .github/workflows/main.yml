@@ -2821,7 +2821,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v47-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v48-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2862,6 +2862,22 @@ jobs:
           fi
           echo "PROJUCER_BIN=$PROJUCER_BIN" >> "$GITHUB_ENV"
           echo "MODULES_DIR=$JUCE_SRC/modules" >> "$GITHUB_ENV"
+
+      - name: Ensure Android debug keystore exists
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkeypair \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
       - name: Generate JUCE Android project, inject OkHttp WSS bridge, and build APK
         run: |
@@ -3189,8 +3205,8 @@ jobs:
           )
 
           android_blk_after = find_block(txt, r'^\s*android\s*\{')
-          search_from = android_blk_after[2] + 1 if android_blk_after else 0
-          app_deps = find_block(txt, r'^\s*dependencies\s*\{', search_from)
+          search_from = (android_blk_after[2] + 1) if android_blk_after else 0
+          app_deps = find_block(txt, r'^\s*dependencies\s*\{', start_pos=search_from)
           if app_deps:
               d_s, d_b, d_e = app_deps
               d_body = txt[d_b + 1:d_e]
@@ -3200,22 +3216,45 @@ jobs:
           else:
               txt += "\ndependencies {\n" + extra_deps + "}\n"
 
-          # 7. Ensure repositories include mavenCentral() and google()
-          if "mavenCentral()" not in txt:
-              txt = "allprojects { repositories { google(); mavenCentral() } }\n" + txt
-
           gradle_file.write_text(txt, encoding="utf-8")
+          print("PATCHED_GRADLE_OK:", gradle_file)
           PYEOF
 
-          cd "$PWD/Builds/Android"
-          gradle --no-daemon --stacktrace assembleDebug assembleRelease
-          cd "$OLDPWD"
-          mkdir -p apk-dist
-          find Builds/Android -name "*.apk" -exec cp -v {} apk-dist/ \;
-          ls -lh apk-dist/
+          # 7. Ensure root settings.gradle includes repositories for Kotlin/OkHttp resolution
+          ROOT_SETTINGS="$PWD/Builds/Android/settings.gradle"
+          if [ ! -f "$ROOT_SETTINGS" ] && [ -f "$PWD/Builds/Android/settings.gradle.kts" ]; then
+            ROOT_SETTINGS="$PWD/Builds/Android/settings.gradle.kts"
+          fi
+          if [ -f "$ROOT_SETTINGS" ] && ! grep -q "mavenCentral" "$ROOT_SETTINGS"; then
+            python3 - "$ROOT_SETTINGS" <<'PYEOF'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = p.read_text(encoding="utf-8")
+          repo_block = (
+              "dependencyResolutionManagement {\n"
+              "    repositoriesMode.set(RepositoriesMode.PREFER_PROJECT)\n"
+              "    repositories { google(); mavenCentral() }\n"
+              "}\n"
+          )
+          p.write_text(repo_block + txt, encoding="utf-8")
+          PYEOF
+          fi
 
-      - name: Upload Android APK artifacts
-        uses: actions/upload-artifact@v4
+          # 8. Build debug and release APKs with Gradle
+          cd "$PWD/Builds/Android"
+          chmod +x gradlew || true
+          GRADLE_CMD="./gradlew"
+          [ -x "./gradlew" ] || GRADLE_CMD="gradle"
+          "$GRADLE_CMD" --no-daemon assembleDebug assembleRelease
+
+          # 9. Package APKs into apk-dist and AILiveBand-android.zip
+          mkdir -p "$GITHUB_WORKSPACE/apk-dist"
+          find app/build/outputs/apk -name "*.apk" -exec cp -v {} "$GITHUB_WORKSPACE/apk-dist/" \;
+          ls -lh "$GITHUB_WORKSPACE/apk-dist/"
+          cd "$GITHUB_WORKSPACE"
+          zip -rj AILiveBand-android.zip apk-dist/*.apk
+
+      - uses: actions/upload-artifact@v4
         with:
           name: AILiveBand-android
-          path: apk-dist/*.apk
+          path: AILiveBand-android.zip
