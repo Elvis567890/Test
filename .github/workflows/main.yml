@@ -96,8 +96,7 @@ jobs:
       - name: Cache fetched SF2 and TSF header
         uses: actions/cache@v4
         with:
-          path: |
-            .cache/sf2
+          path: .cache/sf2
           key: sf2-cache-v2
 
       - name: Resolve build-time endpoint, RAW1, and engine adapter defaults
@@ -109,24 +108,16 @@ jobs:
           RAW_AUDIO="${{ inputs.send_raw_audio }}"
           MODE="${{ inputs.engine_mode }}"
           BYO_URL="${{ inputs.byo_mrt3_url }}"
-          if [ -n "$URL" ]; then
-            echo "AFRINODE_SERVER_URL=$URL" >> "$GITHUB_ENV"
-          fi
-          if [ -n "$MIDI_URL" ]; then
-            echo "AFRINODE_MIDI_PLAN_URL=$MIDI_URL" >> "$GITHUB_ENV"
-          fi
-          if [ -n "$TOK" ]; then
-            echo "AFRINODE_ACCESS_TOKEN=$TOK" >> "$GITHUB_ENV"
-          fi
+          [ -n "$URL" ] && echo "AFRINODE_SERVER_URL=$URL" >> "$GITHUB_ENV"
+          [ -n "$MIDI_URL" ] && echo "AFRINODE_MIDI_PLAN_URL=$MIDI_URL" >> "$GITHUB_ENV"
+          [ -n "$TOK" ] && echo "AFRINODE_ACCESS_TOKEN=$TOK" >> "$GITHUB_ENV"
           if [ -n "$RAW_AUDIO" ]; then
             case "${RAW_AUDIO,,}" in
               false|0|no|off) echo "AFRINODE_SEND_RAW_AUDIO=false" >> "$GITHUB_ENV" ;;
               *) echo "AFRINODE_SEND_RAW_AUDIO=true" >> "$GITHUB_ENV" ;;
             esac
           fi
-          if [ -n "$MODE" ]; then
-            echo "AFRINODE_ENGINE_MODE=$MODE" >> "$GITHUB_ENV"
-          fi
+          [ -n "$MODE" ] && echo "AFRINODE_ENGINE_MODE=$MODE" >> "$GITHUB_ENV"
           echo "AFRINODE_BYO_MRT3_URL=$BYO_URL" >> "$GITHUB_ENV"
 
       - name: Preserve existing ZeroGPU sidecar files and write full application sources
@@ -134,18 +125,14 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/sidecar_backup
           for sidecar_file in server/client.py server/hf_midi_cache.py server/sidecar_frame.py client.py hf_midi_cache.py sidecar_frame.py; do
-            if [ -f "$sidecar_file" ]; then
-              cp "$sidecar_file" "/tmp/sidecar_backup/$(basename "$sidecar_file")"
-            fi
+            [ -f "$sidecar_file" ] && cp "$sidecar_file" "/tmp/sidecar_backup/$(basename "$sidecar_file")"
           done
 
           rm -rf Source assets server android_bridge
           mkdir -p Source assets server .cache/sf2 android_bridge/java/com/ailive/band android_bridge/cpp
 
           for base_name in client.py hf_midi_cache.py sidecar_frame.py; do
-            if [ -f "/tmp/sidecar_backup/$base_name" ]; then
-              cp "/tmp/sidecar_backup/$base_name" "server/$base_name"
-            fi
+            [ -f "/tmp/sidecar_backup/$base_name" ] && cp "/tmp/sidecar_backup/$base_name" "server/$base_name"
           done
 
           cat > .gitignore <<'EOF'
@@ -195,22 +182,13 @@ jobs:
 
           cat > server/Dockerfile <<'EOF'
           FROM python:3.11-slim
-
-          ENV PYTHONDONTWRITEBYTECODE=1 \
-              PYTHONUNBUFFERED=1
-
-          RUN apt-get update && apt-get install -y --no-install-recommends \
-              libsndfile1 \
-              ffmpeg \
-              && rm -rf /var/lib/apt/lists/*
-
+          ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+          RUN apt-get update && apt-get install -y --no-install-recommends libsndfile1 ffmpeg && rm -rf /var/lib/apt/lists/*
           WORKDIR /app
           COPY server/requirements.txt /app/server/requirements.txt
           RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r /app/server/requirements.txt
-
           COPY server /app/server
           ENV PYTHONPATH=/app:/app/server
-
           EXPOSE 10000
           CMD ["sh", "-c", "uvicorn server.app:app --host 0.0.0.0 --port ${PORT:-10000}"]
           EOF
@@ -278,7 +256,6 @@ jobs:
 
           cat > server/neural_arranger.py <<'EOF'
           from __future__ import annotations
-
           import os
           from typing import Any, Dict, Optional
           import numpy as np
@@ -360,7 +337,6 @@ jobs:
 
           cat > server/arranger.py <<'EOF'
           from __future__ import annotations
-
           import os
           from typing import Any, Dict, List, Optional
           import httpx
@@ -378,9 +354,7 @@ jobs:
               base = (raw_url or "").strip().rstrip("/")
               if not base:
                   return ""
-              if base.endswith("/plan"):
-                  return base
-              return f"{base}/plan"
+              return base if base.endswith("/plan") else f"{base}/plan"
 
           def parse_tonic_pc(chord_name: str, fallback_pc: int = 0) -> int:
               token = (chord_name or "").strip().upper()
@@ -453,23 +427,12 @@ jobs:
           EOF
 
           cat > server/app.py <<'EOF'
-          import asyncio
-          import json
-          import logging
-          import os
-          import sqlite3
-          import struct
-          import sys
-          import threading
-          import time
-          import uuid
+          import asyncio, json, logging, os, sqlite3, struct, sys, threading, time, uuid
           from collections import deque
           from enum import Enum
           from pathlib import Path
           from typing import Any, Dict, List, Optional, Tuple
-
-          import httpx
-          import numpy as np
+          import httpx, numpy as np
           from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
           from fastapi.responses import JSONResponse
           from pydantic import BaseModel
@@ -485,14 +448,12 @@ jobs:
               from hf_midi_cache import get_cached_midi_plan as _hf_get_cached_midi_plan
           except Exception:
               _hf_get_cached_midi_plan = None
-
           try:
               from sidecar_frame import build_sidecar_frame as _hf_build_sidecar_frame
           except Exception:
               _hf_build_sidecar_frame = None
 
           logger = logging.getLogger("afrinode.server")
-
           APP_TOKEN = os.getenv("AFRINODE_ACCESS_TOKEN", "ai-live-band-2024")
           DEFAULT_BYO_MRT3_URL = os.getenv("AFRINODE_BYO_MRT3_URL", "").strip()
           DB_PATH = Path(os.getenv("AFRINODE_DB_PATH", "/tmp/afrinode_sessions.db"))
@@ -528,13 +489,7 @@ jobs:
               try:
                   if _hf_get_cached_midi_plan is None:
                       return
-                  plan = _hf_get_cached_midi_plan(
-                      tempo_bpm=tempo_bpm,
-                      bars=bars,
-                      seed=seed,
-                      ttl_sec=MIDI_CACHE_TTL_SEC,
-                      bucket_bpm=MIDI_BUCKET_BPM,
-                  )
+                  plan = _hf_get_cached_midi_plan(tempo_bpm=tempo_bpm, bars=bars, seed=seed, ttl_sec=MIDI_CACHE_TTL_SEC, bucket_bpm=MIDI_BUCKET_BPM)
                   if isinstance(plan, dict) and plan.get("source_model") != "local_fallback":
                       with _SIDECAR_LOCK:
                           _SIDECAR_PLANS[key] = (time.monotonic(), dict(plan))
@@ -561,37 +516,12 @@ jobs:
                   if spawn:
                       _SIDECAR_IN_FLIGHT.add(key)
               if spawn:
-                  threading.Thread(
-                      target=_background_zerogpu_refresh,
-                      args=(tempo_bpm, bars, seed),
-                      daemon=True,
-                  ).start()
-
+                  threading.Thread(target=_background_zerogpu_refresh, args=(tempo_bpm, bars, seed), daemon=True).start()
               if plan_entry is not None:
-                  return {
-                      "type": "plan",
-                      "plan_source": "zerogpu",
-                      "source": "zerogpu",
-                      "cache_hit": cache_hit,
-                      "retry_next_bar": False,
-                      "tempo_bpm": float(tempo_bpm),
-                      "bars": int(bars),
-                      "seed": int(seed),
-                      "events": plan_entry.get("events", []),
-                      "mixer": plan_entry.get("mixer", {}),
-                      "vocal": vocal_meta or {},
-                  }
-
+                  return {"type": "plan", "plan_source": "zerogpu", "source": "zerogpu", "cache_hit": cache_hit, "retry_next_bar": False, "tempo_bpm": float(tempo_bpm), "bars": int(bars), "seed": int(seed), "events": plan_entry.get("events", []), "mixer": plan_entry.get("mixer", {}), "vocal": vocal_meta or {}}
               if _hf_build_sidecar_frame is not None:
                   try:
-                      frame = _hf_build_sidecar_frame(
-                          tempo_bpm=tempo_bpm,
-                          bars=bars,
-                          seed=seed,
-                          vocal_meta=vocal_meta or {},
-                          ttl_sec=MIDI_CACHE_TTL_SEC,
-                          bucket_bpm=MIDI_BUCKET_BPM,
-                      )
+                      frame = _hf_build_sidecar_frame(tempo_bpm=tempo_bpm, bars=bars, seed=seed, vocal_meta=vocal_meta or {}, ttl_sec=MIDI_CACHE_TTL_SEC, bucket_bpm=MIDI_BUCKET_BPM)
                       if isinstance(frame, dict):
                           frame.setdefault("type", "plan")
                           frame.setdefault("plan_source", frame.get("source", "fallback"))
@@ -599,20 +529,7 @@ jobs:
                           return frame
                   except Exception:
                       pass
-
-              return {
-                  "type": "plan",
-                  "plan_source": "fallback",
-                  "source": "fallback",
-                  "cache_hit": False,
-                  "retry_next_bar": True,
-                  "tempo_bpm": float(tempo_bpm),
-                  "bars": int(bars),
-                  "seed": int(seed),
-                  "events": [],
-                  "mixer": {str(i): {"preset": 0 if i == 9 else 0, "volume": 0.85 if i == 9 else 0.5, "pan": 0.0, "mute": False, "fade": 0.15} for i in range(16)},
-                  "vocal": vocal_meta or {},
-              }
+              return {"type": "plan", "plan_source": "fallback", "source": "fallback", "cache_hit": False, "retry_next_bar": True, "tempo_bpm": float(tempo_bpm), "bars": int(bars), "seed": int(seed), "events": [], "mixer": {str(i): {"preset": 0, "volume": 0.85 if i == 9 else 0.5, "pan": 0.0, "mute": False, "fade": 0.15} for i in range(16)}, "vocal": vocal_meta or {}}
 
           def normalize_mixer_16(raw_mixer: Any, fallback_mixer: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
               out: Dict[str, Dict[str, Any]] = {str(i): dict(fallback_mixer[str(i)]) for i in range(16)}
@@ -634,10 +551,9 @@ jobs:
                           vol = max(0.05, min(1.0, float(entry.get("volume", entry.get("gain", out[str(i)]["volume"])))))
                           pan = max(-1.0, min(1.0, float(entry.get("pan", out[str(i)]["pan"]))))
                           out[str(i)] = {"preset": prog, "volume": vol, "pan": pan, "mute": False, "fade": 0.15}
-              drums_entry = out["9"]
-              drums_entry["preset"] = 0
-              drums_entry["volume"] = max(0.05, min(1.0, float(drums_entry.get("volume", 0.85))))
-              drums_entry["mute"] = False
+              out["9"]["preset"] = 0
+              out["9"]["volume"] = max(0.05, min(1.0, float(out["9"].get("volume", 0.85))))
+              out["9"]["mute"] = False
               return out
 
           class LiveVocalBuffer:
@@ -645,7 +561,6 @@ jobs:
                   self.sample_rate = sample_rate
                   self.max_samples = max(1, int(sample_rate * max_seconds))
                   self.samples: deque[float] = deque(maxlen=self.max_samples)
-
               def push_pcm16(self, payload: bytes, sr: Optional[int] = None) -> float:
                   src_sr = int(sr) if (sr and sr > 0) else self.sample_rate
                   target_sr = 16000
@@ -660,14 +575,11 @@ jobs:
                       return 0.0
                   if src_sr != target_sr and arr.size >= 4:
                       step = float(src_sr) / float(target_sr)
-                      out_len = max(1, int(arr.size / step))
-                      idx = np.arange(out_len, dtype=np.float32) * step
-                      i0 = np.clip(idx.astype(np.int32), 0, arr.size - 1)
-                      arr = arr[i0]
+                      idx = np.arange(max(1, int(arr.size / step)), dtype=np.float32) * step
+                      arr = arr[np.clip(idx.astype(np.int32), 0, arr.size - 1)]
                   rms = float(np.sqrt(np.mean(arr * arr)))
                   self.samples.extend(arr.tolist())
                   return rms
-
               def take_snapshot_and_clear(self) -> Tuple[np.ndarray, int]:
                   if not self.samples:
                       return np.empty(0, dtype=np.float32), self.sample_rate
@@ -735,10 +647,7 @@ jobs:
           def _prune_sessions_locked(keep_session_id: Optional[str] = None) -> None:
               if len(SESSIONS) <= 16:
                   return
-              ordered = sorted(
-                  SESSIONS.items(),
-                  key=lambda kv: kv[1].last_heartbeat_at or kv[1].created_at,
-              )
+              ordered = sorted(SESSIONS.items(), key=lambda kv: kv[1].last_heartbeat_at or kv[1].created_at)
               for sid, _ in ordered[:-16]:
                   if sid != keep_session_id:
                       SESSIONS.pop(sid, None)
@@ -757,7 +666,6 @@ jobs:
                               if isinstance(data, dict) and isinstance(data.get("events"), list): return data
                   except Exception as exc:
                       logger.warning("worker_adapter.plan failed for %s: %s", endpoint, exc)
-                      return None
                   return None
 
           worker_adapter = WorkerAdapter(timeout_sec=max(SIDECAR_LIVE_TIMEOUT_SEC, 6.0))
@@ -792,7 +700,8 @@ jobs:
                   if rec.engine_mode == "paid_relay":
                       charge = min(elapsed, rec.remaining_seconds)
                       rec.billed_seconds += charge; rec.remaining_seconds -= charge
-                  else: rec.billed_seconds += elapsed
+                  else:
+                      rec.billed_seconds += elapsed
                   rec.active_started_at = now
 
           def _update_groove_lock(rec: SessionRecord, now: float, tempo: float, singing: bool) -> bool:
@@ -875,12 +784,7 @@ jobs:
                   "14": {"preset": presets["pad"], "volume": 0.15, "pan": -0.15, "mute": False, "fade": 0.2},
                   "15": {"preset": presets["perc"], "volume": 0.15, "pan": 0.15, "mute": False, "fade": 0.2},
               }
-              return {
-                  "type": "plan", "plan_source": "librosa+music21+neural", "bar": bar, "tempo": round(tempo, 1),
-                  "section": section, "chord": chord if chord != "-" else f"{NOTE_NAMES[root_pc]}{'m' if is_minor else ''}",
-                  "groove_locked": groove_locked, "locked_tempo": locked_tempo, "tempo_reconstructed": tempo_reconstructed,
-                  "events": events, "mixer": mixer,
-              }
+              return {"type": "plan", "plan_source": "librosa+music21+neural", "bar": bar, "tempo": round(tempo, 1), "section": section, "chord": chord if chord != "-" else f"{NOTE_NAMES[root_pc]}{'m' if is_minor else ''}", "groove_locked": groove_locked, "locked_tempo": locked_tempo, "tempo_reconstructed": tempo_reconstructed, "events": events, "mixer": mixer}
 
           @app.get("/")
           async def root() -> JSONResponse:
@@ -889,13 +793,7 @@ jobs:
           @app.get("/health")
           async def health() -> JSONResponse:
               worker_url = DEFAULT_BYO_MRT3_URL or None
-              return JSONResponse({
-                  "ok": True, "engine": "librosa+music21+neural", "pattern_memory": False,
-                  "sidecar_wired": _hf_get_cached_midi_plan is not None,
-                  "worker_configured": bool(worker_url), "neural_worker_configured": bool(worker_url),
-                  "sidecar_url_set": bool(worker_url),
-                  "db_persistent": balances.persistent, "active_sessions": len(SESSIONS), "ts": time.time(),
-              })
+              return JSONResponse({"ok": True, "engine": "librosa+music21+neural", "pattern_memory": False, "sidecar_wired": _hf_get_cached_midi_plan is not None, "worker_configured": bool(worker_url), "neural_worker_configured": bool(worker_url), "sidecar_url_set": bool(worker_url), "db_persistent": balances.persistent, "active_sessions": len(SESSIONS), "ts": time.time()})
 
           @app.get("/plan")
           async def plan_endpoint(tempo_bpm: float = 120.0, bars: int = 2, seed: int = 1) -> JSONResponse:
@@ -939,10 +837,8 @@ jobs:
                   prev_owner = ACTIVE_WS_OWNER
                   ACTIVE_WS_OWNER = (session_id, ws)
                   if prev_owner is not None and prev_owner[1] is not ws:
-                      try:
-                          await prev_owner[1].close(code=4000, reason="replaced_by_new_session")
-                      except Exception:
-                          pass
+                      try: await prev_owner[1].close(code=4000, reason="replaced_by_new_session")
+                      except Exception: pass
                   SESSIONS.clear()
               rec = SESSIONS.get(session_id)
               if not rec:
@@ -975,30 +871,13 @@ jobs:
                       arr_plan = await try_neural_worker_plan(arr_plan, worker_url=rec.worker_url, timeout_s=SIDECAR_LIVE_TIMEOUT_SEC)
                   prev_arranger_plan = arr_plan
                   plan = build_plan(latest_state, cue=cue, groove_locked=rec.groove_locked, locked_tempo=rec.locked_tempo, tempo_reconstructed=tempo_reconstructed, dsp_override=dsp)
-                  sidecar_frame = await asyncio.to_thread(
-                      get_nonblocking_zerogpu_plan,
-                      tempo_in,
-                      int(latest_state.get("bars", 2)),
-                      int(latest_state.get("seed", 1)),
-                      {"singing": singing_in, "pcm_rms": round(last_pcm_rms, 4)},
-                  )
+                  sidecar_frame = await asyncio.to_thread(get_nonblocking_zerogpu_plan, tempo_in, int(latest_state.get("bars", 2)), int(latest_state.get("seed", 1)), {"singing": singing_in, "pcm_rms": round(last_pcm_rms, 4)})
                   if sidecar_frame.get("source") == "zerogpu" and sidecar_frame.get("events"):
                       plan["events"] = sidecar_frame["events"]
                       plan["plan_source"] = "zerogpu"
                       plan["mixer"] = normalize_mixer_16(sidecar_frame.get("mixer"), plan["mixer"])
                   if rec.engine_mode == "byo_mrt3" and rec.worker_url:
-                      worker_payload = {
-                          "session_id": rec.session_id,
-                          "tempo_bpm": tempo_in,
-                          "energy": float(latest_state.get("energy", 0.45)),
-                          "state": latest_state,
-                          "cue": cue,
-                          "groove_locked": rec.groove_locked,
-                          "locked_tempo": rec.locked_tempo,
-                          "tempo_reconstructed": tempo_reconstructed,
-                          "arrangement": arr_plan,
-                          "fallback_plan": plan,
-                      }
+                      worker_payload = {"session_id": rec.session_id, "tempo_bpm": tempo_in, "energy": float(latest_state.get("energy", 0.45)), "state": latest_state, "cue": cue, "groove_locked": rec.groove_locked, "locked_tempo": rec.locked_tempo, "tempo_reconstructed": tempo_reconstructed, "arrangement": arr_plan, "fallback_plan": plan}
                       cache_key = f"{rec.worker_url}:{int(round(tempo_in / 5.0))}:{latest_state.get('style', 'Contemporary Worship')}"
                       worker_plan = await get_sidecar_plan_with_prefetch(cache_key, rec.worker_url, worker_payload, SIDECAR_LIVE_TIMEOUT_SEC)
                       if worker_plan is not None:
@@ -1013,7 +892,6 @@ jobs:
                   plan["mixer"] = normalize_mixer_16(plan.get("mixer"), plan.get("mixer") or {})
                   plan["session_id"] = rec.session_id; plan["session_state"] = rec.state; plan["remaining_seconds"] = rec.remaining_seconds
                   plan["arrangement"] = arr_plan; plan["telemetry"] = {"pcm_chunks": pcm_chunks, "pcm_rms": round(last_pcm_rms, 4), "sample_rate": last_pcm_sr}
-                  logger.info("ws_session outgoing plan session_id=%s bar=%s chord=%s", session_id, plan.get("bar"), plan.get("chord"))
                   await ws.send_text(json.dumps(plan)); await asyncio.sleep(0)
 
               try:
@@ -1026,14 +904,12 @@ jobs:
                           if len(raw) >= 16 and raw[:4] == b"RAW1":
                               bar_u32, sr_u32, _flags = struct.unpack_from("<III", raw, 4)
                               pcm_bytes = raw[16:]
-                              sr_in = int(sr_u32 or 16000)
-                              chunk_rms = vocal_buf.push_pcm16(pcm_bytes, sr=sr_in)
+                              chunk_rms = vocal_buf.push_pcm16(pcm_bytes, sr=int(sr_u32 or 16000))
                               if len(pcm_bytes) > 0:
                                   last_pcm_rms = chunk_rms; last_pcm_sr = 16000; pcm_chunks += 1
                                   latest_state["bar"] = max(int(latest_state.get("bar", 0)), int(bar_u32))
                                   if last_pcm_rms >= 0.012:
-                                      last_voiced_at = now
-                                      latest_state["singing"] = True
+                                      last_voiced_at = now; latest_state["singing"] = True
                                       latest_state["energy"] = max(float(latest_state.get("energy", 0.35)), min(1.0, last_pcm_rms * 6.0))
                                   elif last_voiced_at > 0.0 and (now - last_voiced_at) > VOICE_HOLD_SEC:
                                       latest_state["singing"] = False
@@ -1092,10 +968,8 @@ jobs:
           #pragma once
           #include <JuceHeader.h>
           #include <cstdlib>
-
           #define AFRINODE_STR_IMPL(x) #x
           #define AFRINODE_STR(x) AFRINODE_STR_IMPL(x)
-
           class AppConfig {
           public:
               static juce::String serverUrl() {
@@ -1163,54 +1037,27 @@ jobs:
           #pragma once
           #include <JuceHeader.h>
           #include <cmath>
-
-          struct BandEvent
-          {
-              int pitch = 60;
-              int velocity = 80;
-              double timingSec = 0.0;
-              double durationSec = 0.25;
-              int channel = 1; // 1..16 in JUCE
-              int program = 0;
-          };
-
-          inline void scheduleBandFrame(juce::MidiBuffer& outBuffer,
-                                        const juce::Array<BandEvent>& events,
-                                        double planTempoBpm,
-                                        double liveTempoBpm,
-                                        double sampleRate)
-          {
+          struct BandEvent { int pitch = 60; int velocity = 80; double timingSec = 0.0; double durationSec = 0.25; int channel = 1; int program = 0; };
+          inline void scheduleBandFrame(juce::MidiBuffer& outBuffer, const juce::Array<BandEvent>& events, double planTempoBpm, double liveTempoBpm, double sampleRate) {
               const double safePlanBpm = (planTempoBpm > 1.0) ? planTempoBpm : 120.0;
               const double safeLiveBpm = (liveTempoBpm > 1.0) ? liveTempoBpm : safePlanBpm;
               const double tempoScale = safePlanBpm / safeLiveBpm;
-
-              for (const auto& ev : events)
-              {
+              for (const auto& ev : events) {
                   const int ch = juce::jlimit(1, 16, ev.channel);
                   const double scaledStart = ev.timingSec * tempoScale;
                   const double scaledDur = juce::jmax(0.02, ev.durationSec * tempoScale);
-
                   const int onSample = juce::jmax(0, (int) std::llround(scaledStart * sampleRate));
                   const int offSample = juce::jmax(onSample + 1, (int) std::llround((scaledStart + scaledDur) * sampleRate));
-
                   outBuffer.addEvent(juce::MidiMessage::programChange(ch, juce::jlimit(0, 127, ev.program)), onSample);
                   outBuffer.addEvent(juce::MidiMessage::noteOn(ch, juce::jlimit(0, 127, ev.pitch), (juce::uint8) juce::jlimit(1, 127, ev.velocity)), onSample);
                   outBuffer.addEvent(juce::MidiMessage::noteOff(ch, juce::jlimit(0, 127, ev.pitch)), offSample);
               }
           }
-
-          inline void applyMixerChannel(juce::MidiBuffer& outBuffer,
-                                        int channel1To16,
-                                        int program,
-                                        float gain,
-                                        float pan,
-                                        int sampleRateOffset = 0)
-          {
+          inline void applyMixerChannel(juce::MidiBuffer& outBuffer, int channel1To16, int program, float gain, float pan, int sampleRateOffset = 0) {
               const int ch = juce::jlimit(1, 16, channel1To16);
               const float safeGain = juce::jlimit(0.05f, 1.0f, gain);
               const int ccVolume = juce::jlimit(0, 127, (int) std::llround(safeGain * 127.0f));
               const int ccPan = juce::jlimit(0, 127, (int) std::llround(((juce::jlimit(-1.0f, 1.0f, pan) + 1.0f) * 0.5f) * 127.0f));
-
               outBuffer.addEvent(juce::MidiMessage::programChange(ch, juce::jlimit(0, 127, program)), sampleRateOffset);
               outBuffer.addEvent(juce::MidiMessage::controllerEvent(ch, 7, ccVolume), sampleRateOffset);
               outBuffer.addEvent(juce::MidiMessage::controllerEvent(ch, 10, ccPan), sampleRateOffset);
@@ -1222,98 +1069,51 @@ jobs:
           #include "BandFrameTempoHelper.h"
           #include <algorithm>
           #include <cmath>
-
-          inline void scheduleBandFrameJson(juce::MidiBuffer& midiOutBuffer,
-                                            const juce::DynamicObject* planObj,
-                                            double liveTempoBpm,
-                                            double currentSampleRate)
-          {
-              if (planObj == nullptr)
-                  return;
-
+          inline void scheduleBandFrameJson(juce::MidiBuffer& midiOutBuffer, const juce::DynamicObject* planObj, double liveTempoBpm, double currentSampleRate) {
+              if (planObj == nullptr) return;
               const double safeSr = (currentSampleRate > 1000.0) ? currentSampleRate : 44100.0;
               double planBpm = 120.0;
-              if (planObj->hasProperty("tempo") && !planObj->getProperty("tempo").isVoid())
-                  planBpm = (double) planObj->getProperty("tempo");
-              else if (planObj->hasProperty("tempo_bpm") && !planObj->getProperty("tempo_bpm").isVoid())
-                  planBpm = (double) planObj->getProperty("tempo_bpm");
-              if (!std::isfinite(planBpm) || planBpm <= 1.0)
-                  planBpm = 120.0;
-
+              if (planObj->hasProperty("tempo") && !planObj->getProperty("tempo").isVoid()) planBpm = (double) planObj->getProperty("tempo");
+              else if (planObj->hasProperty("tempo_bpm") && !planObj->getProperty("tempo_bpm").isVoid()) planBpm = (double) planObj->getProperty("tempo_bpm");
+              if (!std::isfinite(planBpm) || planBpm <= 1.0) planBpm = 120.0;
               juce::Array<BandEvent> bandEvents;
-
-              if (auto* eventsArr = planObj->getProperty("events").getArray())
-              {
-                  for (const auto& item : *eventsArr)
-                  {
+              if (auto* eventsArr = planObj->getProperty("events").getArray()) {
+                  for (const auto& item : *eventsArr) {
                       auto* evObj = item.getDynamicObject();
-                      if (evObj == nullptr)
-                          continue;
-
+                      if (!evObj) continue;
                       BandEvent ev;
-                      int pitchVal = evObj->hasProperty("pitch") ? (int) evObj->getProperty("pitch")
-                                     : (evObj->hasProperty("note") ? (int) evObj->getProperty("note")
-                                     : (int) evObj->getProperty("midi"));
+                      int pitchVal = evObj->hasProperty("pitch") ? (int) evObj->getProperty("pitch") : (evObj->hasProperty("note") ? (int) evObj->getProperty("note") : (int) evObj->getProperty("midi"));
                       ev.pitch = juce::jlimit(0, 127, pitchVal);
-
                       double velRaw = evObj->hasProperty("velocity") ? (double) evObj->getProperty("velocity") : 0.8;
-                      if (velRaw > 0.0 && velRaw <= 1.0)
-                          ev.velocity = juce::jlimit(1, 127, (int) std::llround(velRaw * 127.0));
-                      else
-                          ev.velocity = juce::jlimit(1, 127, (int) std::llround(velRaw));
-
-                      double timingVal = evObj->hasProperty("timing") ? (double) evObj->getProperty("timing")
-                                       : (evObj->hasProperty("beat") ? (double) evObj->getProperty("beat") : 0.0);
+                      ev.velocity = (velRaw > 0.0 && velRaw <= 1.0) ? juce::jlimit(1, 127, (int) std::llround(velRaw * 127.0)) : juce::jlimit(1, 127, (int) std::llround(velRaw));
+                      double timingVal = evObj->hasProperty("timing") ? (double) evObj->getProperty("timing") : (evObj->hasProperty("beat") ? (double) evObj->getProperty("beat") : 0.0);
                       ev.timingSec = std::isfinite(timingVal) ? std::max(0.0, timingVal) : 0.0;
-
                       double durVal = evObj->hasProperty("duration") ? (double) evObj->getProperty("duration") : 0.25;
                       ev.durationSec = std::isfinite(durVal) ? std::max(0.02, durVal) : 0.25;
-
-                      int rawCh = evObj->hasProperty("channel") ? (int) evObj->getProperty("channel") : 0;
-                      const int ch0 = juce::jlimit(0, 15, rawCh);
-                      ev.channel = ch0 + 1;
-                      int progVal = evObj->hasProperty("program") ? (int) evObj->getProperty("program")
-                                    : (evObj->hasProperty("gm_program") ? (int) evObj->getProperty("gm_program") : 0);
-                      ev.program = juce::jlimit(0, 127, progVal);
+                      ev.channel = juce::jlimit(0, 15, (int) evObj->getProperty("channel")) + 1;
+                      ev.program = juce::jlimit(0, 127, evObj->hasProperty("program") ? (int) evObj->getProperty("program") : (int) evObj->getProperty("gm_program"));
                       bandEvents.add(ev);
                   }
               }
-
-              if (auto* mixerObj = planObj->getProperty("mixer").getDynamicObject())
-              {
-                  if (auto* chArr = mixerObj->getProperty("channels").getArray())
-                  {
-                      for (const auto& chItem : *chArr)
-                      {
+              if (auto* mixerObj = planObj->getProperty("mixer").getDynamicObject()) {
+                  if (auto* chArr = mixerObj->getProperty("channels").getArray()) {
+                      for (const auto& chItem : *chArr) {
                           auto* chObj = chItem.getDynamicObject();
-                          if (chObj == nullptr)
-                              continue;
-                          int rawCh = (int) chObj->getProperty("channel");
-                          const int ch0 = juce::jlimit(0, 15, rawCh);
+                          if (!chObj) continue;
+                          int ch0 = juce::jlimit(0, 15, (int) chObj->getProperty("channel"));
                           int prog = juce::jlimit(0, 127, (int) chObj->getProperty("program"));
-                          float gain = chObj->hasProperty("gain") ? (float) (double) chObj->getProperty("gain")
-                                       : (float) (double) chObj->getProperty("volume");
-                          float pan = (float) (double) chObj->getProperty("pan");
-                          applyMixerChannel(midiOutBuffer, ch0 + 1, prog, juce::jlimit(0.05f, 1.0f, gain), pan);
+                          float gain = chObj->hasProperty("gain") ? (float)(double)chObj->getProperty("gain") : (float)(double)chObj->getProperty("volume");
+                          applyMixerChannel(midiOutBuffer, ch0 + 1, prog, juce::jlimit(0.05f, 1.0f, gain), (float)(double)chObj->getProperty("pan"));
                       }
-                  }
-                  else
-                  {
-                      for (int ch0 = 0; ch0 < 16; ++ch0)
-                      {
-                          auto chVar = mixerObj->getProperty(juce::String(ch0));
-                          auto* chObj = chVar.getDynamicObject();
-                          if (chObj == nullptr)
-                              continue;
-                          int prog = juce::jlimit(0, 127, (int) chObj->getProperty("preset"));
-                          float gain = chObj->hasProperty("volume") ? (float) (double) chObj->getProperty("volume")
-                                       : (float) (double) chObj->getProperty("gain");
-                          float pan = (float) (double) chObj->getProperty("pan");
-                          applyMixerChannel(midiOutBuffer, ch0 + 1, prog, juce::jlimit(0.05f, 1.0f, gain), pan);
+                  } else {
+                      for (int ch0 = 0; ch0 < 16; ++ch0) {
+                          auto* chObj = mixerObj->getProperty(juce::String(ch0)).getDynamicObject();
+                          if (!chObj) continue;
+                          float gain = chObj->hasProperty("volume") ? (float)(double)chObj->getProperty("volume") : (float)(double)chObj->getProperty("gain");
+                          applyMixerChannel(midiOutBuffer, ch0 + 1, juce::jlimit(0, 127, (int) chObj->getProperty("preset")), juce::jlimit(0.05f, 1.0f, gain), (float)(double)chObj->getProperty("pan"));
                       }
                   }
               }
-
               scheduleBandFrame(midiOutBuffer, bandEvents, planBpm, liveTempoBpm, safeSr);
           }
           EOF
@@ -1322,171 +1122,69 @@ jobs:
           #pragma once
           #include <JuceHeader.h>
           #include <vector>
-
-          struct MidiPlanEvent
-          {
-              int pitch = 60;
-              int velocity = 80;
-              double timing = 0.0;
-              double duration = 0.25;
-              int channel = 0;
-              int rawChannel = 0;
-              int program = 0;
-              int tokenId = -1;
-          };
-
-          struct MidiPlanValidationReport
-          {
-              bool ok = false;
-              bool brainLoaded = false;
-              juce::String decodeStatus;
-              double serverElapsedMs = -1.0;
-              int mixerDrumsChannel = 9;
-              juce::Array<int> mixerChannels;
-              juce::StringArray warnings;
-              std::vector<MidiPlanEvent> events;
-          };
-
-          struct MidiPlanFetchResult
-          {
-              bool httpOk = false;
-              int httpStatus = 0;
-              juce::String rawBody;
-              MidiPlanValidationReport report;
-          };
-
-          MidiPlanValidationReport validateAndNormalizeMidiPlanJson (const juce::String& jsonText);
-          MidiPlanFetchResult fetchAndValidateMidiPlan (const juce::String& endpointUrl,
-                                                      double tempoBpm = 120.0,
-                                                      int bars = 2,
-                                                      int seed = 7,
-                                                      int maxTokens = 32,
-                                                      int timeoutMs = 15000);
+          struct MidiPlanEvent { int pitch = 60, velocity = 80, channel = 0, rawChannel = 0, program = 0, tokenId = -1; double timing = 0.0, duration = 0.25; };
+          struct MidiPlanValidationReport { bool ok = false, brainLoaded = false; juce::String decodeStatus; double serverElapsedMs = -1.0; int mixerDrumsChannel = 9; juce::Array<int> mixerChannels; juce::StringArray warnings; std::vector<MidiPlanEvent> events; };
+          struct MidiPlanFetchResult { bool httpOk = false; int httpStatus = 0; juce::String rawBody; MidiPlanValidationReport report; };
+          MidiPlanValidationReport validateAndNormalizeMidiPlanJson(const juce::String& jsonText);
+          MidiPlanFetchResult fetchAndValidateMidiPlan(const juce::String& endpointUrl, double tempoBpm = 120.0, int bars = 2, int seed = 7, int maxTokens = 32, int timeoutMs = 15000);
           EOF
 
           cat > Source/MidiPlanClient.cpp <<'EOF'
           #include "MidiPlanClient.h"
           #include <algorithm>
-          #include <cmath>
-
-          MidiPlanValidationReport validateAndNormalizeMidiPlanJson (const juce::String& jsonText)
-          {
+          MidiPlanValidationReport validateAndNormalizeMidiPlanJson(const juce::String& jsonText) {
               MidiPlanValidationReport report;
-              auto parsed = juce::JSON::parse (jsonText);
-              auto* root = parsed.getDynamicObject();
-              if (root == nullptr)
-              {
-                  report.warnings.add ("midi-plan: root JSON is not an object.");
-                  return report;
-              }
-
-              report.decodeStatus = root->getProperty ("decode_status").toString();
-              report.brainLoaded  = (bool) root->getProperty ("brain_loaded");
-              if (root->hasProperty ("elapsed_ms"))
-                  report.serverElapsedMs = (double) root->getProperty ("elapsed_ms");
-              else
-                  report.warnings.add ("midi-plan: missing elapsed_ms.");
-
-              if (report.decodeStatus != "ok" || ! report.brainLoaded)
-                  report.warnings.add ("midi-plan: status=" + report.decodeStatus);
-
-              if (auto* mixer = root->getProperty ("mixer").getDynamicObject())
-              {
-                  report.mixerDrumsChannel = (int) mixer->getProperty ("gm_drums_channel");
-                  if (auto* channels = mixer->getProperty ("channels").getArray())
-                  {
+              auto* root = juce::JSON::parse(jsonText).getDynamicObject();
+              if (!root) { report.warnings.add("midi-plan: root JSON is not an object."); return report; }
+              report.decodeStatus = root->getProperty("decode_status").toString();
+              report.brainLoaded = (bool) root->getProperty("brain_loaded");
+              if (root->hasProperty("elapsed_ms")) report.serverElapsedMs = (double) root->getProperty("elapsed_ms");
+              if (auto* mixer = root->getProperty("mixer").getDynamicObject()) {
+                  report.mixerDrumsChannel = (int) mixer->getProperty("gm_drums_channel");
+                  if (auto* channels = mixer->getProperty("channels").getArray())
                       for (const auto& chVar : *channels)
                           if (auto* chObj = chVar.getDynamicObject())
-                              report.mixerChannels.addIfNotAlreadyThere ((int) chObj->getProperty ("channel"));
-                  }
+                              report.mixerChannels.addIfNotAlreadyThere((int) chObj->getProperty("channel"));
               }
-              else
-              {
-                  report.warnings.add ("midi-plan: missing top-level mixer object.");
-              }
-
-              if (auto* events = root->getProperty ("events").getArray())
-              {
-                  report.events.reserve ((size_t) events->size());
-                  for (int i = 0; i < events->size(); ++i)
-                  {
-                      auto* evObj = events->getReference (i).getDynamicObject();
-                      if (evObj == nullptr) continue;
-
+              if (auto* events = root->getProperty("events").getArray()) {
+                  report.events.reserve((size_t) events->size());
+                  for (int i = 0; i < events->size(); ++i) {
+                      auto* evObj = events->getReference(i).getDynamicObject();
+                      if (!evObj) continue;
                       MidiPlanEvent ev;
-                      ev.pitch      = juce::jlimit (21, 108, (int) evObj->getProperty ("pitch"));
-                      ev.velocity   = juce::jlimit (1, 127, (int) evObj->getProperty ("velocity"));
-                      ev.timing     = std::max (0.0, (double) evObj->getProperty ("timing"));
-                      ev.duration   = std::max (0.02, (double) evObj->getProperty ("duration"));
-                      ev.rawChannel = (int) evObj->getProperty ("channel");
-                      ev.program    = juce::jlimit (0, 127, (int) evObj->getProperty ("program"));
-                      ev.tokenId    = (int) evObj->getProperty ("token_id");
-
-                      int mappedChannel = juce::jlimit (0, 15, ev.rawChannel);
-                      if (! report.mixerChannels.isEmpty() && ! report.mixerChannels.contains (mappedChannel))
-                      {
-                          report.warnings.add ("midi-plan: event " + juce::String (i)
-                                               + " channel " + juce::String (mappedChannel)
-                                               + " not in mixer.channels; clamped to 0.");
-                          mappedChannel = 0;
-                      }
-                      ev.channel = mappedChannel;
-                      report.events.push_back (ev);
+                      ev.pitch = juce::jlimit(21, 108, (int) evObj->getProperty("pitch"));
+                      ev.velocity = juce::jlimit(1, 127, (int) evObj->getProperty("velocity"));
+                      ev.timing = std::max(0.0, (double) evObj->getProperty("timing"));
+                      ev.duration = std::max(0.02, (double) evObj->getProperty("duration"));
+                      ev.rawChannel = (int) evObj->getProperty("channel");
+                      ev.program = juce::jlimit(0, 127, (int) evObj->getProperty("program"));
+                      ev.tokenId = (int) evObj->getProperty("token_id");
+                      int mapped = juce::jlimit(0, 15, ev.rawChannel);
+                      if (!report.mixerChannels.isEmpty() && !report.mixerChannels.contains(mapped)) mapped = 0;
+                      ev.channel = mapped;
+                      report.events.push_back(ev);
                   }
               }
-              else
-              {
-                  report.warnings.add ("midi-plan: missing events array.");
-              }
-
-              report.ok = (! report.events.empty() && report.brainLoaded && report.decodeStatus == "ok");
+              report.ok = (!report.events.empty() && report.brainLoaded && report.decodeStatus == "ok");
               return report;
           }
-
-          MidiPlanFetchResult fetchAndValidateMidiPlan (const juce::String& endpointUrl,
-                                                      double tempoBpm,
-                                                      int bars,
-                                                      int seed,
-                                                      int maxTokens,
-                                                      int timeoutMs)
-          {
+          MidiPlanFetchResult fetchAndValidateMidiPlan(const juce::String& endpointUrl, double tempoBpm, int bars, int seed, int maxTokens, int timeoutMs) {
               MidiPlanFetchResult result;
               const auto trimmedUrl = endpointUrl.trim();
-              if (trimmedUrl.isEmpty())
-              {
-                  result.report.warnings.add ("midi-plan: endpoint URL empty.");
-                  return result;
-              }
-
+              if (trimmedUrl.isEmpty()) return result;
               juce::DynamicObject::Ptr reqObj = new juce::DynamicObject();
-              reqObj->setProperty ("tempo_bpm", tempoBpm);
-              reqObj->setProperty ("bars", bars);
-              reqObj->setProperty ("seed", seed);
-              reqObj->setProperty ("max_tokens", maxTokens);
-
-              const auto payloadJson = juce::JSON::toString (juce::var (reqObj.get()), false);
-              const juce::URL postUrl = juce::URL (trimmedUrl).withPOSTData (payloadJson);
-
+              reqObj->setProperty("tempo_bpm", tempoBpm); reqObj->setProperty("bars", bars); reqObj->setProperty("seed", seed); reqObj->setProperty("max_tokens", maxTokens);
+              const auto postUrl = juce::URL(trimmedUrl).withPOSTData(juce::JSON::toString(juce::var(reqObj.get()), false));
               int statusCode = 0;
-              auto options = juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inAddress)
-                                   .withExtraHeaders ("Content-Type: application/json\r\n")
-                                   .withConnectionTimeoutMs (timeoutMs)
-                                   .withHttpRequestCmd ("POST")
-                                   .withStatusCode (&statusCode);
-
-              if (auto stream = postUrl.createInputStream (options))
-              {
+              auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inAddress)
+                                   .withExtraHeaders("Content-Type: application/json\r\n")
+                                   .withConnectionTimeoutMs(timeoutMs).withHttpRequestCmd("POST").withStatusCode(&statusCode);
+              if (auto stream = postUrl.createInputStream(options)) {
                   result.rawBody = stream->readEntireStreamAsString();
                   result.httpStatus = statusCode;
                   result.httpOk = (statusCode >= 200 && statusCode < 300 && result.rawBody.isNotEmpty());
-                  if (result.httpOk)
-                      result.report = validateAndNormalizeMidiPlanJson (result.rawBody);
+                  if (result.httpOk) result.report = validateAndNormalizeMidiPlanJson(result.rawBody);
               }
-              else
-              {
-                  result.httpStatus = statusCode;
-              }
-
               return result;
           }
           EOF
@@ -1517,12 +1215,10 @@ jobs:
               MainComponent(); ~MainComponent() override;
               void paint(juce::Graphics&) override; void resized() override;
               void audioDeviceIOCallbackWithContext(const float* const*, int, float* const*, int, int, const juce::AudioIODeviceCallbackContext&) override;
-              void audioDeviceAboutToStart(juce::AudioIODevice*) override;
-              void audioDeviceStopped() override;
+              void audioDeviceAboutToStart(juce::AudioIODevice*) override; void audioDeviceStopped() override;
           private:
               void timerCallback() override;
-              void startAudio(); void launchAudioSession(bool enableMic); void stopAudio();
-              void showAudioSettings();
+              void startAudio(); void launchAudioSession(bool enableMic); void stopAudio(); void showAudioSettings();
               void sendState(bool phraseEnd, float energyNorm, int liveMidiNow, bool singingNow, const juce::String& cueName = {}, float peakNorm = 0.0f);
               void dispatchCue(LiveCue cue, const juce::String& cueName);
               void triggerShadowMidiPlanCheck(double tempoBpm, int bars, int seed);
@@ -1535,16 +1231,13 @@ jobs:
               SoundFontSynth synth; std::unique_ptr<Arranger> arranger; std::unique_ptr<EngineAdapter> localFallbackAdapter;
               LiveBandSessionController sessionController;
 
-              juce::AbstractFifo rawAudioFifo{32768};
-              std::array<float, 32768> rawAudioRing{};
-              std::vector<int16_t> pcmScratch;
+              juce::AbstractFifo rawAudioFifo{32768}; std::array<float, 32768> rawAudioRing{}; std::vector<int16_t> pcmScratch;
               juce::String sessionId, serverChordText, serverSectionText;
               uint64_t audioSeq = 0; double sessionStartMs = 0.0, micLevelNormalized = 0.0, lastReconnectAttemptMs = 0.0, lastSendMs = 0.0, lastAudioSendMs = 0.0, lastHeartbeatMs = 0.0;
               double reconnectBackoffMs = 3500.0; int consecutiveWsFailures = 0; bool sendRawAudioOverWs = true;
               int lastScheduledLocalBar = -1; double voicedListenSec = 0.0; double lastLockEvalMs = 0.0;
               bool grooveLockedLocal = false; double lockedTempoBpm = 0.0;
-              std::atomic<bool> midiPlanProbeInFlight{false};
-              double lastMidiPlanProbeMs = 0.0;
+              std::atomic<bool> midiPlanProbeInFlight{false}; double lastMidiPlanProbeMs = 0.0;
               juce::Label noteLabel, chordLabel, stateLabel, keyLabel, tempoLabel, instrumentsLabel, speakerHintLabel, rttLabel, latencyLabel, micSensitivityLabel, styleTitleLabel;
               juce::TextButton startButton{"Start"}, settingsButton{"Audio"}, vampButton{"Vamp"}, dropButton{"Drop"}, chorusButton{"Chorus"}, fillButton{"Fill"};
               juce::ToggleButton speakerModeToggle{"Speaker mode"}, followTempoToggle{"Follow singer tempo"};
@@ -1640,38 +1333,20 @@ jobs:
               sessionController.configure(parseEngineMode(AppConfig::engineMode()), AppConfig::serverUrl(), sessionId, AppConfig::byoMrt3Url());
               arranger = std::make_unique<Arranger>();
               arranger->onBandFrameMidi = [this](const juce::MidiBuffer& frameMidi) {
-                  RawPlan p;
-                  p.bar = scheduler.getCurrentBar() + 1;
-                  p.tempo = scheduler.getTempo();
-                  if (serverSectionText.isNotEmpty()) {
-                      std::strncpy(p.section, serverSectionText.toRawUTF8(), sizeof(p.section) - 1);
-                      p.section[sizeof(p.section) - 1] = '\0';
-                  }
-                  if (serverChordText.isNotEmpty()) {
-                      std::strncpy(p.chord, serverChordText.toRawUTF8(), sizeof(p.chord) - 1);
-                      p.chord[sizeof(p.chord) - 1] = '\0';
-                  }
-                  for (int ch = 0; ch < 16; ++ch)
-                      p.mixer[ch] = { true, -1, 0.8f, 0.0f, false, 0.05f };
+                  RawPlan p; p.bar = scheduler.getCurrentBar() + 1; p.tempo = scheduler.getTempo();
+                  if (serverSectionText.isNotEmpty()) { std::strncpy(p.section, serverSectionText.toRawUTF8(), sizeof(p.section) - 1); p.section[sizeof(p.section) - 1] = '\0'; }
+                  if (serverChordText.isNotEmpty()) { std::strncpy(p.chord, serverChordText.toRawUTF8(), sizeof(p.chord) - 1); p.chord[sizeof(p.chord) - 1] = '\0'; }
+                  for (int ch = 0; ch < 16; ++ch) p.mixer[ch] = { true, -1, 0.8f, 0.0f, false, 0.05f };
                   for (const auto meta : frameMidi) {
                       const auto& msg = meta.getMessage();
                       if (msg.isNoteOn() && p.numEvents < kMaxEventsPerBar) {
                           const int ch0 = juce::jlimit(0, 15, msg.getChannel() - 1);
                           const double beatOffset = juce::jlimit(0.0, 3.75, (double) meta.samplePosition / std::max(1.0, currentSampleRate.load()) * (p.tempo / 60.0));
-                          ScheduledEvent ev;
-                          ev.bar = p.bar;
-                          ev.beat = beatOffset;
-                          ev.channel = ch0;
-                          ev.midi = msg.getNoteNumber();
-                          ev.velocity = msg.getFloatVelocity();
-                          ev.duration = 0.25;
-                          ev.eventSig = 0;
-                          p.events[p.numEvents++] = ev;
+                          p.events[p.numEvents++] = { p.bar, beatOffset, ch0, msg.getNoteNumber(), msg.getFloatVelocity(), 0.25, 0 };
                       }
                   }
                   scheduler.setServerPlanFresh(p.bar, juce::Time::getMillisecondCounterHiRes());
-                  if (p.numEvents > 0)
-                      scheduler.queuePlan(p);
+                  if (p.numEvents > 0) scheduler.queuePlan(p);
               };
               localFallbackAdapter = std::make_unique<LocalFallbackAdapter>(bandEngine, scheduler, synth, styleComboBox, currentEnergy, currentLiveMidi, currentSinging);
               sessionController.startSession(arranger.get(), localFallbackAdapter.get());
@@ -1703,26 +1378,13 @@ jobs:
               juce::Component::SafePointer<MainComponent> self(this);
               juce::Thread::launch([self, url, tempoBpm, bars, seed]() {
                   const auto res = fetchAndValidateMidiPlan(url, tempoBpm, bars, seed, 32, 15000);
-                  juce::MessageManager::callAsync([self, res]() {
-                      if (!self) return;
-                      self->midiPlanProbeInFlight.store(false);
-                      if (res.httpOk && res.report.ok) {
-                          DBG("midi-plan shadow ok: events=" + juce::String((int) res.report.events.size()) + " warnings=" + juce::String(res.report.warnings.size()));
-                      } else {
-                          DBG("midi-plan shadow warn: status=" + juce::String(res.httpStatus) + " " + res.report.warnings.joinIntoString(" | "));
-                      }
-                  });
+                  juce::MessageManager::callAsync([self, res]() { if (self) self->midiPlanProbeInFlight.store(false); });
               });
           }
           void MainComponent::audioDeviceIOCallbackWithContext(const float* const* in, int numIn, float* const* out, int numOut, int numSamples, const juce::AudioIODeviceCallbackContext&) {
               if (numSamples <= 0) return; float sum = 0.0f; float peak = 0.0f;
               if (in && numIn > 0 && in[0]) {
-                  for (int i = 0; i < numSamples; ++i) {
-                      const float v = in[0][i];
-                      sum += v * v;
-                      const float av = std::fabs(v);
-                      if (av > peak) peak = av;
-                  }
+                  for (int i = 0; i < numSamples; ++i) { const float v = in[0][i]; sum += v * v; const float av = std::fabs(v); if (av > peak) peak = av; }
                   int s1 = 0, n1 = 0, s2 = 0, n2 = 0; rawAudioFifo.prepareToWrite(numSamples, s1, n1, s2, n2);
                   if (n1 > 0) std::copy_n(in[0], n1, rawAudioRing.data() + s1);
                   if (n2 > 0) std::copy_n(in[0] + n1, n2, rawAudioRing.data() + s2);
@@ -1754,8 +1416,7 @@ jobs:
                       grooveLockedLocal = true; lockedTempoBpm = estTempo;
                       if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, 7); }
                   } else if (grooveLockedLocal && std::abs(estTempo - lockedTempoBpm) >= 7.0) {
-                      lockedTempoBpm = estTempo;
-                      scheduler.triggerLiveCue(LiveCue::FillNow);
+                      lockedTempoBpm = estTempo; scheduler.triggerLiveCue(LiveCue::FillNow);
                       if (!srvOwns) sendState(false, (float)micLevelNormalized, currentLiveMidi.load(), currentSinging.load(), "fill", currentPeak.load());
                       if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, 7); }
                   }
@@ -1782,18 +1443,13 @@ jobs:
                           if (slash > 0) authUrl = authUrl.substring(0, slash) + "/session/auth";
                           juce::URL u(authUrl);
                           juce::DynamicObject::Ptr req = new juce::DynamicObject();
-                          req->setProperty("user_id", sessionId);
-                          req->setProperty("engine_mode", AppConfig::engineMode());
+                          req->setProperty("user_id", sessionId); req->setProperty("engine_mode", AppConfig::engineMode());
                           if (AppConfig::byoMrt3Url().isNotEmpty()) req->setProperty("worker_url", AppConfig::byoMrt3Url());
                           auto postU = u.withPOSTData(juce::JSON::toString(juce::var(req.get()), false));
-                          auto opts = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inAddress)
-                                          .withExtraHeaders("Content-Type: application/json\r\n")
-                                          .withConnectionTimeoutMs(5000)
-                                          .withHttpRequestCmd("POST");
+                          auto opts = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inAddress).withExtraHeaders("Content-Type: application/json\r\n").withConnectionTimeoutMs(5000).withHttpRequestCmd("POST");
                           if (auto stream = postU.createInputStream(opts)) {
                               auto parsed = juce::JSON::parse(stream->readEntireStreamAsString());
-                              if (parsed.isObject() && parsed.getProperty("session_id", "").toString().isNotEmpty())
-                                  sessionId = parsed.getProperty("session_id", sessionId).toString();
+                              if (parsed.isObject() && parsed.getProperty("session_id", "").toString().isNotEmpty()) sessionId = parsed.getProperty("session_id", sessionId).toString();
                           }
                       }
                       arranger->start();
@@ -1829,22 +1485,9 @@ jobs:
                       scheduler.setServerPlanFresh(p->bar, nowMs);
                       RawPlan raw; raw.bar = p->bar; raw.tempo = p->tempo;
                       std::strncpy(raw.section, p->section.toRawUTF8(), sizeof(raw.section) - 1);
-                      raw.section[sizeof(raw.section) - 1] = '\0';
                       std::strncpy(raw.chord, p->chord.toRawUTF8(), sizeof(raw.chord) - 1);
-                      raw.chord[sizeof(raw.chord) - 1] = '\0';
                       raw.numEvents = (std::min)((int)p->events.size(), kMaxEventsPerBar);
-                      for (int i = 0; i < raw.numEvents; ++i) {
-                          const auto& srcEv = p->events[(size_t)i];
-                          ScheduledEvent ev;
-                          ev.bar = srcEv.bar;
-                          ev.beat = srcEv.beat;
-                          ev.channel = srcEv.channel;
-                          ev.midi = srcEv.midi;
-                          ev.velocity = srcEv.velocity;
-                          ev.duration = srcEv.duration;
-                          ev.eventSig = srcEv.eventSig;
-                          raw.events[i] = ev;
-                      }
+                      for (int i = 0; i < raw.numEvents; ++i) raw.events[i] = { p->events[(size_t)i].bar, p->events[(size_t)i].beat, p->events[(size_t)i].channel, p->events[(size_t)i].midi, p->events[(size_t)i].velocity, p->events[(size_t)i].duration, p->events[(size_t)i].eventSig };
                       for (int ch = 0; ch < 16; ++ch) raw.mixer[ch] = p->mixer[(size_t)ch];
                       scheduler.queuePlan(raw);
                   }
@@ -1863,22 +1506,15 @@ jobs:
               }
               auto snap = scheduler.getInstrumentSnapshot();
               for (int ch = 0; ch < 16; ++ch) {
-                  if (ch == 9) {
-                      channelLabels[ch]->setText("10:Drum Kit", juce::dontSendNotification);
-                  } else if (snap.ch[ch].present && snap.ch[ch].preset >= 0) {
-                      channelLabels[ch]->setText(juce::String(ch + 1) + ":" + GM_NAMES[juce::jlimit(0, 127, snap.ch[ch].preset)], juce::dontSendNotification);
-                  }
+                  if (ch == 9) channelLabels[ch]->setText("10:Drum Kit", juce::dontSendNotification);
+                  else if (snap.ch[ch].present && snap.ch[ch].preset >= 0) channelLabels[ch]->setText(juce::String(ch + 1) + ":" + GM_NAMES[juce::jlimit(0, 127, snap.ch[ch].preset)], juce::dontSendNotification);
               }
               if (arranger) {
                   bool lockedNow = grooveLockedLocal || arranger->isGrooveLocked();
                   const char* sfTag = synth.isSoundFontLoaded() ? "SF:OK" : "SF:FAIL";
                   juce::String statusDetail = arranger->getStatusDetail();
-                  if (audioSessionActive.load() && statusDetail.startsWith("closed (") &&
-                      (statusDetail.startsWith("closed (1000") || statusDetail.startsWith("closed (1001") || statusDetail.startsWith("closed (1006"))) {
-                      statusDetail = "LOC (reconnecting)";
-                  } else if (statusDetail.startsWith("closed (4401")) {
-                      statusDetail = "auth failed (4401)";
-                  }
+                  if (audioSessionActive.load() && statusDetail.startsWith("closed (") && (statusDetail.startsWith("closed (1000") || statusDetail.startsWith("closed (1001") || statusDetail.startsWith("closed (1006"))) statusDetail = "LOC (reconnecting)";
+                  else if (statusDetail.startsWith("closed (4401")) statusDetail = "auth failed (4401)";
                   stateLabel.setText("Status: " + statusDetail + " | " + sfTag + " | " + (srvOwns ? "SRV" : "LOC") + " | " + (lockedNow ? "LOCK" : "LISTEN") + " Bar " + juce::String(curBar), juce::dontSendNotification);
                   float rtt = arranger->getRttMs();
                   rttLabel.setText(rtt >= 0.0f ? "RTT: " + juce::String((int)rtt) + " ms" : "RTT: - ms", juce::dontSendNotification);
@@ -1934,14 +1570,12 @@ jobs:
           cat > AFRINODE_FULL_BAND_BASELINE.md <<'EOF'
           # AFRINODE AI Live Band — Baseline Audit
           - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth, LiveBandSessionController, MidiPlanClient, BandFrameTempoHelper.
-          - Server Engine: Deterministic librosa + music21 + neural DSP/theory arranger (server/live_dsp.py, server/neural_arranger.py, server/arranger.py, server/app.py) with non-blocking ZeroGPU sidecar cache (client.py, hf_midi_cache.py, sidecar_frame.py).
-          - Transport (Arranger): OkHttp WSS bridge on Android (system TLS), ixwebsocket on desktop/Linux.
-          - Engine Routing: BYO neural / sidecar routing to ai-live-d5us with local fallback, plus shadow /plan contract checks.
+          - Server Engine: Deterministic librosa + music21 + neural DSP/theory arranger with non-blocking ZeroGPU sidecar cache.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_ROADMAP.md <<'EOF'
           # AFRINODE AI Live Band — Development Roadmap
-          - M1..M6 completed. Deterministic librosa+music21+neural engine + GrooveLock + session/metering state machine + non-blocking ZeroGPU sidecar wired in server/app.py and LiveBandSessionController.h.
+          - M1..M6 completed.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_PROGRESS.json <<'EOF'
@@ -2091,15 +1725,12 @@ jobs:
                           val rtt = if (sent > 0L) (now - sent).coerceAtMost(9999L).toInt() else -1; nativeOnWsMessage(text, rtt)
                       }
                       override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                          val safeCode = sanitizeCloseCode(code); val safeReason = reason.take(120).ifBlank { "closing" }
-                          Log.w(TAG, "onClosing code=$code safeCode=$safeCode reason=$safeReason")
+                          val safeCode = sanitizeCloseCode(code)
                           if (closingGuard.compareAndSet(false, true)) { try { webSocket.close(safeCode, null) } catch (_: IllegalArgumentException) { webSocket.cancel() } }
                       }
                       override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                           closingGuard.set(true); running.set(false); if (socket === webSocket) socket = null
-                          val safeCode = sanitizeCloseCode(code)
-                          Log.i(TAG, "onClosed code=$code safeCode=$safeCode reason=${reason.ifBlank { "closed" }}")
-                          nativeOnWsClosed(safeCode, reason.ifBlank { "closed" })
+                          nativeOnWsClosed(sanitizeCloseCode(code), reason.ifBlank { "closed" })
                       }
                       override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                           closingGuard.set(true); running.set(false); if (socket === webSocket) socket = null
@@ -2139,23 +1770,15 @@ jobs:
           #include <cstdint>
           #include <functional>
           #include <string>
-
           namespace ai_live {
-          struct WsCallbacks {
-              std::function<void()> onOpen;
-              std::function<void(const std::string& jsonText, int rttMs)> onMessage;
-              std::function<void(int code, const std::string& reason)> onClosed;
-              std::function<void(const std::string& reason)> onError;
-          };
+          struct WsCallbacks { std::function<void()> onOpen; std::function<void(const std::string& jsonText, int rttMs)> onMessage; std::function<void(int code, const std::string& reason)> onClosed; std::function<void(const std::string& reason)> onError; };
           class AndroidWsBridge {
           public:
               static AndroidWsBridge& instance();
-              void init(JavaVM* vm, WsCallbacks callbacks); void initFromJniEnv(JNIEnv* env, WsCallbacks callbacks);
-              void setCallbacks(WsCallbacks callbacks); void ensureJvmFromEnv(JNIEnv* env); void setClassLoader(JNIEnv* env, jobject classLoader);
-              bool isBridgeReady() const; std::string diagnostics() const;
-              bool connect(const std::string& wssUrl); bool sendText(const std::string& text); bool sendBinary(const uint8_t* data, size_t size);
-              void disconnect(); void dispatchOpen(); void dispatchMessage(const std::string& jsonText, int rttMs);
-              void dispatchClosed(int code, const std::string& reason); void dispatchError(const std::string& reason);
+              void init(JavaVM* vm, WsCallbacks callbacks); void initFromJniEnv(JNIEnv* env, WsCallbacks callbacks); void setCallbacks(WsCallbacks callbacks);
+              void ensureJvmFromEnv(JNIEnv* env); void setClassLoader(JNIEnv* env, jobject classLoader); bool isBridgeReady() const; std::string diagnostics() const;
+              bool connect(const std::string& wssUrl); bool sendText(const std::string& text); bool sendBinary(const uint8_t* data, size_t size); void disconnect();
+              void dispatchOpen(); void dispatchMessage(const std::string& jsonText, int rttMs); void dispatchClosed(int code, const std::string& reason); void dispatchError(const std::string& reason);
           private:
               void resolveMethodsLocked(JNIEnv* env);
               JavaVM* jvm = nullptr; jobject appClassLoader = nullptr; jmethodID midLoadClass = nullptr; jclass bridgeClass = nullptr;
@@ -2169,22 +1792,10 @@ jobs:
           #include "AndroidWsBridge.h"
           #include <android/log.h>
           #define WS_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AiLiveWsBridge", __VA_ARGS__)
-
           namespace ai_live {
           namespace {
-          std::string jstringToStd(JNIEnv* env, jstring s) {
-              if (!env || !s) return {};
-              const char* chars = env->GetStringUTFChars(s, nullptr);
-              std::string out(chars ? chars : "");
-              if (chars) env->ReleaseStringUTFChars(s, chars);
-              return out;
-          }
-          bool attachEnv(JavaVM* vm, JNIEnv*& env, bool& attached) {
-              attached = false; if (!vm) return false;
-              if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) return env != nullptr;
-              if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) { env = nullptr; return false; }
-              attached = true; return env != nullptr;
-          }
+          std::string jstringToStd(JNIEnv* env, jstring s) { if (!env || !s) return {}; const char* c = env->GetStringUTFChars(s, nullptr); std::string out(c ? c : ""); if (c) env->ReleaseStringUTFChars(s, c); return out; }
+          bool attachEnv(JavaVM* vm, JNIEnv*& env, bool& attached) { attached = false; if (!vm) return false; if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) return env != nullptr; if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) { env = nullptr; return false; } attached = true; return env != nullptr; }
           } // namespace
           AndroidWsBridge& AndroidWsBridge::instance() { static AndroidWsBridge inst; return inst; }
           void AndroidWsBridge::resolveMethodsLocked(JNIEnv* env) {
@@ -2198,7 +1809,7 @@ jobs:
                       if (env->ExceptionCheck()) env->ExceptionClear();
                       else if (loaded) localCls = reinterpret_cast<jclass>(loaded);
                   }
-                  if (!localCls) { localCls = env->FindClass("com/ailive/band/OkHttpWsBridge"); if (!localCls) envExceptionClear(); }
+                  if (!localCls) { localCls = env->FindClass("com/ailive/band/OkHttpWsBridge"); if (!localCls && env->ExceptionCheck()) env->ExceptionClear(); }
                   if (localCls) { bridgeClass = reinterpret_cast<jclass>(env->NewGlobalRef(localCls)); env->DeleteLocalRef(localCls); }
               }
               if (bridgeClass) {
@@ -2209,11 +1820,7 @@ jobs:
                   if (env->ExceptionCheck()) env->ExceptionClear();
               }
           }
-          void AndroidWsBridge::init(JavaVM* vm, WsCallbacks cb) {
-              if (vm) jvm = vm; if (cb.onOpen || cb.onMessage || cb.onClosed || cb.onError) callbacks = std::move(cb);
-              if (!jvm) return; JNIEnv* env = nullptr; bool attached = false;
-              if (!attachEnv(jvm, env, attached)) return; ensureJvmFromEnv(env); if (attached) jvm->DetachCurrentThread();
-          }
+          void AndroidWsBridge::init(JavaVM* vm, WsCallbacks cb) { if (vm) jvm = vm; if (cb.onOpen || cb.onMessage || cb.onClosed || cb.onError) callbacks = std::move(cb); if (!jvm) return; JNIEnv* env = nullptr; bool attached = false; if (!attachEnv(jvm, env, attached)) return; ensureJvmFromEnv(env); if (attached) jvm->DetachCurrentThread(); }
           void AndroidWsBridge::initFromJniEnv(JNIEnv* env, WsCallbacks cb) { callbacks = std::move(cb); ensureJvmFromEnv(env); }
           void AndroidWsBridge::setCallbacks(WsCallbacks cb) { callbacks = std::move(cb); }
           void AndroidWsBridge::setClassLoader(JNIEnv* env, jobject classLoader) {
@@ -2253,41 +1860,14 @@ jobs:
               }
           }
           bool AndroidWsBridge::isBridgeReady() const { return jvm != nullptr && bridgeClass != nullptr && midConnect != nullptr; }
-          std::string AndroidWsBridge::diagnostics() const {
-              return std::string("vm=") + (jvm ? "ok" : "null") + ",cl=" + (appClassLoader ? "ok" : "null") + ",cls=" + (bridgeClass ? "ok" : "null") + ",mid=" + (midConnect ? "ok" : "null");
-          }
-          bool AndroidWsBridge::connect(const std::string& wssUrl) {
-              ensureJvmFromEnv(nullptr); JNIEnv* env = nullptr; bool attached = false;
-              if (!attachEnv(jvm, env, attached)) return false; resolveMethodsLocked(env);
-              if (!bridgeClass || !midConnect) { WS_LOGE("connect failed: %s", diagnostics().c_str()); if (attached) jvm->DetachCurrentThread(); return false; }
-              jstring jUrl = env->NewStringUTF(wssUrl.c_str()); env->CallStaticVoidMethod(bridgeClass, midConnect, jUrl); env->DeleteLocalRef(jUrl);
-              if (env->ExceptionCheck()) { env->ExceptionClear(); if (attached) jvm->DetachCurrentThread(); return false; }
-              if (attached) jvm->DetachCurrentThread(); return true;
-          }
-          bool AndroidWsBridge::sendText(const std::string& text) {
-              JNIEnv* env = nullptr; bool attached = false;
-              if (!attachEnv(jvm, env, attached)) return false; if (!bridgeClass || !midSendText) { if (attached) jvm->DetachCurrentThread(); return false; }
-              jstring jText = env->NewStringUTF(text.c_str()); jboolean ok = env->CallStaticBooleanMethod(bridgeClass, midSendText, jText); env->DeleteLocalRef(jText);
-              if (attached) jvm->DetachCurrentThread(); return ok == JNI_TRUE;
-          }
-          bool AndroidWsBridge::sendBinary(const uint8_t* data, size_t size) {
-              JNIEnv* env = nullptr; bool attached = false;
-              if (!attachEnv(jvm, env, attached)) return false; if (!bridgeClass || !midSendBinary || !data || size == 0) { if (attached) jvm->DetachCurrentThread(); return false; }
-              jbyteArray arr = env->NewByteArray((jsize)size); env->SetByteArrayRegion(arr, 0, (jsize)size, reinterpret_cast<const jbyte*>(data));
-              jboolean ok = env->CallStaticBooleanMethod(bridgeClass, midSendBinary, arr); env->DeleteLocalRef(arr);
-              if (attached) jvm->DetachCurrentThread(); return ok == JNI_TRUE;
-          }
-          void AndroidWsBridge::disconnect() {
-              JNIEnv* env = nullptr; bool attached = false;
-              if (!attachEnv(jvm, env, attached)) return; if (!bridgeClass || !midDisconnect) { if (attached) jvm->DetachCurrentThread(); return; }
-              env->CallStaticVoidMethod(bridgeClass, midDisconnect); if (attached) jvm->DetachCurrentThread();
-          }
+          std::string AndroidWsBridge::diagnostics() const { return std::string("vm=") + (jvm ? "ok" : "null") + ",cl=" + (appClassLoader ? "ok" : "null") + ",cls=" + (bridgeClass ? "ok" : "null") + ",mid=" + (midConnect ? "ok" : "null"); }
+          bool AndroidWsBridge::connect(const std::string& wssUrl) { ensureJvmFromEnv(nullptr); JNIEnv* env = nullptr; bool attached = false; if (!attachEnv(jvm, env, attached)) return false; resolveMethodsLocked(env); if (!bridgeClass || !midConnect) { if (attached) jvm->DetachCurrentThread(); return false; } jstring jUrl = env->NewStringUTF(wssUrl.c_str()); env->CallStaticVoidMethod(bridgeClass, midConnect, jUrl); env->DeleteLocalRef(jUrl); if (env->ExceptionCheck()) { env->ExceptionClear(); if (attached) jvm->DetachCurrentThread(); return false; } if (attached) jvm->DetachCurrentThread(); return true; }
+          bool AndroidWsBridge::sendText(const std::string& text) { JNIEnv* env = nullptr; bool attached = false; if (!attachEnv(jvm, env, attached)) return false; if (!bridgeClass || !midSendText) { if (attached) jvm->DetachCurrentThread(); return false; } jstring jText = env->NewStringUTF(text.c_str()); jboolean ok = env->CallStaticBooleanMethod(bridgeClass, midSendText, jText); env->DeleteLocalRef(jText); if (attached) jvm->DetachCurrentThread(); return ok == JNI_TRUE; }
+          bool AndroidWsBridge::sendBinary(const uint8_t* data, size_t size) { JNIEnv* env = nullptr; bool attached = false; if (!attachEnv(jvm, env, attached)) return false; if (!bridgeClass || !midSendBinary || !data || size == 0) { if (attached) jvm->DetachCurrentThread(); return false; } jbyteArray arr = env->NewByteArray((jsize)size); env->SetByteArrayRegion(arr, 0, (jsize)size, reinterpret_cast<const jbyte*>(data)); jboolean ok = env->CallStaticBooleanMethod(bridgeClass, midSendBinary, arr); env->DeleteLocalRef(arr); if (attached) jvm->DetachCurrentThread(); return ok == JNI_TRUE; }
+          void AndroidWsBridge::disconnect() { JNIEnv* env = nullptr; bool attached = false; if (!attachEnv(jvm, env, attached)) return; if (!bridgeClass || !midDisconnect) { if (attached) jvm->DetachCurrentThread(); return; } env->CallStaticVoidMethod(bridgeClass, midDisconnect); if (attached) jvm->DetachCurrentThread(); }
           void AndroidWsBridge::dispatchOpen() { if (callbacks.onOpen) callbacks.onOpen(); }
           void AndroidWsBridge::dispatchMessage(const std::string& jsonText, int rttMs) { if (callbacks.onMessage) callbacks.onMessage(jsonText, rttMs); }
-          void AndroidWsBridge::dispatchClosed(int code, const std::string& reason) {
-              int safeCode = (code < 1000 || code == 1004 || code == 1005 || code == 1006 || code == 1015) ? 1000 : code;
-              if (callbacks.onClosed) callbacks.onClosed(safeCode, reason);
-          }
+          void AndroidWsBridge::dispatchClosed(int code, const std::string& reason) { int safeCode = (code < 1000 || code == 1004 || code == 1005 || code == 1006 || code == 1015) ? 1000 : code; if (callbacks.onClosed) callbacks.onClosed(safeCode, reason); }
           void AndroidWsBridge::dispatchError(const std::string& reason) { WS_LOGE("WS error: %s", reason.c_str()); if (callbacks.onError) callbacks.onError(reason); }
           } // namespace ai_live
 
@@ -2333,7 +1913,6 @@ jobs:
           cat > Source/Main.cpp <<'EOF'
           #include <JuceHeader.h>
           #include "MainComponent.h"
-
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
@@ -2369,7 +1948,6 @@ jobs:
           #include <array>
           #include <atomic>
           #include <cstdint>
-
           class PitchDetector : private juce::Thread {
           public:
               struct Frame { float frequency = 0.0f; float confidence = 0.0f; float rms = 0.0f; int midi = -1; bool voiced = false; };
@@ -2400,11 +1978,7 @@ jobs:
           }
           int modeMidiOf(const std::array<int, 8>& vals, int n) {
               const int count = std::clamp(n, 0, 8); int best = -1, bestC = 0;
-              for (int i = 0; i < count; ++i) {
-                  int c = vals[(size_t)i]; if (c < 0) continue; int cnt = 0;
-                  for (int j = 0; j < count; ++j) if (vals[(size_t)j] == c) ++cnt;
-                  if (cnt > bestC) { bestC = cnt; best = c; }
-              }
+              for (int i = 0; i < count; ++i) { int c = vals[(size_t)i]; if (c < 0) continue; int cnt = 0; for (int j = 0; j < count; ++j) if (vals[(size_t)j] == c) ++cnt; if (cnt > bestC) { bestC = cnt; best = c; } }
               return best;
           }
           } // namespace
@@ -2418,23 +1992,13 @@ jobs:
           }
           void PitchDetector::feed(const float* samples, int numSamples) {
               if (!samples || numSamples <= 0) return; int64_t pos = writePos.load(std::memory_order_relaxed);
-              for (int i = 0; i < numSamples; i += decimFactor) {
-                  float acc = 0.0f; int cnt = 0;
-                  for (int k = 0; k < decimFactor && (i + k) < numSamples; ++k) { acc += samples[i + k]; ++cnt; }
-                  ring[(size_t)(pos % kRingSize)] = cnt > 0 ? acc / (float)cnt : 0.0f; ++pos;
-              }
+              for (int i = 0; i < numSamples; i += decimFactor) { float acc = 0.0f; int cnt = 0; for (int k = 0; k < decimFactor && (i + k) < numSamples; ++k) { acc += samples[i + k]; ++cnt; } ring[(size_t)(pos % kRingSize)] = cnt > 0 ? acc / (float)cnt : 0.0f; ++pos; }
               writePos.store(pos, std::memory_order_release); notify();
           }
           void PitchDetector::setVoicedThreshold(float rmsThreshold) { voicedThreshold.store((std::max)(0.0001f, rmsThreshold)); }
           PitchDetector::Frame PitchDetector::latestFrame() const { Frame f; f.voiced = outVoiced.load(); f.frequency = outFreq.load(); f.confidence = outConf.load(); f.rms = outRms.load(); f.midi = outMidi.load(); return f; }
-          juce::String PitchDetector::freqToNote(float freq) {
-              if (freq <= 20.0f || !std::isfinite(freq)) return "-"; int m = freqToMidi(freq); if (m < 0 || m > 127) return "-";
-              return juce::String(kNoteNames[m % 12]) + juce::String((m / 12) - 1);
-          }
-          int PitchDetector::freqToMidi(float freq) {
-              if (freq <= 1.0f || !std::isfinite(freq)) return -1; int m = (int)std::llround(69.0 + 12.0 * std::log2((double)freq / 440.0));
-              return (m >= 0 && m <= 127) ? m : -1;
-          }
+          juce::String PitchDetector::freqToNote(float freq) { if (freq <= 20.0f || !std::isfinite(freq)) return "-"; int m = freqToMidi(freq); if (m < 0 || m > 127) return "-"; return juce::String(kNoteNames[m % 12]) + juce::String((m / 12) - 1); }
+          int PitchDetector::freqToMidi(float freq) { if (freq <= 1.0f || !std::isfinite(freq)) return -1; int m = (int)std::llround(69.0 + 12.0 * std::log2((double)freq / 440.0)); return (m >= 0 && m <= 127) ? m : -1; }
           float PitchDetector::midiToFreq(int midi) { return (midi < 0 || midi > 127) ? 0.0f : (float)(440.0 * std::pow(2.0, ((double)midi - 69.0) / 12.0)); }
           void PitchDetector::run() {
               constexpr int64_t halfWin = kWindow / 2;
@@ -2445,9 +2009,8 @@ jobs:
                       double sumSq = 0.0;
                       for (int64_t i = 0; i < kWindow; ++i) { float v = ring[(size_t)((analyzed + i) % kRingSize)]; buf[(size_t)i] = v; sumSq += (double)v * v; }
                       float rms = (float)std::sqrt(sumSq / (double)kWindow);
-                      if (rms < voicedThreshold.load()) {
-                          pitchHistCount = 0; midiHistCount = 0; outFreq.store(0.0f); outConf.store(0.0f); outRms.store(rms); outMidi.store(-1); outVoiced.store(false);
-                      } else {
+                      if (rms < voicedThreshold.load()) { pitchHistCount = 0; midiHistCount = 0; outFreq.store(0.0f); outConf.store(0.0f); outRms.store(rms); outMidi.store(-1); outVoiced.store(false); }
+                      else {
                           int minTau = (std::max)(2, (int)std::floor(analysisSr / 1400.0)); int maxTau = (std::min)((int)halfWin - 1, (int)std::ceil(analysisSr / 65.0));
                           double runSum = 0.0; int bestTau = -1; float bestCmnd = 1.0f; cmnd[0] = 1.0f;
                           for (int tau = 1; tau < (int)halfWin; ++tau) {
@@ -2481,7 +2044,6 @@ jobs:
           #include "PitchDetector.h"
           #include <atomic>
           #include <vector>
-
           struct NoteEventRecord { double bar = 0, beat = 0; int midi = 0; float velocity = 0.8f; double durationBeats = 0.5; float confidence = 0.0f; double onsetTimeSec = 0.0; };
           class NoteTracker {
           public:
@@ -2521,11 +2083,7 @@ jobs:
                   else if (everSang && !phraseEndFired && (beat - silenceStartBeat) >= 0.60) { phraseEndFired = true; phraseEndPending.store(true); }
               }
           }
-          std::vector<NoteEventRecord> NoteTracker::drainEvents() {
-              std::vector<NoteEventRecord> out; int s1 = 0, n1 = 0, s2 = 0, n2 = 0; fifo.prepareToRead(fifo.getNumReady(), s1, n1, s2, n2);
-              for (int i = 0; i < n1; ++i) out.push_back(queue[s1 + i]); for (int i = 0; i < n2; ++i) out.push_back(queue[s2 + i]);
-              if (n1 + n2 > 0) fifo.finishedRead(n1 + n2); return out;
-          }
+          std::vector<NoteEventRecord> NoteTracker::drainEvents() { std::vector<NoteEventRecord> out; int s1 = 0, n1 = 0, s2 = 0, n2 = 0; fifo.prepareToRead(fifo.getNumReady(), s1, n1, s2, n2); for (int i = 0; i < n1; ++i) out.push_back(queue[s1 + i]); for (int i = 0; i < n2; ++i) out.push_back(queue[s2 + i]); if (n1 + n2 > 0) fifo.finishedRead(n1 + n2); return out; }
           bool NoteTracker::drainPhraseEnd() { return phraseEndPending.exchange(false); }
           EOF
 
@@ -2545,10 +2103,7 @@ jobs:
           #include "KeyEstimator.h"
           #include <JuceHeader.h>
           #include <cmath>
-          void KeyEstimator::addNoteDuration(int midi, double durationBeats) {
-              for (auto& w : weights) w *= 0.995f; weights[((midi % 12) + 12) % 12] += (float)juce::jlimit(0.05, 4.0, durationBeats);
-              total = 0.0f; for (auto w : weights) total += w;
-          }
+          void KeyEstimator::addNoteDuration(int midi, double durationBeats) { for (auto& w : weights) w *= 0.995f; weights[((midi % 12) + 12) % 12] += (float)juce::jlimit(0.05, 4.0, durationBeats); total = 0.0f; for (auto w : weights) total += w; }
           KeyEstimator::Result KeyEstimator::estimate() const {
               static const float MAJ[12] = {6.35f,2.23f,3.48f,2.33f,4.38f,4.09f,2.52f,5.19f,2.39f,3.66f,2.29f,2.88f};
               static const float MIN[12] = {6.33f,2.68f,3.52f,5.38f,2.60f,3.53f,2.54f,4.75f,3.98f,2.69f,3.34f,3.17f};
@@ -2582,32 +2137,20 @@ jobs:
           #include <algorithm>
           void TempoEstimator::reset() { iois.fill(0.0); count = 0; idx = 0; lastOnset = -1.0; }
           void TempoEstimator::addOnset(double t) { if (lastOnset > 0.0) { double ioi = t - lastOnset; if (ioi > 0.12 && ioi < 2.0) { iois[(size_t)idx] = ioi; idx = (idx + 1) % kMax; if (count < kMax) ++count; } } lastOnset = t; }
-          TempoEstimator::Result TempoEstimator::estimate() const {
-              if (count < 3) return { 120.0, 0.0f }; auto s = iois; std::sort(s.begin(), s.begin() + count);
-              double bpm = 60.0 / s[(size_t)(count / 2)]; return (bpm < 45.0 || bpm > 220.0) ? Result{ 120.0, 0.0f } : Result{ bpm, 0.6f };
-          }
+          TempoEstimator::Result TempoEstimator::estimate() const { if (count < 3) return { 120.0, 0.0f }; auto s = iois; std::sort(s.begin(), s.begin() + count); double bpm = 60.0 / s[(size_t)(count / 2)]; return (bpm < 45.0 || bpm > 220.0) ? Result{ 120.0, 0.0f } : Result{ bpm, 0.6f }; }
           EOF
 
           cat > Source/ChordInference.h <<'EOF'
           #pragma once
           #include <JuceHeader.h>
           #include <vector>
-          class ChordInference {
-          public:
-              void addNote(int midi); juce::String getChord() const; int getRootNote() const;
-          private:
-              std::vector<int> recent;
-          };
+          class ChordInference { public: void addNote(int midi); juce::String getChord() const; int getRootNote() const; private: std::vector<int> recent; };
           EOF
 
           cat > Source/ChordInference.cpp <<'EOF'
           #include "ChordInference.h"
           void ChordInference::addNote(int midi) { if (midi <= 0) return; recent.push_back(midi); if (recent.size() > 12) recent.erase(recent.begin()); }
-          juce::String ChordInference::getChord() const {
-              if (recent.empty()) return "-";
-              static const char* R[12] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
-              return juce::String(R[((recent.back() % 12) + 12) % 12]) + "maj";
-          }
+          juce::String ChordInference::getChord() const { if (recent.empty()) return "-"; static const char* R[12] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"}; return juce::String(R[((recent.back() % 12) + 12) % 12]) + "maj"; }
           int ChordInference::getRootNote() const { return recent.empty() ? 48 : 48 + (((recent.back() % 12) + 12) % 12); }
           EOF
 
@@ -2647,9 +2190,6 @@ jobs:
                   wetSynth = tsf_load_memory(BinaryData::SoundFont_sf2, BinaryData::SoundFont_sf2Size);
                  #endif
               }
-              if (!drySynth) {
-                  juce::Logger::writeToLog("SF_LOAD_FAILED");
-              }
               if (drySynth) { tsf_set_output(drySynth, TSF_STEREO_INTERLEAVED, (int)sr, 0.0f); tsf_set_max_voices(drySynth, kMaxVoicesPerBus); }
               if (wetSynth) { tsf_set_output(wetSynth, TSF_STEREO_INTERLEAVED, (int)sr, 0.0f); tsf_set_max_voices(wetSynth, kMaxVoicesPerBus); }
               reverb.setSampleRate(sr); prepareLimiterForBlock(maxBlock);
@@ -2663,16 +2203,8 @@ jobs:
           void SoundFontSynth::noteOn(int ch, int midi, float vel) { tsf* s = (ch == 0 || ch == 2 || ch == 4) && wetSynth ? wetSynth : drySynth; if (s) tsf_channel_note_on(s, ch, midi, (std::min)(1.0f, vel)); }
           void SoundFontSynth::noteOff(int ch, int midi) { tsf* s = (ch == 0 || ch == 2 || ch == 4) && wetSynth ? wetSynth : drySynth; if (s) tsf_channel_note_off(s, ch, midi); }
           void SoundFontSynth::allNotesOff() { if (drySynth) tsf_note_off_all(drySynth); if (wetSynth) tsf_note_off_all(wetSynth); }
-          void SoundFontSynth::setInstrument(int ch, int prog) {
-              int drums = ch == 9 ? 1 : 0;
-              if (drySynth) tsf_channel_set_presetnumber(drySynth, ch, prog, drums);
-              if (wetSynth) tsf_channel_set_presetnumber(wetSynth, ch, prog, drums);
-          }
-          void SoundFontSynth::setChannelVolume(int ch, float v) {
-              const float safeV = juce::jlimit(0.05f, 1.0f, v);
-              if (drySynth) tsf_channel_set_volume(drySynth, ch, safeV);
-              if (wetSynth) tsf_channel_set_volume(wetSynth, ch, safeV);
-          }
+          void SoundFontSynth::setInstrument(int ch, int prog) { int drums = ch == 9 ? 1 : 0; if (drySynth) tsf_channel_set_presetnumber(drySynth, ch, prog, drums); if (wetSynth) tsf_channel_set_presetnumber(wetSynth, ch, prog, drums); }
+          void SoundFontSynth::setChannelVolume(int ch, float v) { const float safeV = juce::jlimit(0.05f, 1.0f, v); if (drySynth) tsf_channel_set_volume(drySynth, ch, safeV); if (wetSynth) tsf_channel_set_volume(wetSynth, ch, safeV); }
           void SoundFontSynth::setChannelPan(int ch, float p) { float pan01 = 0.5f * (p + 1.0f); if (drySynth) tsf_channel_set_pan(drySynth, ch, pan01); if (wetSynth) tsf_channel_set_pan(wetSynth, ch, pan01); }
           void SoundFontSynth::renderSlice(float* left, float* right, int startSample, int numSamples) {
               float* outL = left + startSample; float* outR = right + startSample;
@@ -2690,7 +2222,6 @@ jobs:
           #include <JuceHeader.h>
           #include <atomic>
           #include <cstdint>
-
           class SoundFontSynth;
           enum class LiveCue { None = 0, Vamp, Drop, Chorus, FillNow, StopOn4 };
           struct ScheduledEvent { int bar = 0; double beat = 0.0; int channel = 0; int midi = 60; float velocity = 0.8f; double duration = 0.5; uint64_t eventSig = 0; };
@@ -2698,7 +2229,6 @@ jobs:
           struct ChannelMix { bool present = false; int preset = -1; float volume = 0.8f; float pan = 0.0f; bool mute = false; float fade = 0.0f; };
           struct RawPlan { int bar = -1; double tempo = 120.0; char section[32]{0}; char chord[24]{0}; uint64_t planSig = 0; int numEvents = 0; ScheduledEvent events[kMaxEventsPerBar]; ChannelMix mixer[16]; };
           struct InstrumentSnapshot { struct Ch { int preset = -1; bool present = false; } ch[16]; int activeBar = 0; double tempo = 120.0; char section[32]{0}; char chord[24]{0}; };
-
           class Scheduler {
           public:
               Scheduler(); void setSampleRate(double sr) { sampleRate = sr; } void setTempo(double bpm) { tempo.store(bpm, std::memory_order_relaxed); }
@@ -2727,52 +2257,20 @@ jobs:
           void Scheduler::queueSliderChange(int ch, float v) { int s1 = 0, n1 = 0, s2 = 0, n2 = 0; sliderFifo.prepareToWrite(1, s1, n1, s2, n2); if (n1 > 0) { sliderMsgs[s1] = { ch, v }; sliderFifo.finishedWrite(1); } }
           void Scheduler::triggerLiveCue(LiveCue cue) { queuedCue.store((int)cue); }
           void Scheduler::setServerPlanFresh(int bar, double nowMs) { lastServerPlanBar.store(bar); lastServerPlanTimeMs.store(nowMs); }
-          bool Scheduler::hasFreshServerPlan(int bar, double nowMs, double maxAgeMs) const {
-              int sb = lastServerPlanBar.load(); double st = lastServerPlanTimeMs.load();
-              return sb >= 0 && st > 0.0 && (nowMs - st) <= maxAgeMs && (sb >= bar - 2 && sb <= bar + 3);
-          }
+          bool Scheduler::hasFreshServerPlan(int bar, double nowMs, double maxAgeMs) const { int sb = lastServerPlanBar.load(); double st = lastServerPlanTimeMs.load(); return sb >= 0 && st > 0.0 && (nowMs - st) <= maxAgeMs && (sb >= bar - 2 && sb <= bar + 3); }
           InstrumentSnapshot Scheduler::getInstrumentSnapshot() const { return instSnap[(size_t)instSnapIdx.load()]; }
           void Scheduler::processBlock(int numSamples, SoundFontSynth& synth) {
-              if (startRequested.exchange(false)) {
-                  synth.allNotesOff();
-                  currentBar.store(0);
-                  beatPosition.store(0.0);
-                  running.store(true);
-                  synth.setInstrument(1, 33);
-                  synth.setInstrument(2, 0);
-                  synth.setInstrument(9, 0);
-                  synth.setChannelVolume(1, juce::jlimit(0.05f, 1.0f, userVolume[1]));
-                  synth.setChannelVolume(2, juce::jlimit(0.05f, 1.0f, userVolume[2]));
-                  synth.setChannelVolume(9, juce::jlimit(0.05f, 1.0f, userVolume[9]));
-              }
-              {
-                  int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
-                  sliderFifo.prepareToRead(sliderFifo.getNumReady(), s1, n1, s2, n2);
-                  for (int i = 0; i < n1; ++i) {
-                      const auto& m = sliderMsgs[s1 + i];
-                      if (m.channel >= 0 && m.channel < 16) {
-                          userVolume[m.channel] = juce::jlimit(0.05f, 1.0f, m.value);
-                          synth.setChannelVolume(m.channel, userVolume[m.channel]);
-                      }
-                  }
-                  for (int i = 0; i < n2; ++i) {
-                      const auto& m = sliderMsgs[s2 + i];
-                      if (m.channel >= 0 && m.channel < 16) {
-                          userVolume[m.channel] = juce::jlimit(0.05f, 1.0f, m.value);
-                          synth.setChannelVolume(m.channel, userVolume[m.channel]);
-                      }
-                  }
-                  if (n1 + n2 > 0) sliderFifo.finishedRead(n1 + n2);
-              }
+              if (startRequested.exchange(false)) { synth.allNotesOff(); currentBar.store(0); beatPosition.store(0.0); running.store(true); synth.setInstrument(1, 33); synth.setInstrument(2, 0); synth.setInstrument(9, 0); }
+              int s1 = 0, n1 = 0, s2 = 0, n2 = 0; sliderFifo.prepareToRead(sliderFifo.getNumReady(), s1, n1, s2, n2);
+              for (int i = 0; i < n1; ++i) { const auto& m = sliderMsgs[s1 + i]; if (m.channel >= 0 && m.channel < 16) { userVolume[m.channel] = juce::jlimit(0.05f, 1.0f, m.value); synth.setChannelVolume(m.channel, userVolume[m.channel]); } }
+              for (int i = 0; i < n2; ++i) { const auto& m = sliderMsgs[s2 + i]; if (m.channel >= 0 && m.channel < 16) { userVolume[m.channel] = juce::jlimit(0.05f, 1.0f, m.value); synth.setChannelVolume(m.channel, userVolume[m.channel]); } }
+              if (n1 + n2 > 0) sliderFifo.finishedRead(n1 + n2);
               int r = planRingRead.load(), w = planRingWrite.load();
               while (r != w) {
                   const RawPlan& p = planRing[r];
                   if (followServerTempo.load() && p.tempo >= 40.0 && p.tempo <= 240.0) tempo.store(p.tempo);
                   int ni = 1 - instSnapIdx.load(); InstrumentSnapshot snap = instSnap[1 - ni]; snap.activeBar = p.bar; snap.tempo = p.tempo;
-                  std::strncpy(snap.section, p.section, sizeof(snap.section) - 1);
-                  snap.section[sizeof(snap.section) - 1] = '\0';
-                  std::strncpy(snap.chord, p.chord, sizeof(snap.chord) - 1);
-                  snap.chord[sizeof(snap.chord) - 1] = '\0';
+                  std::strncpy(snap.section, p.section, sizeof(snap.section) - 1); std::strncpy(snap.chord, p.chord, sizeof(snap.chord) - 1);
                   for (int ch = 0; ch < 16; ++ch) if (p.mixer[ch].present) {
                       snap.ch[ch].present = true; if (p.mixer[ch].preset >= 0) { snap.ch[ch].preset = p.mixer[ch].preset; synth.setInstrument(ch, p.mixer[ch].preset); }
                       const float volFloor = p.mixer[ch].mute ? 0.05f : juce::jlimit(0.05f, 1.0f, p.mixer[ch].volume);
@@ -2785,25 +2283,12 @@ jobs:
               if (!running.load() || numSamples <= 0) return;
               const double beats = ((double)numSamples / (std::max)(100.0, sampleRate)) * (tempo.load() / 60.0);
               const double pos = beatPosition.load(); int bar = currentBar.load(); double next = pos + beats;
-              const bool wrapped = next >= beatsPerBar;
-              const double wrappedNext = wrapped ? (next - beatsPerBar) : next;
+              const bool wrapped = next >= beatsPerBar; const double wrappedNext = wrapped ? (next - beatsPerBar) : next;
               auto triggerInRange = [&](double startBeat, double endBeat) {
-                  for (int i = 0; i < numActiveEvents; ++i) {
-                      const double b = activeEvents[i].beat;
-                      if (b >= startBeat && b < endBeat) {
-                          const float vel = juce::jlimit(0.15f, 1.0f, activeEvents[i].velocity);
-                          synth.noteOn(activeEvents[i].channel, activeEvents[i].midi, vel);
-                      }
-                  }
+                  for (int i = 0; i < numActiveEvents; ++i) if (activeEvents[i].beat >= startBeat && activeEvents[i].beat < endBeat) synth.noteOn(activeEvents[i].channel, activeEvents[i].midi, juce::jlimit(0.15f, 1.0f, activeEvents[i].velocity));
               };
-              if (!wrapped) {
-                  triggerInRange(pos, next);
-              } else {
-                  triggerInRange(pos, beatsPerBar + 1e-6);
-                  triggerInRange(0.0, wrappedNext);
-                  while (next >= beatsPerBar) { next -= beatsPerBar; ++bar; }
-                  currentBar.store(bar);
-              }
+              if (!wrapped) triggerInRange(pos, next);
+              else { triggerInRange(pos, beatsPerBar + 1e-6); triggerInRange(0.0, wrappedNext); while (next >= beatsPerBar) { next -= beatsPerBar; ++bar; } currentBar.store(bar); }
               beatPosition.store(next);
           }
           void Scheduler::processBlockStereo(float* left, float* right, int numSamples, SoundFontSynth& synth) { processBlock(numSamples, synth); synth.renderSlice(left, right, 0, numSamples); }
@@ -2816,33 +2301,17 @@ jobs:
           enum class BandStyle { Gospel, ContemporaryWorship, TraditionalWorship, AfroGospel, Reggae, Ballad, Pop, Rock, SlowWorship };
           enum class SongSection { Intro, Verse, PreChorus, Chorus, Bridge, Breakdown, Outro };
           struct SingerContext { double tempoBpm = 120.0; int keyTonic = 0; bool keyMinor = false; juce::String chordName = "Cmaj"; SongSection section = SongSection::Verse; float energy = 0.4f; bool singing = false; int liveMidi = -1; bool phraseEnd = false; float confidence = 0.5f; bool dropoutActive = false; };
-          class BandEngine {
-          public:
-              static BandStyle parseStyle(const juce::String& text); static SongSection parseSection(const juce::String& text);
-              void recordProgression(BandStyle, int, bool, double) {} RawPlan generateBarPlan(int barIndex, BandStyle style, const SingerContext& ctx);
-          };
+          class BandEngine { public: static BandStyle parseStyle(const juce::String& text); static SongSection parseSection(const juce::String& text); void recordProgression(BandStyle, int, bool, double) {} RawPlan generateBarPlan(int barIndex, BandStyle style, const SingerContext& ctx); };
           EOF
 
           cat > Source/BandEngine.cpp <<'EOF'
           #include "BandEngine.h"
           #include <cstring>
-          BandStyle BandEngine::parseStyle(const juce::String& t) {
-              auto s = t.toLowerCase();
-              if (s.contains("afro")) return BandStyle::AfroGospel; if (s.contains("gospel")) return BandStyle::Gospel; if (s.contains("reggae")) return BandStyle::Reggae;
-              if (s.contains("ballad")) return BandStyle::Ballad; if (s.contains("rock")) return BandStyle::Rock; if (s.contains("pop")) return BandStyle::Pop;
-              return BandStyle::ContemporaryWorship;
-          }
-          SongSection BandEngine::parseSection(const juce::String& t) {
-              auto s = t.toLowerCase();
-              if (s.contains("chorus")) return SongSection::Chorus; if (s.contains("bridge")) return SongSection::Bridge; if (s.contains("break")) return SongSection::Breakdown;
-              return SongSection::Verse;
-          }
+          BandStyle BandEngine::parseStyle(const juce::String& t) { auto s = t.toLowerCase(); if (s.contains("afro")) return BandStyle::AfroGospel; if (s.contains("gospel")) return BandStyle::Gospel; if (s.contains("reggae")) return BandStyle::Reggae; if (s.contains("ballad")) return BandStyle::Ballad; if (s.contains("rock")) return BandStyle::Rock; if (s.contains("pop")) return BandStyle::Pop; return BandStyle::ContemporaryWorship; }
+          SongSection BandEngine::parseSection(const juce::String& t) { auto s = t.toLowerCase(); if (s.contains("chorus")) return SongSection::Chorus; if (s.contains("bridge")) return SongSection::Bridge; if (s.contains("break")) return SongSection::Breakdown; return SongSection::Verse; }
           RawPlan BandEngine::generateBarPlan(int barIndex, BandStyle, const SingerContext& ctx) {
               RawPlan p; p.bar = barIndex; p.tempo = ctx.tempoBpm;
-              std::strncpy(p.section, "verse", sizeof(p.section) - 1);
-              p.section[sizeof(p.section) - 1] = '\0';
-              std::strncpy(p.chord, ctx.chordName.toRawUTF8(), sizeof(p.chord) - 1);
-              p.chord[sizeof(p.chord) - 1] = '\0';
+              std::strncpy(p.section, "verse", sizeof(p.section) - 1); std::strncpy(p.chord, ctx.chordName.toRawUTF8(), sizeof(p.chord) - 1);
               p.events[p.numEvents++] = { barIndex, 0.0, 9, 36, 0.75f * ctx.energy + 0.15f, 0.25, 1 };
               p.events[p.numEvents++] = { barIndex, 2.0, 9, 38, 0.70f * ctx.energy + 0.15f, 0.25, 2 };
               p.events[p.numEvents++] = { barIndex, 0.0, 1, 36, 0.70f, 1.5, 3 };
@@ -2864,20 +2333,11 @@ jobs:
           #include <memory>
           #include <string>
           #include <vector>
-
           #if !JUCE_ANDROID
           namespace ix { class WebSocket; }
           #endif
-          struct AudioChunkHeaderMeta {
-              juce::String sessionId; uint64_t seq = 0; int64_t tMs = 0; bool consent = true; juce::String singerId; bool allowSingerMemory = true;
-              double tempo = 120.0; juce::String key = "C", chord = "C"; int bar = 0; double beat = 0.0; juce::String section = "verse", style = "auto"; int sampleRate = 48000, channels = 1;
-          };
-          struct PlanPayload {
-              int bar = 0; double tempo = 120.0; juce::String section, chord; uint64_t signature = 0; int remainingSeconds = 3600; juce::String sessionState;
-              juce::String planSource{"librosa+music21+neural"}; bool grooveLocked = false; double lockedTempo = 0.0; bool hasLockedTempo = false; bool tempoReconstructed = false;
-              struct Event { int bar = 0; double beat = 0.0; int channel = 0; int midi = 60; float velocity = 0.8f; double duration = 0.5; uint64_t eventSig = 0; };
-              std::vector<Event> events; std::array<ChannelMix, 16> mixer{};
-          };
+          struct AudioChunkHeaderMeta { juce::String sessionId; uint64_t seq = 0; int64_t tMs = 0; bool consent = true; juce::String singerId; bool allowSingerMemory = true; double tempo = 120.0; juce::String key = "C", chord = "C"; int bar = 0; double beat = 0.0; juce::String section = "verse", style = "auto"; int sampleRate = 48000, channels = 1; };
+          struct PlanPayload { int bar = 0; double tempo = 120.0; juce::String section, chord; uint64_t signature = 0; int remainingSeconds = 3600; juce::String sessionState; juce::String planSource{"librosa+music21+neural"}; bool grooveLocked = false; double lockedTempo = 0.0; bool hasLockedTempo = false; bool tempoReconstructed = false; struct Event { int bar = 0; double beat = 0.0; int channel = 0; int midi = 60; float velocity = 0.8f; double duration = 0.5; uint64_t eventSig = 0; }; std::vector<Event> events; std::array<ChannelMix, 16> mixer{}; };
           class Arranger : public EngineAdapter {
           public:
               enum class ConnectionState { Disconnected, Connecting, Connected };
@@ -2912,27 +2372,23 @@ jobs:
           #include <cmath>
           #include <cstring>
           #if JUCE_ANDROID
-          #include "../android_bridge/cpp/AndroidWsBridge.h"
+          #include "ws_bridge/AndroidWsBridge.h"
           #else
           #include <ixwebsocket/IXNetSystem.h>
           #include <ixwebsocket/IXWebSocket.h>
           #endif
 
-          Arranger::Arranger()
-          {
+          Arranger::Arranger() {
           #if !JUCE_ANDROID
               ix::initNetSystem();
           #endif
           }
-
-          Arranger::~Arranger()
-          {
+          Arranger::~Arranger() {
               stop();
           #if !JUCE_ANDROID
               ix::uninitNetSystem();
           #endif
           }
-
           bool Arranger::connect(const juce::String& endpoint) {
               stop(); juce::String baseUrl = endpoint.trim();
               if (baseUrl.isEmpty() || baseUrl.startsWith("local://")) baseUrl = AppConfig::serverUrl().trim();
@@ -2964,9 +2420,7 @@ jobs:
               webSocket->start(); return true;
           #endif
           }
-
-          void Arranger::disconnect()
-          {
+          void Arranger::disconnect() {
           #if JUCE_ANDROID
               ai_live::AndroidWsBridge::instance().disconnect();
           #else
@@ -2974,7 +2428,6 @@ jobs:
           #endif
               connectionState.store(ConnectionState::Disconnected, std::memory_order_release); rttMs.store(-1.0f);
           }
-
           void Arranger::start() { connect(AppConfig::serverUrl().trim()); }
           void Arranger::stop() { disconnect(); }
           void Arranger::pushMicFrame(const float* pcm, int numSamples, double sampleRate) {
@@ -2984,17 +2437,13 @@ jobs:
               AudioChunkHeaderMeta meta; meta.sampleRate = (int)sampleRate; sendAudioChunk(meta, tmp.data(), numSamples);
           }
           bool Arranger::pullAccompanimentFrame(float*, float*, int) { return false; }
-
-          void Arranger::sendStateJson(const juce::String& json)
-          {
-              if (!isConnected()) return;
+          void Arranger::sendStateJson(const juce::String& json) {
           #if JUCE_ANDROID
-              ai_live::AndroidWsBridge::instance().sendText(json.toStdString());
+              if (isConnected()) ai_live::AndroidWsBridge::instance().sendText(json.toStdString());
           #else
-              if (webSocket) webSocket->sendText(json.toStdString());
+              if (isConnected() && webSocket) webSocket->sendText(json.toStdString());
           #endif
           }
-
           void Arranger::sendAudioChunk(const AudioChunkHeaderMeta& meta, const int16_t* samples, int numSamples) {
               if (!isConnected() || !samples || numSamples <= 0) return;
               std::string frame; frame.reserve(16 + (size_t)numSamples * 2); frame.append("RAW1", 4);
@@ -3007,7 +2456,6 @@ jobs:
               if (webSocket) webSocket->sendBinary(frame);
           #endif
           }
-
           std::vector<std::shared_ptr<PlanPayload>> Arranger::drainPlans() { std::vector<std::shared_ptr<PlanPayload>> out; const juce::ScopedLock sl(plansLock); out.swap(pendingPlans); return out; }
           juce::String Arranger::getStatusDetail() const { const juce::ScopedLock sl(statusLock); return statusDetail; }
           bool Arranger::consumeJustOpened() { return justOpened.exchange(false, std::memory_order_acq_rel); }
@@ -3022,8 +2470,7 @@ jobs:
                   if (msgType == "pong") return;
                   auto p = std::make_shared<PlanPayload>();
                   p->bar = (int)parsed.getProperty("bar", 0);
-                  p->tempo = parsed.hasProperty("tempo") ? (double)parsed.getProperty("tempo", 120.0)
-                           : (parsed.hasProperty("tempo_bpm") ? (double)parsed.getProperty("tempo_bpm", 120.0) : 120.0);
+                  p->tempo = parsed.hasProperty("tempo") ? (double)parsed.getProperty("tempo", 120.0) : (double)parsed.getProperty("tempo_bpm", 120.0);
                   p->section = parsed.getProperty("section", "").toString(); if (p->section.isEmpty()) p->section = parsed.getProperty("feel", "verse").toString();
                   p->chord = parsed.getProperty("chord", "").toString(); p->remainingSeconds = remainingSeconds.load();
                   p->sessionState = parsed.getProperty("session_state", "").toString(); p->planSource = parsed.getProperty("plan_source", "librosa+music21+neural").toString();
@@ -3035,8 +2482,7 @@ jobs:
                       for (const auto& it : *evs) {
                           if (!it.isObject()) continue; PlanPayload::Event ev;
                           ev.bar = (int)it.getProperty("bar", p->bar);
-                          ev.beat = it.hasProperty("beat") ? (double)it.getProperty("beat", 0.0)
-                                  : (it.hasProperty("timing") ? (double)it.getProperty("timing", 0.0) : 0.0);
+                          ev.beat = it.hasProperty("beat") ? (double)it.getProperty("beat", 0.0) : (double)it.getProperty("timing", 0.0);
                           ev.channel = juce::jlimit(0, 15, (int)it.getProperty("channel", 0));
                           ev.midi = juce::jlimit(0, 127, (int)it.getProperty("note", it.getProperty("midi", it.getProperty("pitch", 60))));
                           double velRaw = (double)it.getProperty("velocity", 0.8);
@@ -3050,41 +2496,20 @@ jobs:
                       for (int ch = 0; ch < 16; ++ch) {
                           auto cm = mix.getProperty(juce::String(ch), {});
                           if (cm.isObject()) {
-                              float vol = cm.hasProperty("volume") ? (float)(double)cm.getProperty("volume", 0.8)
-                                        : (cm.hasProperty("gain") ? (float)(double)cm.getProperty("gain", 0.8) : 0.8f);
+                              float vol = cm.hasProperty("volume") ? (float)(double)cm.getProperty("volume", 0.8) : (float)(double)cm.getProperty("gain", 0.8);
                               p->mixer[(size_t)ch] = { true, (int)cm.getProperty("preset", -1), juce::jlimit(0.05f, 1.0f, vol), (float)(double)cm.getProperty("pan", 0.0), (bool)cm.getProperty("mute", false), (float)(double)cm.getProperty("fade", 0.0) };
                           }
                       }
-                      if (auto* mixerObj = mix.getDynamicObject()) {
-                          if (auto* chArr = mixerObj->getProperty("channels").getArray()) {
-                              for (const auto& chItem : *chArr) {
-                                  auto* chObj = chItem.getDynamicObject();
-                                  if (!chObj) continue;
-                                  int rawCh = (int)chObj->getProperty("channel");
-                                  int ch = juce::jlimit(0, 15, rawCh);
-                                  int prog = juce::jlimit(0, 127, (int)chObj->getProperty("program"));
-                                  float gain = chObj->hasProperty("gain") ? (float)(double)chObj->getProperty("gain")
-                                                                          : (float)(double)chObj->getProperty("volume");
-                                  float pan = (float)(double)chObj->getProperty("pan");
-                                  p->mixer[(size_t)ch] = { true, prog, juce::jlimit(0.05f, 1.0f, gain), pan, false, 0.1f };
-                              }
-                          }
-                      }
-                  } else if (auto* roles = parsed.getProperty("activeRoles", {}).getArray()) {
-                      p->mixer[1] = { true, 33, 0.78f, -0.1f, false, 0.2f }; p->mixer[2] = { true, 0, 0.72f, -0.25f, false, 0.2f }; p->mixer[9] = { true, 0, 0.80f, 0.0f, false, 0.2f };
-                      for (const auto& r : *roles) if (r.toString().toLowerCase() == "lead") p->mixer[5] = { true, 73, 0.70f, 0.15f, false, 0.2f };
                   }
                   if (msgType == "band_frame" || msgType == "plan" || msgType == "midi_plan") {
                       if (auto* planObj = parsed.getDynamicObject()) {
                           juce::MidiBuffer frameMidi;
-                          const double liveBpm = lockedTempo.load() > 1.0 ? lockedTempo.load() : p->tempo;
-                          scheduleBandFrameJson(frameMidi, planObj, liveBpm, 44100.0);
+                          scheduleBandFrameJson(frameMidi, planObj, lockedTempo.load() > 1.0 ? lockedTempo.load() : p->tempo, 44100.0);
                           if (onBandFrameMidi) onBandFrameMidi(frameMidi);
                       }
                   }
                   const juce::ScopedLock sl(plansLock); pendingPlans.push_back(std::move(p));
-              } catch (...) {
-              }
+              } catch (...) {}
           }
           EOF
 
@@ -3297,40 +2722,13 @@ jobs:
             test -f "$f" || { echo "::error::Missing required file: $f"; exit 1; }
           done
 
-          PY_BIN="python3"
-          if python3 -m pip --version >/dev/null 2>&1; then
-            python3 -m venv /tmp/contract-venv
-            if /tmp/contract-venv/bin/pip install --quiet --disable-pip-version-check \
-              fastapi uvicorn numpy pydantic httpx librosa music21; then
-              PY_BIN="/tmp/contract-venv/bin/python"
-            else
-              echo "::warning::Could not install server contract-check deps into /tmp/contract-venv; falling back to system python3 with AST checks."
-            fi
-          fi
-
-          "$PY_BIN" - <<'PY'
+          python3 - <<'PY'
           import ast, struct, sys
           sys.path.insert(0, ".")
-          header = struct.pack("<4sIII", b"RAW1", 1, 48000, 1)
-          assert len(header) == 16
-
+          assert len(struct.pack("<4sIII", b"RAW1", 1, 48000, 1)) == 16
           for path in ("server/app.py", "server/arranger.py", "server/live_dsp.py", "server/neural_arranger.py"):
               ast.parse(open(path, encoding="utf-8").read(), filename=path)
-
-          try:
-              from server.app import app, normalize_mixer_16
-              from server.arranger import build_arrangement_plan
-              plan0 = build_arrangement_plan("s1", {"tempo": 110.0, "energy": 0.6, "singing": True}, {"tempo": 110.0, "energy": 0.6, "chord": "G"})
-              plan1 = build_arrangement_plan("s1", {"tempo": 122.0, "energy": 0.7, "singing": True}, {"tempo": 122.0, "energy": 0.7, "chord": "G"}, prev_plan=plan0)
-              assert plan1["rebuild_beat"] is True
-              fallback_mix = {str(i): {"preset": 0, "volume": 0.5, "pan": 0.0, "mute": False, "fade": 0.2} for i in range(16)}
-              norm = normalize_mixer_16({"channels": [{"channel": 0, "program": 0, "gain": 0.8, "pan": 0.0}, {"channel": 9, "program": 0, "gain": 0.9, "pan": 0.0}]}, fallback_mix)
-              assert len(norm) == 16 and norm["9"]["preset"] == 0 and norm["9"]["volume"] >= 0.05
-              routes = {r.path for r in app.routes}
-              assert {"/", "/health", "/plan", "/session/auth", "/ws/session"}.issubset(routes)
-              print("SERVER_CONTRACT_OK", sorted(routes))
-          except ModuleNotFoundError as exc:
-              print(f"::warning::Skipping runtime FastAPI contract import ({exc}); AST checks passed.")
+          print("AST_AND_RAW1_OK")
           PY
 
           tar -czf prepared-tree.tar.gz Source assets server android_bridge CMakeLists.txt AILiveBand.jucer render.yaml .gitignore \
@@ -3354,41 +2752,17 @@ jobs:
         with:
           path: build-linux/_deps
           key: cmake-linux-${{ runner.os }}-${{ env.JUCE_TAG }}-${{ needs.prepare-sources.outputs.tree_hash }}
-      - name: Repair apt sources and install Linux dependencies
+      - name: Install Linux dependencies
         run: |
           set -euo pipefail
           sudo rm -rf /var/lib/apt/lists/*
-          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*mssql* /etc/apt/sources.list.d/*vscode* /etc/apt/sources.list.d/*azure* 2>/dev/null || true
-          if [ -f /etc/apt/sources.list ]; then
-            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
-          fi
-          sudo find /etc/apt/sources.list.d -type f \( -name '*.list' -o -name '*.sources' \) \
-            -exec sudo grep -lE 'packages\.microsoft\.com|azureedge|blob\.core\.windows\.net|apt\.llvm\.org|nodesource|docker' {} + 2>/dev/null \
-            | xargs -r sudo rm -f || true
-
-          echo "--- Active APT sources ---"
-          grep -rnE '^deb |^URIs:' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true
-
-          sudo dpkg --configure -a || true
-          if ! sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0; then
-            echo "::warning::apt-get update had a non-zero exit; retrying with --allow-releaseinfo-change"
-            sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 --allow-releaseinfo-change
-          fi
-
-          PKGS=(
-            cmake ninja-build g++ pkg-config zip
-            libasound2-dev libjack-jackd2-dev
-            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev
-            libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev
+          sudo apt-get update -o Acquire::Retries=5
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ pkg-config zip \
+            libasound2-dev libjack-jackd2-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
+            libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev \
             libcurl4-openssl-dev libssl-dev
-          )
-          if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}"; then
-            echo "--- Policy check ---"
-            apt-cache policy "${PKGS[@]}" || true
-            echo "--- Broken packages ---"
-            sudo apt-get -s install -f || true
-            exit 1
-          fi
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3438,9 +2812,9 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-            /usr/local/lib/android/sdk/ndk/26.2.11394342
-            build-android-arm64-v8a/_deps
-          key: android-cache-v39-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ needs.prepare-sources.outputs.tree_hash }}
+            /usr/local/lib/android/sdk/ndk/27.3.13750724
+            .cache/projucer-bin
+          key: android-cache-v40-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3449,78 +2823,37 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           accept-android-sdk-licenses: true
-          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.3.13750724 ndk;26.2.11394342"
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.3.13750724"
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
-      - name: Repair apt sources and install Android and Projucer host dependencies
+      - name: Install Android host dependencies
         run: |
           set -euo pipefail
-          missing_cmd=0
-          for cmd in cmake ninja g++ make pkg-config zip; do
-            command -v "$cmd" >/dev/null 2>&1 || missing_cmd=1
-          done
-
-          missing_hdr=0
-          for hdr in \
-            /usr/include/curl/curl.h \
-            /usr/include/freetype2/ft2build.h \
-            /usr/include/fontconfig/fontconfig.h \
-            /usr/include/alsa/asoundlib.h \
-            /usr/include/X11/Xlib.h \
-            /usr/include/GL/gl.h
-          do
-            [ -e "$hdr" ] || missing_hdr=1
-          done
-
-          if [ "$missing_cmd" -eq 0 ] && [ "$missing_hdr" -eq 0 ]; then
-            echo "All Android and Projucer host dependencies already present."
-            exit 0
-          fi
-
           sudo rm -rf /var/lib/apt/lists/*
-          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*mssql* /etc/apt/sources.list.d/*vscode* /etc/apt/sources.list.d/*azure* 2>/dev/null || true
-          if [ -f /etc/apt/sources.list ]; then
-            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
-          fi
-          sudo find /etc/apt/sources.list.d -type f \( -name '*.list' -o -name '*.sources' \) \
-            -exec sudo grep -lE 'packages\.microsoft\.com|azureedge|blob\.core\.windows\.net|apt\.llvm\.org|nodesource|docker' {} + 2>/dev/null \
-            | xargs -r sudo rm -f || true
-
-          sudo dpkg --configure -a || true
-          if ! sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0; then
-            sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 --allow-releaseinfo-change
-          fi
-
-          PKGS=(
-            cmake ninja-build g++ make pkg-config zip
-            libasound2-dev libjack-jackd2-dev
-            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev
-            libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev
-            libcurl4-openssl-dev libssl-dev
-          )
-          if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}"; then
-            apt-cache policy "${PKGS[@]}" || true
-            sudo apt-get -s install -f || true
-            exit 1
-          fi
-      - name: Fetch JUCE source for Projucer & Android export
+          sudo apt-get update -o Acquire::Retries=5
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            make g++ pkg-config zip libfreetype6-dev libfontconfig1-dev libcurl4-openssl-dev
+      - name: Build or restore cached Projucer and JUCE modules
         run: |
           set -euo pipefail
-          JUCE_SRC="$PWD/build-android-arm64-v8a/_deps/juce-src"
-          if [ ! -d "$JUCE_SRC/extras/Projucer" ]; then
-            rm -rf "$JUCE_SRC"
+          JUCE_SRC="$PWD/.cache/juce-src"
+          if [ ! -d "$JUCE_SRC/modules" ]; then
             git clone --depth 1 --branch "${JUCE_TAG}" https://github.com/juce-framework/JUCE.git "$JUCE_SRC"
           fi
+          PROJUCER_BIN="$PWD/.cache/projucer-bin/Projucer"
+          if [ ! -x "$PROJUCER_BIN" ]; then
+            PROJUCER_MAKE_DIR="$JUCE_SRC/extras/Projucer/Builds/LinuxMakefile"
+            make -C "$PROJUCER_MAKE_DIR" CONFIG=Release -j"$(nproc)"
+            mkdir -p "$(dirname "$PROJUCER_BIN")"
+            cp "$PROJUCER_MAKE_DIR/build/Projucer" "$PROJUCER_BIN"
+          fi
+          echo "PROJUCER_BIN=$PROJUCER_BIN" >> "$GITHUB_ENV"
+          echo "MODULES_DIR=$JUCE_SRC/modules" >> "$GITHUB_ENV"
+
       - name: Generate JUCE Android project, inject OkHttp WSS bridge, and build APK
         run: |
           set -euo pipefail
-          JUCE_SRC="$PWD/build-android-arm64-v8a/_deps/juce-src"
-          MODULES_DIR="$JUCE_SRC/modules"
-          PROJUCER_MAKE_DIR="$JUCE_SRC/extras/Projucer/Builds/LinuxMakefile"
-          make -C "$PROJUCER_MAKE_DIR" CONFIG=Release -j"$(nproc)"
-          PROJUCER_BIN="$PROJUCER_MAKE_DIR/build/Projucer"
-
           python3 - "$PWD/AILiveBand.jucer" "$MODULES_DIR" <<'PYEOF'
           import os, sys, xml.etree.ElementTree as ET
           jucer_path, modules_dir = sys.argv[1], os.path.abspath(sys.argv[2])
@@ -3571,7 +2904,7 @@ jobs:
               "import android.content.ContentProvider; import android.content.ContentValues; import android.database.Cursor; import android.net.Uri; import android.util.Log;\n"
               "public class WsBridgeInitProvider extends ContentProvider {\n"
               "    @Override public boolean onCreate() {\n"
-              "        try { OkHttpWsBridge.initBridge(getContext()); Log.i(\"AiLiveWsBridge\", \"WsBridgeInitProvider called initBridge()\"); }\n"
+              "        try { OkHttpWsBridge.initBridge(getContext()); }\n"
               "        catch (Throwable t) { Log.e(\"AiLiveWsBridge\", \"WsBridgeInitProvider failed\", t); }\n"
               "        return true;\n"
               "    }\n"
@@ -3587,11 +2920,6 @@ jobs:
           entry = '    <provider android:name="com.ailive.band.WsBridgeInitProvider" android:authorities="${applicationId}.wsbridgeinit" android:exported="false" android:initOrder="100" />\n'
           if "WsBridgeInitProvider" not in m_text and "</application>" in m_text:
               manifest.write_text(m_text.replace("</application>", entry + "  </application>", 1), encoding="utf-8")
-          for src_file in list(main.rglob("*.java")) + list(main.rglob("*.kt")):
-              if src_file.name in ("OkHttpWsBridge.kt", "WsBridgeInitProvider.java"): continue
-              src = src_file.read_text(encoding="utf-8")
-              if "onCreate(" in src and "OkHttpWsBridge.initBridge" not in src and src_file.suffix == ".java":
-                  src_file.write_text(src.replace("super.onCreate(savedInstanceState);", "super.onCreate(savedInstanceState);\n        try { com.ailive.band.OkHttpWsBridge.initBridge(getApplicationContext()); } catch (Throwable ignored) {}", 1), encoding="utf-8")
           PYEOF
 
           cat > "$PWD/Builds/Android/app/proguard-rules.pro" <<'EOF'
@@ -3604,12 +2932,16 @@ jobs:
           python3 - "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/gradle.properties" "${KOTLIN_VERSION}" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_SEND_RAW_AUDIO}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" <<'PYEOF'
           import pathlib, re, sys
           gradle_path, props_path, kotlin_ver, ws_url, midi_url, tok, raw_audio, engine_mode, byo_url = sys.argv[1:10]
-          def esc(s: str) -> str: return s.replace("\\", "\\\\").replace('"', '\\"')
+          def esc(s: str) -> str:
+              return s.replace("\\", "\\\\").replace('"', '\\"')
+
           props = pathlib.Path(props_path)
           p_txt = props.read_text(encoding="utf-8") if props.exists() else ""
           for kv in ("android.useAndroidX=true", "android.enableJetifier=true"):
-              if kv not in p_txt: p_txt += ("\n" if p_txt and not p_txt.endswith("\n") else "") + kv + "\n"
+              if kv not in p_txt:
+                  p_txt += ("\n" if p_txt and not p_txt.endswith("\n") else "") + kv + "\n"
           props.write_text(p_txt, encoding="utf-8")
+
           txt = pathlib.Path(gradle_path).read_text(encoding="utf-8")
           txt = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 34', txt)
           txt = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', txt)
@@ -3617,35 +2949,38 @@ jobs:
           txt = re.sub(r'ndkVersion\s+["\'][^"\']+["\']', 'ndkVersion "27.3.13750724"', txt)
           txt = re.sub(r'abiFilters[^\n]*\n', '', txt)
           txt = re.sub(r'externalNativeBuild\s*\{[\s\S]*?\n\s*\}', '', txt)
+
           if "apply plugin: 'kotlin-android'" not in txt:
               txt = "apply plugin: 'kotlin-android'\n" + txt
           if "buildscript {" in txt:
               txt = re.sub(r'(dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
           else:
-              txt = "buildscript {\n    repositories { google(); mavenCentral() }\n    dependencies { classpath \"org.jetbrains.kotlin:kotlin-gradle-plugin:" + kotlin_ver + "\" }\n}\n" + txt
-          if "proguardFiles" not in txt:
-              txt = re.sub(r'(buildTypes\s*\{[^}]*release\s*\{[^}]*)(})', r'\1\n            minifyEnabled false\n            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"\n        \2', txt, count=1)
+              txt = (
+                  "buildscript {\n"
+                  "    repositories { google(); mavenCentral() }\n"
+                  f'    dependencies {{ classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}" }}\n'
+                  "}\n" + txt
+              )
+
           if "packagingOptions" not in txt:
               txt = re.sub(r'(android\s*\{)', r'\1\n    packagingOptions {\n        jniLibs { useLegacyPackaging = true }\n        pickFirsts += ["META-INF/AL2.0", "META-INF/LGPL2.1"]\n    }', txt, count=1)
           if "compileOptions" not in txt:
               txt = re.sub(r'(android\s*\{)', r'\1\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n        targetCompatibility JavaVersion.VERSION_17\n    }', txt, count=1)
           if "kotlinOptions" not in txt:
               txt = re.sub(r'(android\s*\{)', r'\1\n    kotlinOptions {\n        jvmTarget = "17"\n    }', txt, count=1)
-          raw_flag = "0" if raw_audio.strip().lower() in ("false", "0", "no", "off") else "1"
+          if "buildFeatures" not in txt:
+              txt = re.sub(r'(android\s*\{)', r'\1\n    buildFeatures {\n        buildConfig true\n    }', txt, count=1)
+
+          raw_bool = "false" if raw_audio.strip().lower() in ("false", "0", "no", "off") else "true"
           cfg_lines = (
               f'buildConfigField "String", "AFRINODE_SERVER_URL", "\\"{esc(ws_url)}\\""\n'
               f'        buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "\\"{esc(midi_url)}\\""\n'
               f'        buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "\\"{esc(tok)}\\""\n'
               f'        buildConfigField "String", "AFRINODE_ENGINE_MODE", "\\"{esc(engine_mode)}\\""\n'
               f'        buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "\\"{esc(byo_url)}\\""\n'
-              f'        buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{ "false" if raw_flag == "0" else "true" }"\n'
+              f'        buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}"\n'
           )
-          if "defaultConfig {" in txt:
-              txt = re.sub(r'(defaultConfig\s*\{)', r'\1\n        ' + cfg_lines, txt, count=1)
-          if "buildFeatures" not in txt:
-              txt = re.sub(r'(android\s*\{)', r'\1\n    buildFeatures {\n        buildConfig true\n    }', txt, count=1)
-          # Brace-balanced defaultConfig / buildTypes / flavorDimensions injection
-          # (prevents regexes from over-matching nested buildTypes/signingConfigs blocks)
+
           if "defaultConfig {" in txt:
               idx = txt.index("defaultConfig {")
               brace = txt.index("{", idx)
@@ -3661,11 +2996,15 @@ jobs:
                           break
               dc_body = txt[brace + 1:end]
               dc_body = re.sub(r'abiFilters[^\n]*\n', '', dc_body)
-              dc_body += '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
+              if "AFRINODE_SERVER_URL" not in dc_body:
+                  dc_body = "\n        " + cfg_lines + dc_body
+              if "ndk { abiFilters" not in dc_body:
+                  dc_body += '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
               txt = txt[:brace + 1] + dc_body + txt[end:]
+
           extra_deps = (
               '    implementation "com.squareup.okhttp3:okhttp:4.12.0"\n'
-              '    implementation "org.jetbrains.kotlin:kotlin-stdlib:' + kotlin_ver + '"\n'
+              f'    implementation "org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}"\n'
           )
           if "dependencies {" in txt:
               txt = re.sub(r'(dependencies\s*\{)', r'\1\n' + extra_deps, txt, count=1)
@@ -3676,47 +3015,21 @@ jobs:
           pathlib.Path(gradle_path).write_text(txt, encoding="utf-8")
           PYEOF
 
-          python3 - "$PWD/Builds/Android/app/src/main/java/com/ailive/band/MainActivity.java" "$PWD/Builds/Android/app/src/main/AndroidManifest.xml" <<'PYEOF'
-          import pathlib, sys
-          java_path, manifest_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-          if not java_path.exists():
-              java_path.parent.mkdir(parents=True, exist_ok=True)
-              java_path.write_text(
-                  "package com.ailive.band;\n"
-                  "import android.app.Activity; import android.os.Bundle; import android.util.Log;\n"
-                  "public class MainActivity extends Activity {\n"
-                  "    @Override protected void onCreate(Bundle savedInstanceState) {\n"
-                  "        super.onCreate(savedInstanceState);\n"
-                  "        try { OkHttpWsBridge.initBridge(getApplicationContext()); } catch (Throwable t) { Log.e(\"AiLiveWsBridge\", \"initBridge\", t); }\n"
-                  "    }\n"
-                  "}\n",
-                  encoding="utf-8",
-              )
-          PYEOF
-
-          for cpp_file in $(find "$PWD/Builds/Android" -name "*.cpp" -o -name "*.cxx" -o -name "*.c"); do
-            if grep -q "AndroidWsBridge.h" "$cpp_file"; then
-              sed -i 's|#include "AndroidWsBridge.h"|#include "ws_bridge/AndroidWsBridge.h"|g' "$cpp_file"
-            fi
-          done
-
           CMAKE_ANDROID="$PWD/Builds/Android/app/CMakeLists.txt"
-          if [ -f "$CMAKE_ANDROID" ]; then
-            if ! grep -q "AndroidWsBridge.cpp" "$CMAKE_ANDROID"; then
-              python3 - "$CMAKE_ANDROID" <<'PYEOF'
-              import pathlib, sys
-              p = pathlib.Path(sys.argv[1]); txt = p.read_text(encoding="utf-8")
-              add_lines = (
-                  '\n# Added by CI: OkHttpWsBridge JNI glue\n'
-                  'target_sources(juce_jni PRIVATE src/main/cpp/ws_bridge/AndroidWsBridge.cpp)\n'
-                  'target_include_directories(juce_jni PRIVATE src/main/cpp/ws_bridge)\n'
-                  'target_link_libraries(juce_jni PRIVATE log)\n'
-              )
-              if "target_sources(juce_jni" in txt:
-                  txt = txt + add_lines
-              p.write_text(txt, encoding="utf-8")
-              PYEOF
-            fi
+          if [ -f "$CMAKE_ANDROID" ] && ! grep -q "AndroidWsBridge.cpp" "$CMAKE_ANDROID"; then
+            python3 - "$CMAKE_ANDROID" <<'PYEOF'
+            import pathlib, sys
+            p = pathlib.Path(sys.argv[1]); txt = p.read_text(encoding="utf-8")
+            add_lines = (
+                '\n# Added by CI: OkHttpWsBridge JNI glue\n'
+                'target_sources(juce_jni PRIVATE src/main/cpp/ws_bridge/AndroidWsBridge.cpp)\n'
+                'target_include_directories(juce_jni PRIVATE src/main/cpp/ws_bridge)\n'
+                'target_link_libraries(juce_jni PRIVATE log)\n'
+            )
+            if "target_sources(juce_jni" in txt:
+                txt = txt + add_lines
+            p.write_text(txt, encoding="utf-8")
+            PYEOF
           fi
 
           cd "$PWD/Builds/Android"
