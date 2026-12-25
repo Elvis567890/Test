@@ -2815,7 +2815,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v44-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
+          key: android-cache-v45-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -2942,7 +2942,9 @@ jobs:
 
           python3 - "$GRADLE_FILE" "$PWD/Builds/Android/gradle.properties" "${KOTLIN_VERSION}" "${AFRINODE_SERVER_URL}" "${AFRINODE_MIDI_PLAN_URL}" "${AFRINODE_ACCESS_TOKEN}" "${AFRINODE_SEND_RAW_AUDIO}" "${AFRINODE_ENGINE_MODE}" "${AFRINODE_BYO_MRT3_URL}" <<'PYEOF'
           import pathlib, re, sys
+
           gradle_path, props_path, kotlin_ver, ws_url, midi_url, tok, raw_audio, engine_mode, byo_url = sys.argv[1:10]
+
           def esc(s: str) -> str:
               return s.replace("\\", "\\\\").replace('"', '\\"')
 
@@ -2956,58 +2958,22 @@ jobs:
           gradle_file = pathlib.Path(gradle_path)
           if not gradle_file.exists():
               raise SystemExit(f"Missing Gradle build file: {gradle_path}")
+
           txt = gradle_file.read_text(encoding="utf-8")
           is_kts = gradle_file.suffix == ".kts"
 
-          txt = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 34', txt)
-          txt = re.sub(r'targetSdkVersion\s+\d+', 'targetSdkVersion 34', txt)
-          txt = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 29', txt)
-          txt = re.sub(r'ndkVersion\s+["\'][^"\']+["\']', 'ndkVersion "27.3.13750724"', txt)
-          txt = re.sub(r'abiFilters[^\n]*\n', '', txt)
-          txt = re.sub(r'externalNativeBuild\s*\{[\s\S]*?\n\s*\}', '', txt)
-
-          if not is_kts:
-              if "apply plugin: 'kotlin-android'" not in txt:
-                  txt = "apply plugin: 'kotlin-android'\n" + txt
-              if "buildscript {" in txt:
-                  if "kotlin-gradle-plugin" not in txt:
-                      txt = re.sub(r'(dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
-              else:
-                  txt = (
-                      "buildscript {\n"
-                      "    repositories { google(); mavenCentral() }\n"
-                      f'    dependencies {{ classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}" }}\n'
-                      "}\n" + txt
-                  )
-
-          if "packagingOptions" not in txt:
-              txt = re.sub(r'(android\s*\{)', r'\1\n    packagingOptions {\n        jniLibs { useLegacyPackaging = true }\n        pickFirsts += ["META-INF/AL2.0", "META-INF/LGPL2.1"]\n    }', txt, count=1)
-          if "compileOptions" not in txt:
-              txt = re.sub(r'(android\s*\{)', r'\1\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n        targetCompatibility JavaVersion.VERSION_17\n    }', txt, count=1)
-          if "kotlinOptions" not in txt:
-              txt = re.sub(r'(android\s*\{)', r'\1\n    kotlinOptions {\n        jvmTarget = "17"\n    }', txt, count=1)
-          if "buildFeatures" not in txt:
-              txt = re.sub(r'(android\s*\{)', r'\1\n    buildFeatures {\n        buildConfig = true\n    }' if is_kts else r'\1\n    buildFeatures {\n        buildConfig true\n    }', txt, count=1)
-
-          raw_bool = "false" if raw_audio.strip().lower() in ("false", "0", "no", "off") else "true"
-          cfg_lines = "\n        ".join([
-              f'buildConfigField("String", "AFRINODE_SERVER_URL", "\\"{esc(ws_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_SERVER_URL", "\\"{esc(ws_url)}\\""',
-              f'buildConfigField("String", "AFRINODE_MIDI_PLAN_URL", "\\"{esc(midi_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "\\"{esc(midi_url)}\\""',
-              f'buildConfigField("String", "AFRINODE_ACCESS_TOKEN", "\\"{esc(tok)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "\\"{esc(tok)}\\""',
-              f'buildConfigField("String", "AFRINODE_ENGINE_MODE", "\\"{esc(engine_mode)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_ENGINE_MODE", "\\"{esc(engine_mode)}\\""',
-              f'buildConfigField("String", "AFRINODE_BYO_MRT3_URL", "\\"{esc(byo_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "\\"{esc(byo_url)}\\""',
-              f'buildConfigField("boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}")' if is_kts else f'buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}"',
-          ]) + "\n"
-
-          m_dc = re.search(r'\bdefaultConfig\s*\{', txt)
-          if m_dc:
-              brace = txt.find("{", m_dc.start())
+          def find_block(src: str, pattern: str, start_pos: int = 0):
+              m = re.search(pattern, src[start_pos:], flags=re.MULTILINE)
+              if not m:
+                  return None
+              brace = src.find("{", start_pos + m.start())
+              if brace == -1:
+                  return None
               depth = 0
-              end = -1
               in_str = None
               escape = False
-              for i in range(brace, len(txt)):
-                  ch = txt[i]
+              for i in range(brace, len(src)):
+                  ch = src[i]
                   if escape:
                       escape = False
                       continue
@@ -3025,21 +2991,125 @@ jobs:
                   elif ch == "}":
                       depth -= 1
                       if depth == 0:
-                          end = i
-                          break
-              if end != -1:
-                  dc_body = txt[brace + 1:end]
-                  dc_body = re.sub(r'^\s*ndk\s*\{[\s\S]*?\n\s*\}\s*$', '', dc_body, flags=re.MULTILINE)
-                  if "AFRINODE_SERVER_URL" not in dc_body:
-                      dc_body = "\n        " + cfg_lines + dc_body.lstrip("\r\n")
-                  ndk_block = (
-                      '\n        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }\n'
-                      if is_kts else
-                      '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
-                  )
-                  dc_body = dc_body.rstrip() + ndk_block
-                  txt = txt[:brace + 1] + dc_body + "\n    " + txt[end:]
+                          return (start_pos + m.start(), brace, i)
+              return None
 
+          # 1. Clean any implementation/compileOnly/api lines accidentally placed inside buildscript { dependencies { ... } }
+          bs = find_block(txt, r'^\s*buildscript\s*\{')
+          if bs:
+              bs_start, bs_brace, bs_end = bs
+              bs_body = txt[bs_brace + 1:bs_end]
+              bs_deps = find_block(bs_body, r'\bdependencies\s*\{')
+              if bs_deps:
+                  d_s, d_b, d_e = bs_deps
+                  d_body = bs_body[d_b + 1:d_e]
+                  d_body = re.sub(r'^\s*(implementation|api|compileOnly|runtimeOnly|testImplementation|androidTestImplementation)\b[^\n]*\n?', '', d_body, flags=re.MULTILINE)
+                  bs_body = bs_body[:d_b + 1] + d_body + bs_body[d_e:]
+                  txt = txt[:bs_brace + 1] + bs_body + txt[bs_end:]
+
+          # 2. Normalize SDK / NDK / externalNativeBuild
+          txt = re.sub(r'\bcompileSdkVersion\s+\d+', 'compileSdk 34', txt)
+          txt = re.sub(r'\bcompileSdk\s+\d+', 'compileSdk 34', txt)
+          txt = re.sub(r'\btargetSdkVersion\s+\d+', 'targetSdk 34', txt)
+          txt = re.sub(r'\bminSdkVersion\s+\d+', 'minSdk 29', txt)
+          txt = re.sub(r'\bndkVersion\s+["\'][^"\']+["\']', 'ndkVersion "27.3.13750724"', txt)
+          txt = re.sub(r'abiFilters[^\n]*\n', '', txt)
+          txt = re.sub(r'externalNativeBuild\s*\{[\s\S]*?\n\s*\}', '', txt)
+
+          if not is_kts:
+              if "apply plugin: 'kotlin-android'" not in txt:
+                  txt = "apply plugin: 'kotlin-android'\n" + txt
+              if "buildscript {" in txt:
+                  if "kotlin-gradle-plugin" not in txt:
+                      txt = re.sub(r'(buildscript\s*\{[\s\S]*?dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
+              else:
+                  txt = (
+                      "buildscript {\n"
+                      "    repositories { google(); mavenCentral() }\n"
+                      f'    dependencies {{ classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}" }}\n'
+                      "}\n" + txt
+                  )
+
+          # 3. Repair productFlavors stray closing braces (e.g. JUCE's debug_ / release_)
+          pf = find_block(txt, r'^\s*productFlavors\s*\{')
+          if pf:
+              pf_s, pf_b, pf_e = pf
+              pf_body = txt[pf_b + 1:pf_e]
+              pf_lines = pf_body.splitlines()
+              cleaned = []
+              depth = 0
+              for line in pf_lines:
+                  opens = line.count("{")
+                  closes = line.count("}")
+                  if depth == 0 and line.strip() == "}":
+                      continue
+                  depth = max(0, depth + opens - closes)
+                  cleaned.append(line)
+              txt = txt[:pf_b + 1] + "\n" + "\n".join(cleaned) + "\n    " + txt[pf_e:]
+
+          # 4. Patch defaultConfig with buildConfigFields + ndk abiFilters
+          raw_bool = "false" if raw_audio.strip().lower() in ("false", "0", "no", "off") else "true"
+          cfg_lines = "\n        ".join([
+              f'buildConfigField("String", "AFRINODE_SERVER_URL", "\\"{esc(ws_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_SERVER_URL", "\\"{esc(ws_url)}\\""',
+              f'buildConfigField("String", "AFRINODE_MIDI_PLAN_URL", "\\"{esc(midi_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "\\"{esc(midi_url)}\\""',
+              f'buildConfigField("String", "AFRINODE_ACCESS_TOKEN", "\\"{esc(tok)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "\\"{esc(tok)}\\""',
+              f'buildConfigField("String", "AFRINODE_ENGINE_MODE", "\\"{esc(engine_mode)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_ENGINE_MODE", "\\"{esc(engine_mode)}\\""',
+              f'buildConfigField("String", "AFRINODE_BYO_MRT3_URL", "\\"{esc(byo_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "\\"{esc(byo_url)}\\""',
+              f'buildConfigField("boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}")' if is_kts else f'buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}"',
+          ])
+
+          dc = find_block(txt, r'^\s*defaultConfig\s*\{')
+          if dc:
+              dc_s, dc_b, dc_e = dc
+              dc_body = txt[dc_b + 1:dc_e]
+              dc_body = re.sub(r'^\s*ndk\s*\{[\s\S]*?\n\s*\}\s*$', '', dc_body, flags=re.MULTILINE)
+              if "AFRINODE_SERVER_URL" not in dc_body:
+                  dc_body = "\n        " + cfg_lines + "\n" + dc_body.lstrip("\r\n")
+              ndk_block = (
+                  '\n        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }\n'
+                  if is_kts else
+                  '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
+              )
+              dc_body = dc_body.rstrip() + ndk_block
+              txt = txt[:dc_b + 1] + dc_body + txt[dc_e:]
+
+          # 5. Ensure android { ... } blocks live inside android { }
+          android_blk = find_block(txt, r'^\s*android\s*\{')
+          if android_blk:
+              a_s, a_b, a_e = android_blk
+              a_body = txt[a_b + 1:a_e]
+              additions = []
+              if "packagingOptions" not in a_body:
+                  additions.append(
+                      "    packagingOptions {\n"
+                      "        jniLibs { useLegacyPackaging = true }\n"
+                      '        pickFirsts += ["META-INF/AL2.0", "META-INF/LGPL2.1"]\n'
+                      "    }"
+                  )
+              if "compileOptions" not in a_body:
+                  additions.append(
+                      "    compileOptions {\n"
+                      "        sourceCompatibility JavaVersion.VERSION_17\n"
+                      "        targetCompatibility JavaVersion.VERSION_17\n"
+                      "    }"
+                  )
+              if "kotlinOptions" not in a_body:
+                  additions.append(
+                      "    kotlinOptions {\n"
+                      '        jvmTarget = "17"\n'
+                      "    }"
+                  )
+              if "buildFeatures" not in a_body:
+                  additions.append(
+                      "    buildFeatures {\n        buildConfig = true\n    }"
+                      if is_kts else
+                      "    buildFeatures {\n        buildConfig true\n    }"
+                  )
+              if additions:
+                  a_body = "\n" + "\n".join(additions) + "\n" + a_body.lstrip("\r\n")
+                  txt = txt[:a_b + 1] + a_body + txt[a_e:]
+
+          # 6. Add OkHttp + Kotlin stdlib to the *app* dependencies block (after android { })
           extra_deps = (
               '    implementation("com.squareup.okhttp3:okhttp:4.12.0")\n'
               f'    implementation("org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}")\n'
@@ -3047,13 +3117,33 @@ jobs:
               '    implementation "com.squareup.okhttp3:okhttp:4.12.0"\n'
               f'    implementation "org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}"\n'
           )
-          if "dependencies {" in txt:
-              if "okhttp:4.12.0" not in txt:
-                  txt = re.sub(r'(dependencies\s*\{)', r'\1\n' + extra_deps, txt, count=1)
+
+          search_from = android_blk[2] + 1 if android_blk else 0
+          app_deps = find_block(txt, r'^\s*dependencies\s*\{', search_from)
+          if app_deps:
+              d_s, d_b, d_e = app_deps
+              d_body = txt[d_b + 1:d_e]
+              if "okhttp:4.12.0" not in d_body:
+                  d_body = "\n" + extra_deps + d_body.lstrip("\r\n")
+                  txt = txt[:d_b + 1] + d_body + txt[d_e:]
           else:
               txt += "\ndependencies {\n" + extra_deps + "}\n"
+
           if not is_kts and "repositories {" not in txt:
               txt = "allprojects { repositories { google(); mavenCentral() } }\n" + txt
+
+          # 7. Final brace sanity guard before Gradle runs
+          depth = 0
+          for i, ch in enumerate(txt):
+              if ch == "{":
+                  depth += 1
+              elif ch == "}":
+                  depth -= 1
+                  if depth < 0:
+                      raise SystemExit(f"Unbalanced '}}' at char {i} in {gradle_file}")
+          if depth != 0:
+              raise SystemExit(f"Unclosed '{{' (final depth={depth}) in {gradle_file}")
+
           gradle_file.write_text(txt, encoding="utf-8")
           PYEOF
 
