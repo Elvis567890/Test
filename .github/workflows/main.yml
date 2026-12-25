@@ -2906,7 +2906,6 @@ jobs:
               cmake_file.write_text(txt, encoding="utf-8")
           PYEOF
 
-          # Omit ndk.dir so AGP resolves ndkVersion cleanly from sdk.dir without [CXX1104] conflicts
           cat > "$PWD/Builds/Android/local.properties" <<EOF
           sdk.dir=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}
           EOF
@@ -3199,92 +3198,22 @@ jobs:
               lines = [l for l in lp.read_text(encoding="utf-8").splitlines() if not l.strip().startswith("ndk.dir")]
               lp.write_text("\n".join(lines) + "\n", encoding="utf-8")
           for gf in list(android_dir.rglob("build.gradle")) + list(android_dir.rglob("build.gradle.kts")):
-              t = gf.read_text(encoding="utf-8")
-              t = re.sub(r'^\s*ndkVersion\s*=?\s*["\'][^"\']+["\']\s*\r?\n?', '', t, flags=re.MULTILINE)
-              t = re.sub(r'(android\s*\{)', r'\1\n    ndkVersion "' + ndk_ver + '"', t, count=1)
-              gf.write_text(t, encoding="utf-8")
+              txt = gf.read_text(encoding="utf-8")
+              txt = re.sub(r'^\s*ndkVersion\s*=?\s*["\'][^"\']+["\']\s*\r?\n?', '', txt, flags=re.MULTILINE)
+              txt = re.sub(r'(android\s*\{)', r'\1\n    ndkVersion "' + ndk_ver + '"', txt, count=1)
+              gf.write_text(txt, encoding="utf-8")
           PYEOF
 
-          # 8. Inject Maven Central 429-resilient retry + mirror fallback in Gradle init script
-          cat > /tmp/maven_retry_init.gradle <<'GRADLE_INIT'
-          gradle.beforeSettings { settings ->
-              settings.pluginManagement {
-                  repositories {
-                      google()
-                      maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
-                      maven { url = uri("https://repo1.maven.org/maven2/") }
-                      gradlePluginPortal()
-                  }
-              }
-              settings.dependencyResolutionManagement {
-                  repositories {
-                      google()
-                      maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
-                      maven { url = uri("https://repo1.maven.org/maven2/") }
-                  }
-              }
-          }
-          gradle.allprojects { proj ->
-              proj.repositories.all { repo ->
-                  if (repo instanceof MavenArtifactRepository) {
-                      def u = repo.url.toString()
-                      if (u.contains("repo.maven.apache.org/maven2") || u.contains("repo1.maven.org/maven2")) {
-                          repo.url = proj.uri("https://maven-central.storage-download.googleapis.com/maven2/")
-                      }
-                  }
-              }
-              proj.buildscript.repositories.all { repo ->
-                  if (repo instanceof MavenArtifactRepository) {
-                      def u = repo.url.toString()
-                      if (u.contains("repo.maven.apache.org/maven2") || u.contains("repo1.maven.org/maven2")) {
-                          repo.url = proj.uri("https://maven-central.storage-download.googleapis.com/maven2/")
-                      }
-                  }
-              }
-          }
-          GRADLE_INIT
-
           cd "$PWD/Builds/Android"
-          GRADLE_CMD="gradle"
-          [ -x "./gradlew" ] && GRADLE_CMD="./gradlew"
+          chmod +x gradlew || true
+          GRADLE_CMD="./gradlew"
+          [ -x "./gradlew" ] || GRADLE_CMD="gradle"
+          "$GRADLE_CMD" --no-daemon assembleDebug
 
-          run_gradle_with_retry() {
-            local task="$1"
-            local attempt=1
-            local max_attempts=6
-            local delay=10
-            while true; do
-              set +e
-              "$GRADLE_CMD" --init-script /tmp/maven_retry_init.gradle --stacktrace "$task" 2>&1 | tee /tmp/gradle.log
-              local rc=${PIPESTATUS[0]}
-              set -e
-              if [ "$rc" -eq 0 ]; then
-                return 0
-              fi
-              if grep -qE "429|Too Many Requests|Could not GET|Read timed out|ConnectException|maven\.pkg\.jetbrains\.space" /tmp/gradle.log; then
-                if [ "$attempt" -lt "$max_attempts" ]; then
-                  echo "::warning::Gradle transient/429 error on $task (attempt $attempt/$max_attempts). Retrying in ${delay}s..."
-                  sleep "$delay"
-                  attempt=$((attempt + 1))
-                  delay=$((delay * 2))
-                  continue
-                fi
-              fi
-              echo "::warning::Online Gradle attempt failed for $task; trying --offline fallback..."
-              "$GRADLE_CMD" --init-script /tmp/maven_retry_init.gradle --offline --stacktrace "$task"
-              return $?
-            done
-          }
-
-          run_gradle_with_retry "assembleDebug"
-
-          mkdir -p "$GITHUB_WORKSPACE/apk-dist"
-          find "$PWD/app/build/outputs/apk" -name "*.apk" -exec cp -v {} "$GITHUB_WORKSPACE/apk-dist/" \;
-          test -n "$(ls -A "$GITHUB_WORKSPACE/apk-dist")"
-          cd "$GITHUB_WORKSPACE"
-          zip -rj AILiveBand-android.zip apk-dist/
-
+          cd "$OLDPWD"
+          mkdir -p apk-dist
+          find Builds/Android -name "*.apk" -exec cp -v {} apk-dist/ \;
+          ls -lh apk-dist/
+          zip -rj AILiveBand-android.zip apk-dist/*.apk
       - uses: actions/upload-artifact@v4
-        with:
-          name: AILiveBand-android
-          path: AILiveBand-android.zip
+        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
