@@ -2824,7 +2824,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v49-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v50-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3012,6 +3012,12 @@ jobs:
 
           props = pathlib.Path(props_path)
           p_txt = props.read_text(encoding="utf-8") if props.exists() else ""
+          p_txt = re.sub(
+              r"^android\.enableDexingArtifactTransform\.desugaring=.*\r?\n?",
+              "",
+              p_txt,
+              flags=re.MULTILINE,
+          )
           required_props = [
               "android.useAndroidX=true",
               "android.enableJetifier=true",
@@ -3019,7 +3025,6 @@ jobs:
               "org.gradle.daemon=false",
               "org.gradle.parallel=false",
               "kotlin.daemon.jvmargs=-Xmx2g",
-              "android.enableDexingArtifactTransform.desugaring=false",
           ]
           for kv in required_props:
               key = kv.split("=", 1)[0]
@@ -3091,7 +3096,15 @@ jobs:
 
           if not is_kts:
               if "apply plugin: 'kotlin-android'" not in txt:
-                  txt = "apply plugin: 'kotlin-android'\n" + txt
+                  if re.search(r"apply\s+plugin:\s*['\"]com\.android\.application['\"]", txt):
+                      txt = re.sub(
+                          r"(apply\s+plugin:\s*['\"]com\.android\.application['\"][^\n]*\n)",
+                          r"\1apply plugin: 'kotlin-android'\n",
+                          txt,
+                          count=1,
+                      )
+                  else:
+                      txt = "apply plugin: 'kotlin-android'\n" + txt
               if "buildscript {" in txt:
                   if "kotlin-gradle-plugin" not in txt:
                       txt = re.sub(r'(buildscript\s*\{[\s\S]*?dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
@@ -3195,93 +3208,73 @@ jobs:
                       "        targetCompatibility JavaVersion.VERSION_17\n"
                       "    }"
                   )
-              if "kotlinOptions" not in a_body:
-                  additions.append(
-                      "    kotlinOptions {\n"
-                      '        jvmTarget = "17"\n'
-                      "    }"
-                  )
               if "buildFeatures" not in a_body:
                   additions.append(
-                      "    buildFeatures {\n        buildConfig = true\n    }"
-                      if is_kts else
-                      "    buildFeatures {\n        buildConfig true\n    }"
-                  )
-              if "debugSymbolLevel" not in a_body:
-                  additions.append(
-                      "    buildTypes {\n"
-                      "        release {\n"
-                      "            ndk {\n"
-                      '                debugSymbolLevel "NONE"\n'
-                      "            }\n"
-                      "        }\n"
+                      "    buildFeatures {\n"
+                      "        buildConfig = true\n"
                       "    }"
                   )
-              a_body = "\n" + "\n".join(additions) + "\n" + a_body.lstrip("\r\n")
+              bt_blk = find_block(a_body, r'^\s*buildTypes\s*\{')
+              if bt_blk:
+                  bt_s, bt_b, bt_e = bt_blk
+                  bt_body = a_body[bt_b + 1:bt_e]
+                  rel_blk = find_block(bt_body, r'^\s*release\s*\{')
+                  if rel_blk:
+                      r_s, r_b, r_e = rel_blk
+                      r_body = bt_body[r_b + 1:r_e]
+                      if "ndk" not in r_body:
+                          r_body += '\n                ndk { debugSymbolLevel "NONE" }\n'
+                      bt_body = bt_body[:r_b + 1] + r_body + bt_body[r_e:]
+                      a_body = a_body[:bt_b + 1] + bt_body + a_body[bt_e:]
+              a_body = a_body.rstrip() + "\n" + "\n".join(additions) + "\n"
               txt = txt[:a_b + 1] + a_body + txt[a_e:]
 
-          # 6. Add OkHttp + Kotlin stdlib to the *app* dependencies block (after recomputed android { })
-          extra_deps = (
-              '    implementation("com.squareup.okhttp3:okhttp:4.12.0")\n'
-              f'    implementation("org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}")\n'
-          ) if is_kts else (
-              '    implementation "com.squareup.okhttp3:okhttp:4.12.0"\n'
-              f'    implementation "org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}"\n'
+          # 6. Ensure OkHttp + Kotlin stdlib in app dependencies
+          deps_match = None
+          for m in re.finditer(r'^\s*dependencies\s*\{', txt, flags=re.MULTILINE):
+              pos = m.start()
+              prefix = txt[max(0, pos - 200):pos]
+              if "buildscript" not in prefix:
+                  deps_match = find_block(txt, r'^\s*dependencies\s*\{', pos)
+          okhttp_deps = (
+              '\n    implementation("com.squareup.okhttp3:okhttp:4.12.0")'
+              '\n    implementation("org.jetbrains.kotlin:kotlin-stdlib:' + kotlin_ver + '")\n'
+              if is_kts else
+              '\n    implementation "com.squareup.okhttp3:okhttp:4.12.0"'
+              '\n    implementation "org.jetbrains.kotlin:kotlin-stdlib:' + kotlin_ver + '"\n'
           )
-
-          android_blk_after = find_block(txt, r'^\s*android\s*\{')
-          search_from = (android_blk_after[2] + 1) if android_blk_after else 0
-          app_deps = find_block(txt, r'^\s*dependencies\s*\{', start_pos=search_from)
-          if app_deps:
-              d_s, d_b, d_e = app_deps
+          if deps_match:
+              d_s, d_b, d_e = deps_match
               d_body = txt[d_b + 1:d_e]
               if "okhttp3:okhttp" not in d_body:
-                  d_body = "\n" + extra_deps + d_body.lstrip("\r\n")
+                  d_body += okhttp_deps
+              if "kotlin-stdlib" not in d_body:
+                  d_body += (
+                      f'    implementation("org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}")\n'
+                      if is_kts else
+                      f'    implementation "org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}"\n'
+                  )
               txt = txt[:d_b + 1] + d_body + txt[d_e:]
           else:
-              txt += "\ndependencies {\n" + extra_deps + "}\n"
+              txt += "\ndependencies {" + okhttp_deps + "}\n"
+
+          # 7. Ensure repositories include mavenCentral()
+          if "mavenCentral()" not in txt:
+              txt += "\nallprojects {\n    repositories {\n        google()\n        mavenCentral()\n    }\n}\n"
 
           gradle_file.write_text(txt, encoding="utf-8")
-          print("PATCHED_GRADLE_OK:", gradle_file)
           PYEOF
 
-          # 7. Ensure root settings.gradle includes repositories for Kotlin/OkHttp resolution
-          ROOT_SETTINGS="$PWD/Builds/Android/settings.gradle"
-          if [ ! -f "$ROOT_SETTINGS" ] && [ -f "$PWD/Builds/Android/settings.gradle.kts" ]; then
-            ROOT_SETTINGS="$PWD/Builds/Android/settings.gradle.kts"
-          fi
-          if [ -f "$ROOT_SETTINGS" ] && ! grep -q "mavenCentral" "$ROOT_SETTINGS"; then
-            python3 - "$ROOT_SETTINGS" <<'PYEOF'
-          import pathlib, sys
-          p = pathlib.Path(sys.argv[1])
-          txt = p.read_text(encoding="utf-8")
-          repo_block = (
-              "dependencyResolutionManagement {\n"
-              "    repositoriesMode.set(RepositoriesMode.PREFER_PROJECT)\n"
-              "    repositories { google(); mavenCentral() }\n"
-              "}\n"
-          )
-          p.write_text(repo_block + txt, encoding="utf-8")
-          PYEOF
-          fi
-
-          # 8. Build debug and release APKs separately with bounded workers and heap
           cd "$PWD/Builds/Android"
-          chmod +x gradlew || true
-          GRADLE_CMD="./gradlew"
-          [ -x "./gradlew" ] || GRADLE_CMD="gradle"
-          "$GRADLE_CMD" --no-daemon --max-workers=2 assembleDebug
-          "$GRADLE_CMD" --no-daemon --max-workers=2 assembleRelease --rerun-tasks
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug assembleRelease
 
-          # 9. Package APKs into apk-dist and AILiveBand-android.zip
           mkdir -p "$GITHUB_WORKSPACE/apk-dist"
-          find app/build/outputs/apk -name "*.apk" -exec cp -v {} "$GITHUB_WORKSPACE/apk-dist/" \;
+          find app/build/outputs/apk -type f -name "*.apk" -exec cp -v {} "$GITHUB_WORKSPACE/apk-dist/" \;
           ls -lh "$GITHUB_WORKSPACE/apk-dist/"
+
           cd "$GITHUB_WORKSPACE"
           zip -rj AILiveBand-android.zip apk-dist/*.apk
 
-      - name: Upload Android APK archive
-        uses: actions/upload-artifact@v4
-        with:
-          name: AILiveBand-android
-          path: AILiveBand-android.zip
+      - uses: actions/upload-artifact@v4
+        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
