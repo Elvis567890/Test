@@ -3045,20 +3045,29 @@ jobs:
                           return (start_pos + m.start(), brace, i)
               return None
 
-          # 1. Clean any implementation/compileOnly/api lines accidentally placed inside buildscript { dependencies { ... } }
-          bs = find_block(txt, r'^\s*buildscript\s*\{')
-          if bs:
+          def strip_app_deps_from_buildscript(src: str) -> str:
+              bs = find_block(src, r'^\s*buildscript\s*\{')
+              if not bs:
+                  return src
               bs_start, bs_brace, bs_end = bs
-              bs_body = txt[bs_brace + 1:bs_end]
+              bs_body = src[bs_brace + 1:bs_end]
               bs_deps = find_block(bs_body, r'\bdependencies\s*\{')
-              if bs_deps:
-                  d_s, d_b, d_e = bs_deps
-                  d_body = bs_body[d_b + 1:d_e]
-                  d_body = re.sub(r'^\s*(implementation|api|compileOnly|runtimeOnly|testImplementation|androidTestImplementation)\b[^\n]*\n?', '', d_body, flags=re.MULTILINE)
-                  bs_body = bs_body[:d_b + 1] + d_body + bs_body[d_e:]
-                  txt = txt[:bs_brace + 1] + bs_body + txt[bs_end:]
+              if not bs_deps:
+                  return src
+              d_s, d_b, d_e = bs_deps
+              d_body = bs_body[d_b + 1:d_e]
+              d_body = re.sub(
+                  r'^\s*(implementation|api|compileOnly|runtimeOnly|testImplementation|androidTestImplementation)\b[^\n]*(?:okhttp3|kotlin-stdlib)[^\n]*\n?',
+                  '',
+                  d_body,
+                  flags=re.MULTILINE,
+              )
+              bs_body = bs_body[:d_b + 1] + d_body + bs_body[d_e:]
+              return src[:bs_brace + 1] + bs_body + src[bs_end:]
 
-          # 2. Normalize SDK / NDK while PRESERVING externalNativeBuild so libjuce_jni.so compiles
+          txt = strip_app_deps_from_buildscript(txt)
+
+          # Normalize SDK / NDK while preserving externalNativeBuild so libjuce_jni.so compiles
           txt = re.sub(r'\bcompileSdkVersion\s+\d+', 'compileSdk 34', txt)
           txt = re.sub(r'\bcompileSdk\s+\d+', 'compileSdk 34', txt)
           txt = re.sub(r'\btargetSdkVersion\s+\d+', 'targetSdk 34', txt)
@@ -3074,7 +3083,12 @@ jobs:
                   txt = "apply plugin: 'kotlin-android'\n" + txt
               if "buildscript {" in txt:
                   if "kotlin-gradle-plugin" not in txt:
-                      txt = re.sub(r'(buildscript\s*\{[\s\S]*?dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
+                      txt = re.sub(
+                          r'(buildscript\s*\{[\s\S]*?dependencies\s*\{)',
+                          r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"',
+                          txt,
+                          count=1,
+                      )
               else:
                   txt = (
                       "buildscript {\n"
@@ -3083,24 +3097,21 @@ jobs:
                       "}\n" + txt
                   )
 
-          # 3. Repair productFlavors stray closing braces (e.g. JUCE's debug_ / release_)
+          # Repair productFlavors stray closing braces
           pf = find_block(txt, r'^\s*productFlavors\s*\{')
           if pf:
               pf_s, pf_b, pf_e = pf
               pf_body = txt[pf_b + 1:pf_e]
-              pf_lines = pf_body.splitlines()
-              cleaned = []
-              depth = 0
-              for line in pf_lines:
-                  opens = line.count("{")
-                  closes = line.count("}")
+              cleaned, depth = [], 0
+              for line in pf_body.splitlines():
+                  opens, closes = line.count("{"), line.count("}")
                   if depth == 0 and line.strip() == "}":
                       continue
                   depth = max(0, depth + opens - closes)
                   cleaned.append(line)
               txt = txt[:pf_b + 1] + "\n" + "\n".join(cleaned) + "\n    " + txt[pf_e:]
 
-          # 4. Patch defaultConfig with buildConfigFields + CMake args + ndk abiFilters
+          # Patch defaultConfig with buildConfigFields + CMake args + ndk abiFilters
           raw_bool = "false" if raw_audio.strip().lower() in ("false", "0", "no", "off") else "true"
           low_ram_bool = "true" if low_ram_sf2.strip().lower() in ("true", "1", "yes", "on") else "false"
           cfg_lines = "\n        ".join([
@@ -3152,7 +3163,7 @@ jobs:
               dc_body = dc_body.rstrip() + "\n" + ndk_block
               txt = txt[:dc_b + 1] + dc_body + txt[dc_e:]
 
-          # 5. Ensure android { ... } blocks live inside android { }
+          # Ensure android { ... } blocks live inside android { }
           android_blk = find_block(txt, r'^\s*android\s*\{')
           if android_blk:
               a_s, a_b, a_e = android_blk
@@ -3188,7 +3199,7 @@ jobs:
                   a_body = "\n" + "\n".join(additions) + "\n" + a_body.lstrip("\r\n")
                   txt = txt[:a_b + 1] + a_body + txt[a_e:]
 
-          # 6. Add OkHttp + Kotlin stdlib to the *app* dependencies block (after recomputed android { })
+          # Add OkHttp + Kotlin stdlib to the app-level dependencies block
           extra_deps = (
               '    implementation("com.squareup.okhttp3:okhttp:4.12.0")\n'
               f'    implementation("org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}")\n'
@@ -3199,6 +3210,8 @@ jobs:
           android_after = find_block(txt, r'^\s*android\s*\{')
           search_from = (android_after[2] + 1) if android_after else 0
           app_deps = find_block(txt, r'^\s*dependencies\s*\{', start_pos=search_from)
+          if not app_deps:
+              app_deps = find_block(txt, r'^\s*dependencies\s*\{', start_pos=0)
           if app_deps:
               d_s, d_b, d_e = app_deps
               d_body = txt[d_b + 1:d_e]
@@ -3208,6 +3221,7 @@ jobs:
           else:
               txt += "\ndependencies {\n" + extra_deps + "}\n"
 
+          txt = strip_app_deps_from_buildscript(txt)
           gradle_file.write_text(txt, encoding="utf-8")
           print("Patched Gradle file:", gradle_file)
           PYEOF
@@ -3246,16 +3260,32 @@ jobs:
           python3 - "$PWD/Builds/Android" <<'PYEOF'
           import pathlib, re, sys
           android_dir = pathlib.Path(sys.argv[1])
-          for p in [android_dir / "app/build.gradle", android_dir / "app/build.gradle.kts", android_dir / "build.gradle", android_dir / "build.gradle.kts"]:
+
+          def find_block(src: str, pattern: str):
+              m = re.search(pattern, src, flags=re.MULTILINE)
+              if not m:
+                  return None
+              brace = src.find("{", m.start())
+              if brace == -1:
+                  return None
+              depth = 0
+              for i in range(brace, len(src)):
+                  if src[i] == "{":
+                      depth += 1
+                  elif src[i] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return src[brace + 1:i]
+              return None
+
+          for p in [android_dir / "app/build.gradle", android_dir / "app/build.gradle.kts"]:
               if not p.exists():
                   continue
               txt = p.read_text(encoding="utf-8")
-              # Ensure no stray top-level implementation lines outside dependencies
-              if p.parent == android_dir / "app":
-                  if re.search(r'^\s*buildscript\s*\{[\s\S]*?dependencies\s*\{[\s\S]*?implementation\s+["\']com\.squareup\.okhttp3', txt, re.M):
-                      raise SystemExit(f"Misplaced okhttp3 dependency inside buildscript in {p}")
-              # Ensure externalNativeBuild is not stripped
-              if p.parent == android_dir / "app" and "externalNativeBuild" not in txt:
+              bs_body = find_block(txt, r'^\s*buildscript\s*\{') or ""
+              if "com.squareup.okhttp3" in bs_body:
+                  raise SystemExit(f"Misplaced okhttp3 dependency inside buildscript in {p}")
+              if "externalNativeBuild" not in txt:
                   raise SystemExit(f"Missing externalNativeBuild in {p}")
           print("Gradle preflight checks passed.")
           PYEOF
@@ -3264,54 +3294,37 @@ jobs:
           chmod +x ./gradlew
           ./gradlew --no-daemon assembleDebug
 
-      - name: Package Android APKs (universal + arm64-v8a + armeabi-v7a)
+      - name: Package Android APK artifact
         run: |
           set -euo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/apk-dist"
-          found=0
-          while IFS= read -r -d '' apk; do
-            found=1
-            base="$(basename "$apk")"
-            abi="universal"
-            case "$apk" in
-              *arm64-v8a*) abi="arm64-v8a" ;;
-              *armeabi-v7a*) abi="armeabi-v7a" ;;
-            esac
-            cp "$apk" "$GITHUB_WORKSPACE/apk-dist/AILiveBand-${abi}-${base}"
-          done < <(find "$PWD/Builds/Android/app/build/outputs/apk" -name "*.apk" -print0 2>/dev/null)
-          test "$found" -eq 1
-          ls -lh "$GITHUB_WORKSPACE/apk-dist"
-          cd "$GITHUB_WORKSPACE"
-          zip -j AILiveBand-android.zip apk-dist/*.apk
+          mkdir -p apk-dist
+          find Builds/Android -name "*.apk" -type f -exec cp {} apk-dist/ \;
+          ls -la apk-dist/
+          test -n "$(ls -A apk-dist/)"
+          zip -rj AILiveBand-android.zip apk-dist/
 
       - uses: actions/upload-artifact@v4
-        with: { name: AILiveBand-android-apk, path: AILiveBand-android.zip }
+        with: { name: AILiveBand-android, path: AILiveBand-android.zip }
 
-  package-universal-release:
+  package-release-bundle:
     needs: [build-linux, build-windows, build-android, prepare-sources]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive, fetch-depth: 1 }
       - uses: actions/download-artifact@v4
-        with: { name: prepared-source-tree }
-      - run: tar -xzf prepared-tree.tar.gz
+        with: { name: prepared-source-tree, path: bundle-in/src }
       - uses: actions/download-artifact@v4
-        with: { name: AILiveBand-linux, path: incoming/linux }
+        with: { name: AILiveBand-linux, path: bundle-in/linux }
       - uses: actions/download-artifact@v4
-        with: { name: AILiveBand-windows, path: incoming/windows }
+        with: { name: AILiveBand-windows, path: bundle-in/windows }
       - uses: actions/download-artifact@v4
-        with: { name: AILiveBand-android-apk, path: incoming/android }
-      - name: Assemble universal release bundle and server deployment archive
-        run: |
+        with: { name: AILiveBand-android, path: bundle-in/android }
+      - run: |
           set -euo pipefail
-          mkdir -p release-bundle/linux release-bundle/windows release-bundle/android release-bundle/server
-          cp incoming/linux/*.zip release-bundle/linux/ 2>/dev/null || true
-          cp incoming/windows/*.zip release-bundle/windows/ 2>/dev/null || true
-          cp incoming/android/*.zip release-bundle/android/ 2>/dev/null || true
-          tar -czf release-bundle/server/ai-live-band-server.tar.gz -C server .
-          cp render.yaml release-bundle/server/render.yaml
-          sha256sum release-bundle/*/*.zip release-bundle/*/*.tar.gz > release-bundle/SHA256SUMS.txt
-          zip -r AILiveBand-universal-release.zip release-bundle
+          mkdir -p release-bundle
+          cp -r bundle-in/* release-bundle/
+          ls -la release-bundle/
+          zip -rq AILiveBand-universal-release.zip release-bundle
       - uses: actions/upload-artifact@v4
         with: { name: AILiveBand-universal-release, path: AILiveBand-universal-release.zip }
