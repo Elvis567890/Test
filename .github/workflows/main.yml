@@ -2865,7 +2865,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v50-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v51-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/download-artifact@v4
         with: { name: prepared-source-tree }
       - run: tar -xzf prepared-tree.tar.gz
@@ -3195,14 +3195,46 @@ jobs:
               dc_body = re.sub(r'buildConfigField[^\n]*\n', '', dc_body)
               txt = txt[:dc_b + 1] + dc_body + "\n        " + cfg_lines + "\n    " + txt[dc_e:]
 
-          # 5. Ensure buildFeatures { buildConfig = true } inside android { ... }
+          # 5. Ensure buildFeatures { buildConfig = true } and Java 17 compileOptions inside android { ... }
           android_blk = find_block(txt, r'^\s*android\s*\{')
           if android_blk:
               a_s, a_b, a_e = android_blk
               a_body = txt[a_b + 1:a_e]
+              add_android = []
               if "buildFeatures" not in a_body:
-                  bf = "buildFeatures { buildConfig = true }" if is_kts else "buildFeatures { buildConfig true }"
-                  txt = txt[:a_e] + f"\n    {bf}\n" + txt[a_e:]
+                  add_android.append("buildFeatures { buildConfig = true }" if is_kts else "buildFeatures { buildConfig true }")
+              if "compileOptions" not in a_body:
+                  if is_kts:
+                      add_android.append(
+                          "compileOptions {\n"
+                          "        sourceCompatibility = JavaVersion.VERSION_17\n"
+                          "        targetCompatibility = JavaVersion.VERSION_17\n"
+                          "    }"
+                      )
+                  else:
+                      add_android.append(
+                          "compileOptions {\n"
+                          "        sourceCompatibility JavaVersion.VERSION_17\n"
+                          "        targetCompatibility JavaVersion.VERSION_17\n"
+                          "    }"
+                      )
+              if add_android:
+                  txt = txt[:a_e] + "\n    " + "\n    ".join(add_android) + "\n" + txt[a_e:]
+
+          # 5b. Align Kotlin JVM target with Java 17
+          if "kotlinOptions" not in txt and "jvmTarget" not in txt:
+              if is_kts:
+                  txt += (
+                      "\ntasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {\n"
+                      '    kotlinOptions.jvmTarget = "17"\n'
+                      "}\n"
+                  )
+              else:
+                  txt += (
+                      "\ntasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {\n"
+                      "    kotlinOptions.jvmTarget = '17'\n"
+                      "}\n"
+                  )
 
           # 6. Ensure OkHttp / Kotlin deps in app dependencies { ... }
           deps_matches = []
@@ -3280,15 +3312,14 @@ jobs:
           [ -x "./gradlew" ] || GRADLE_CMD="gradle"
           $GRADLE_CMD --no-daemon --stacktrace assembleDebug
 
-      - name: Collect APK artifacts
+      - name: Collect Android APKs
         run: |
           set -euo pipefail
           mkdir -p apk-dist
-          find Builds/Android/app/build/outputs/apk -type f -name "*.apk" -exec cp -v {} apk-dist/ \;
+          find Builds/Android -type f -name "*.apk" -exec cp -v {} apk-dist/ \;
           ls -lh apk-dist/
-          test -n "$(ls -A apk-dist/*.apk 2>/dev/null)" || { echo "::error::No APK files produced."; exit 1; }
+          test -n "$(ls -A apk-dist/*.apk 2>/dev/null)"
           zip -rj AILiveBand-android.zip apk-dist/*.apk
-          ls -lh AILiveBand-android.zip
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
