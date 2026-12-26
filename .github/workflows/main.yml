@@ -50,9 +50,9 @@ env:
   AFRINODE_ENGINE_MODE: byo_mrt3
   AFRINODE_BYO_MRT3_URL: ""
   AFRINODE_LOW_RAM_SF2: "false"
-  MIDI_CACHE_TTL_SEC: "8"
-  MIDI_BUCKET_BPM: "2.0"
   TEMPO_RECONSTRUCT_BPM: "4.0"
+  MIDI_CACHE_TTL_SEC: "12"
+  MIDI_BUCKET_BPM: "2.0"
   AFRINODE_SIDECAR_TIMEOUT_SEC: "5.0"
   AFRINODE_DB_PATH: /tmp/afrinode_sessions.db
   PYTHON_VERSION: 3.11.9
@@ -126,20 +126,11 @@ jobs:
           [ -n "$MODE" ] && echo "AFRINODE_ENGINE_MODE=$MODE" >> "$GITHUB_ENV"
           echo "AFRINODE_BYO_MRT3_URL=$BYO_URL" >> "$GITHUB_ENV"
 
-      - name: Preserve existing ZeroGPU sidecar files and write full application sources
+      - name: Write full application sources
         run: |
           set -euo pipefail
-          mkdir -p /tmp/sidecar_backup
-          for sidecar_file in server/client.py server/hf_midi_cache.py server/sidecar_frame.py client.py hf_midi_cache.py sidecar_frame.py; do
-            [ -f "$sidecar_file" ] && cp "$sidecar_file" "/tmp/sidecar_backup/$(basename "$sidecar_file")"
-          done
-
           rm -rf Source assets server android_bridge
           mkdir -p Source assets server .cache/sf2 android_bridge/java/com/ailive/band android_bridge/cpp
-
-          for base_name in client.py hf_midi_cache.py sidecar_frame.py; do
-            [ -f "/tmp/sidecar_backup/$base_name" ] && cp "/tmp/sidecar_backup/$base_name" "server/$base_name"
-          done
 
           cat > .gitignore <<'EOF'
           build-linux/
@@ -171,15 +162,15 @@ jobs:
                 - key: AFRINODE_ACCESS_TOKEN
                   value: ai-live-band-2024
                 - key: AFRINODE_ENGINE_MODE
-                  value: local_fallback
+                  value: byo_mrt3
                 - key: AFRINODE_BYO_MRT3_URL
                   value: ""
-                - key: MIDI_CACHE_TTL_SEC
-                  value: "8"
-                - key: MIDI_BUCKET_BPM
-                  value: "2.0"
                 - key: TEMPO_RECONSTRUCT_BPM
                   value: "4.0"
+                - key: MIDI_CACHE_TTL_SEC
+                  value: "12"
+                - key: MIDI_BUCKET_BPM
+                  value: "2.0"
                 - key: AFRINODE_SIDECAR_TIMEOUT_SEC
                   value: "5.0"
                 - key: AFRINODE_DB_PATH
@@ -208,243 +199,82 @@ jobs:
           pydantic>=2.7.0
           httpx>=0.27.0
           librosa>=0.10.2
-          music21>=9.1.0
           EOF
 
           cat > server/live_dsp.py <<'EOF'
-          from typing import Any, Dict, Tuple
+          from typing import Any, Dict, List, Tuple
           import librosa
           import numpy as np
-          from music21 import chord as m21_chord, key as m21_key
 
           NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+          MAJOR_PROFILE = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88], dtype=np.float32)
+          MINOR_PROFILE = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17], dtype=np.float32)
+
+          _LAST_LIBROSA_ERROR: str = ""
+
+          def get_last_librosa_error() -> str:
+              return _LAST_LIBROSA_ERROR
+
+          def _estimate_key_from_chroma(chroma_mean: np.ndarray) -> Tuple[int, str, str]:
+              vec = np.asarray(chroma_mean, dtype=np.float32).reshape(12)
+              norm = float(np.linalg.norm(vec))
+              if norm <= 1e-8:
+                  return 0, "major", "C"
+              vec = vec / norm
+              best_score = -1e9
+              best_tonic = 0
+              best_mode = "major"
+              for tonic in range(12):
+                  for mode_name, prof in (("major", MAJOR_PROFILE), ("minor", MINOR_PROFILE)):
+                      rot = np.roll(prof, tonic)
+                      rot = rot / max(1e-8, float(np.linalg.norm(rot)))
+                      score = float(np.dot(vec, rot))
+                      if score > best_score:
+                          best_score = score
+                          best_tonic = tonic
+                          best_mode = mode_name
+              suffix = "m" if best_mode == "minor" else ""
+              return best_tonic, best_mode, f"{NOTE_NAMES[best_tonic]}{suffix}"
 
           def analyze_raw1_pcm(pcm: np.ndarray, sr: int) -> Dict[str, Any]:
-              if pcm.size < max(1024, sr // 2):
+              global _LAST_LIBROSA_ERROR
+              if pcm is None or np.asarray(pcm).size < max(1024, int(sr or 16000) // 2):
                   return {}
-              y = np.asarray(pcm, dtype=np.float32)
-              if y.ndim > 1:
-                  y = np.mean(y, axis=0, dtype=np.float32)
-              target_sr = 16000
-              if sr > 0 and sr != target_sr:
-                  y = librosa.resample(y, orig_sr=sr, target_sr=target_sr, res_type="fft")
-                  sr = target_sr
-              rms = float(np.sqrt(np.mean(y * y)))
-              onset_env = librosa.onset.onset_strength(y=y, sr=sr)
-              tempo_arr = librosa.beat.tempo(onset_envelope=onset_env, sr=sr)
-              tempo = float(tempo_arr[0]) if len(tempo_arr) else 120.0
-              chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
-              chroma_mean = chroma.mean(axis=1)
-              top_pcs = np.argsort(chroma_mean)[-3:][::-1]
-              notes = [f"{NOTE_NAMES[int(pc) % 12]}4" for pc in top_pcs]
               try:
-                  chord_name = m21_chord.Chord(notes).pitchedCommonName
-              except Exception:
-                  chord_name = NOTE_NAMES[int(top_pcs[0]) % 12]
-              tonic_pc, mode = estimate_key_music21(chord_name, int(top_pcs[0]) % 12)
-              onset_density = float(np.clip(np.mean(onset_env) / 10.0, 0.0, 1.0)) if onset_env.size else 0.0
-              return {
-                  "tempo": round(float(np.clip(tempo, 45.0, 220.0)), 1),
-                  "energy": min(1.0, rms * 6.0),
-                  "chord": chord_name,
-                  "chroma": [round(float(v), 4) for v in chroma_mean],
-                  "key": f"{NOTE_NAMES[tonic_pc]}{'m' if mode == 'minor' else ''}",
-                  "tonic_pc": tonic_pc,
-                  "mode": mode,
-                  "onset_density": round(onset_density, 3),
-              }
-
-          def estimate_key_music21(chord_name: str, fallback_tonic: int = 0) -> Tuple[int, str]:
-              root_str = (chord_name or "C").strip()
-              root_pc = fallback_tonic % 12
-              for i, name in enumerate(NOTE_NAMES):
-                  if root_str.startswith(name):
-                      root_pc = i
-                      break
-              try:
-                  k = m21_key.Key(NOTE_NAMES[root_pc])
-                  tonic_name = k.tonic.name.replace("-", "#")
-                  tonic_pc = NOTE_NAMES.index(tonic_name) if tonic_name in NOTE_NAMES else root_pc
-                  return tonic_pc, k.mode
-              except Exception:
-                  return root_pc, "major"
-          EOF
-
-          cat > server/neural_arranger.py <<'EOF'
-          from __future__ import annotations
-          import os
-          from typing import Any, Dict, Optional
-          import numpy as np
-
-          SECTIONS = ["intro", "verse", "chorus", "bridge", "breakdown"]
-
-          class GrooveNeuralNet:
-              def __init__(self, weights_path: Optional[str] = None) -> None:
-                  self.weights_loaded = False
-                  self.w1 = np.eye(6, 12, dtype=np.float32) * 0.1
-                  self.b1 = np.zeros(12, dtype=np.float32)
-                  self.w2 = np.zeros((12, 5), dtype=np.float32)
-                  self.b2 = np.zeros(5, dtype=np.float32)
-                  path = (weights_path or os.getenv("AFRINODE_NEURAL_WEIGHTS", "")).strip()
-                  if path and os.path.isfile(path):
-                      try:
-                          data = np.load(path)
-                          self.w1 = data["w1"].astype(np.float32)
-                          self.b1 = data["b1"].astype(np.float32)
-                          self.w2 = data["w2"].astype(np.float32)
-                          self.b2 = data["b2"].astype(np.float32)
-                          self.weights_loaded = True
-                      except Exception:
-                          self.weights_loaded = False
-
-              def predict(self, tempo_bpm: float, energy: float, singing: bool, phrase_end: bool, bar_index: int, is_minor: bool) -> Dict[str, Any]:
-                  x = np.array([
-                      np.clip((tempo_bpm - 60.0) / 140.0, 0.0, 1.5),
-                      np.clip(energy, 0.0, 1.0),
-                      1.0 if singing else 0.0,
-                      1.0 if phrase_end else 0.0,
-                      float((bar_index % 8) / 8.0),
-                      1.0 if is_minor else 0.0,
-                  ], dtype=np.float32)
-                  if self.weights_loaded:
-                      h = np.tanh(x @ self.w1 + self.b1)
-                      logits = h @ self.w2 + self.b2
-                      probs = np.exp(logits - np.max(logits))
-                      probs = probs / np.sum(probs)
-                      sec_idx = int(np.argmax(probs))
-                      section = SECTIONS[sec_idx]
-                      drum_density = float(np.clip(0.25 + 0.7 * probs[2] + 0.35 * energy, 0.15, 1.0))
-                      inversion = int(np.argmax(h[:3])) % 3
-                      return {"section": section, "drum_density": round(drum_density, 3), "inversion": inversion, "neural_weights": True}
-                  if energy < 0.25 and not singing:
-                      section = "breakdown" if bar_index > 2 else "intro"
-                  elif energy >= 0.72 or (phrase_end and bar_index % 4 == 0):
-                      section = "chorus"
-                  elif bar_index % 8 == 7:
-                      section = "bridge"
-                  else:
-                      section = "verse"
-                  drum_density = float(np.clip(0.22 + 0.72 * energy + (0.1 if section == "chorus" else 0.0), 0.15, 1.0))
-                  inversion = (bar_index + (1 if singing else 0)) % 3
-                  return {"section": section, "drum_density": round(drum_density, 3), "inversion": inversion, "neural_weights": False}
-
-          NEURAL_NET = GrooveNeuralNet()
-
-          def infer_neural_arrangement(state: Dict[str, Any], dsp: Dict[str, Any], bar_index: int, tonic_pc: int, mode: str) -> Dict[str, Any]:
-              tempo = float(dsp.get("tempo", state.get("tempo", 120.0)))
-              energy = float(dsp.get("energy", state.get("energy", 0.45)))
-              singing = bool(state.get("singing", False))
-              phrase_end = bool(state.get("phraseEnd", False))
-              is_minor = mode == "minor"
-              pred = NEURAL_NET.predict(tempo, energy, singing, phrase_end, bar_index, is_minor)
-              root_midi = 48 + (tonic_pc % 12)
-              third = 3 if is_minor else 4
-              seventh = 10 if is_minor else 11
-              base = [root_midi, root_midi + third, root_midi + 7, root_midi + seventh]
-              inv = int(pred["inversion"])
-              voicing = [n + (12 if i < inv else 0) for i, n in enumerate(base)]
-              return {
-                  "neural_section": pred["section"],
-                  "neural_drum_density": pred["drum_density"],
-                  "neural_voicing_midi": voicing,
-                  "neural_weights_loaded": pred["neural_weights"],
-              }
-          EOF
-
-          cat > server/arranger.py <<'EOF'
-          from __future__ import annotations
-          import os
-          from typing import Any, Dict, List, Optional
-          import httpx
-          from music21 import chord as m21_chord, interval as m21_interval, pitch as m21_pitch
-          from server.neural_arranger import infer_neural_arrangement
-
-          NOTE_TO_PC = {
-              "C": 0, "C#": 1, "DB": 1, "D": 2, "D#": 3, "EB": 3,
-              "E": 4, "F": 5, "F#": 6, "GB": 6, "G": 7, "G#": 8,
-              "AB": 8, "A": 9, "A#": 10, "BB": 10, "B": 11,
-          }
-          PC_TO_NOTE = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-
-          def _normalize_plan_endpoint(raw_url: str) -> str:
-              base = (raw_url or "").strip().rstrip("/")
-              if not base:
-                  return ""
-              return base if base.endswith("/plan") else f"{base}/plan"
-
-          def parse_tonic_pc(chord_name: str, fallback_pc: int = 0) -> int:
-              token = (chord_name or "").strip().upper()
-              for prefix in ("C#", "DB", "D#", "EB", "F#", "GB", "G#", "AB", "A#", "BB", "C", "D", "E", "F", "G", "A", "B"):
-                  if token.startswith(prefix):
-                      return NOTE_TO_PC[prefix]
-              return fallback_pc % 12
-
-          def build_voicing_midi(tonic_pc: int, mode: str, bar_index: int) -> List[int]:
-              root_midi = 48 + (tonic_pc % 12)
-              third_semi = 3 if mode == "minor" else 4
-              seventh_semi = 10 if mode == "minor" else 11
-              base = [root_midi, root_midi + third_semi, root_midi + 7, root_midi + seventh_semi]
-              inversion = bar_index % 3
-              voiced = [note + (12 if idx < inversion else 0) for idx, note in enumerate(base)]
-              try:
-                  ch = m21_chord.Chord([m21_pitch.Pitch(midi=n) for n in voiced])
-                  _ = m21_interval.Interval(ch.pitches[0], ch.pitches[-1])
-              except Exception:
-                  pass
-              return voiced
-
-          def build_arrangement_plan(session_id: str, state: Dict[str, Any], dsp: Dict[str, Any], prev_plan: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-              prev_tempo = float((prev_plan or {}).get("tempo", state.get("tempo", 120.0)))
-              target_tempo = float(dsp.get("tempo", state.get("tempo", prev_tempo)))
-              rebuild_threshold = float(os.getenv("TEMPO_RECONSTRUCT_BPM", "4.0"))
-              rebuild_beat = prev_plan is None or abs(target_tempo - prev_tempo) >= rebuild_threshold
-              energy = max(0.0, min(1.0, float(dsp.get("energy", state.get("energy", 0.35)))))
-              chord_name = str(dsp.get("chord") or (prev_plan or {}).get("chord") or "C")
-              tonic_pc = int(dsp.get("tonic_pc", parse_tonic_pc(chord_name, int(state.get("tonic_pc", 0)))))
-              mode = str(dsp.get("mode") or (prev_plan or {}).get("mode") or "major")
-              bar_index = int((prev_plan or {}).get("bar_index", 0)) + 1
-              neural = infer_neural_arrangement(state, dsp, bar_index, tonic_pc, mode)
-              voicing = neural["neural_voicing_midi"] or build_voicing_midi(tonic_pc, mode, bar_index)
-              return {
-                  "session_id": session_id,
-                  "source": "librosa+music21+neural",
-                  "bar_index": bar_index,
-                  "tempo": round(target_tempo, 1),
-                  "rebuild_beat": rebuild_beat,
-                  "energy": round(energy, 3),
-                  "chord": chord_name,
-                  "tonic_pc": tonic_pc,
-                  "tonic_name": PC_TO_NOTE[tonic_pc],
-                  "mode": mode,
-                  "section": str(neural["neural_section"]),
-                  "voicing_midi": voicing,
-                  "bass_root_midi": 36 + tonic_pc,
-                  "drum_density": round(float(neural["neural_drum_density"]), 3),
-                  "neural_weights_loaded": neural["neural_weights_loaded"],
-                  "neural_active": False,
-              }
-
-          async def try_neural_worker_plan(base_plan: Dict[str, Any], worker_url: Optional[str] = None, timeout_s: float = 5.0) -> Dict[str, Any]:
-              url = (worker_url or os.getenv("AFRINODE_BYO_MRT3_URL", "")).strip()
-              endpoint = _normalize_plan_endpoint(url)
-              if not endpoint:
-                  return base_plan
-              try:
-                  async with httpx.AsyncClient(timeout=timeout_s) as client:
-                      resp = await client.post(endpoint, json={"plan": base_plan})
-                      resp.raise_for_status()
-                      payload = resp.json()
-                      if isinstance(payload, dict):
-                          merged = {**base_plan, **payload}
-                          merged["neural_active"] = True
-                          return merged
-              except Exception:
-                  pass
-              return base_plan
+                  y = np.asarray(pcm, dtype=np.float32)
+                  if y.ndim > 1:
+                      y = np.mean(y, axis=0, dtype=np.float32)
+                  target_sr = 16000
+                  src_sr = int(sr or target_sr)
+                  if src_sr > 0 and src_sr != target_sr:
+                      y = librosa.resample(y, orig_sr=src_sr, target_sr=target_sr, res_type="fft")
+                  rms = float(np.sqrt(np.mean(y * y))) if y.size else 0.0
+                  onset_env = librosa.onset.onset_strength(y=y, sr=target_sr)
+                  onset_density = float(np.mean(onset_env)) if onset_env.size else 0.0
+                  tempo_arr = librosa.beat.tempo(onset_envelope=onset_env, sr=target_sr)
+                  tempo = float(tempo_arr[0]) if len(tempo_arr) else 120.0
+                  chroma = librosa.feature.chroma_cqt(y=y, sr=target_sr)
+                  chroma_mean = np.mean(chroma, axis=1) if chroma.size else np.zeros(12, dtype=np.float32)
+                  chroma_list: List[float] = [round(float(v), 4) for v in chroma_mean.tolist()]
+                  tonic_pc, mode, chord_name = _estimate_key_from_chroma(chroma_mean)
+                  _LAST_LIBROSA_ERROR = ""
+                  return {
+                      "tempo": round(float(np.clip(tempo, 45.0, 220.0)), 1),
+                      "energy": min(1.0, rms * 6.0),
+                      "pcm_rms": round(rms, 5),
+                      "onset_density": round(onset_density, 4),
+                      "chroma": chroma_list,
+                      "tonic_pc": tonic_pc,
+                      "mode": mode,
+                      "chord": chord_name,
+                  }
+              except Exception as exc:
+                  _LAST_LIBROSA_ERROR = f"{type(exc).__name__}: {exc}"
+                  return {}
           EOF
 
           cat > server/app.py <<'EOF'
-          import asyncio, hashlib, json, logging, os, sqlite3, struct, sys, threading, time, uuid
+          import asyncio, json, logging, os, sqlite3, struct, sys, threading, time, uuid
           from collections import deque
           from enum import Enum
           from pathlib import Path
@@ -458,17 +288,7 @@ jobs:
           if _SERVER_DIR not in sys.path:
               sys.path.insert(0, _SERVER_DIR)
 
-          from server.arranger import _normalize_plan_endpoint, build_arrangement_plan, try_neural_worker_plan
-          from server.live_dsp import analyze_raw1_pcm, estimate_key_music21
-
-          try:
-              from hf_midi_cache import get_cached_midi_plan as _hf_get_cached_midi_plan
-          except Exception:
-              _hf_get_cached_midi_plan = None
-          try:
-              from sidecar_frame import build_sidecar_frame as _hf_build_sidecar_frame
-          except Exception:
-              _hf_build_sidecar_frame = None
+          from server.live_dsp import _LAST_LIBROSA_ERROR, analyze_raw1_pcm, get_last_librosa_error
 
           logger = logging.getLogger("afrinode.server")
           APP_TOKEN = os.getenv("AFRINODE_ACCESS_TOKEN", "ai-live-band-2024")
@@ -478,7 +298,7 @@ jobs:
           TEMPO_RECONSTRUCT_BPM = float(os.getenv("TEMPO_RECONSTRUCT_BPM", "4.0"))
           VOICE_HOLD_SEC = 1.8
           SIDECAR_LIVE_TIMEOUT_SEC = float(os.getenv("AFRINODE_SIDECAR_TIMEOUT_SEC", "5.0"))
-          MIDI_CACHE_TTL_SEC = float(os.getenv("MIDI_CACHE_TTL_SEC", "8"))
+          MIDI_CACHE_TTL_SEC = float(os.getenv("MIDI_CACHE_TTL_SEC", "12"))
           MIDI_BUCKET_BPM = float(os.getenv("MIDI_BUCKET_BPM", "2.0"))
           NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
           STYLE_PRESETS: Dict[str, Dict[str, int]] = {
@@ -493,77 +313,82 @@ jobs:
               "Slow Worship": {"drums": 0, "bass": 32, "piano": 0, "epiano": 5, "ac_guitar": 24, "el_guitar": 27, "organ": 19, "strings": 48, "pad": 91, "lead": 73, "perc": 47},
           }
 
-          _SIDECAR_LOCK = threading.Lock()
-          _SIDECAR_IN_FLIGHT: set[Tuple[int, int, int, int]] = set()
-          _SIDECAR_PLANS: Dict[Tuple[int, int, int, int], Tuple[float, Dict[str, Any]]] = {}
+          def _normalize_plan_endpoint(raw_url: str) -> str:
+              base = (raw_url or "").strip().rstrip("/")
+              if not base:
+                  return ""
+              return base if base.endswith("/plan") else f"{base}/plan"
 
-          def _bar_bucket_4(live_bar: int) -> int:
-              return max(1, int(live_bar) // 4)
+          _RAILWAY_LOCK = threading.Lock()
+          _RAILWAY_IN_FLIGHT: set[Tuple[Any, ...]] = set()
+          _RAILWAY_PLANS: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
 
-          def _compute_plan_seed(live_bar: int, section: str, singing: bool, chord: str, base_seed: int) -> int:
-              bucket = _bar_bucket_4(live_bar)
-              raw = f"{bucket}:{section}:{1 if singing else 0}:{chord}:{int(base_seed)}"
-              digest = hashlib.sha256(raw.encode("utf-8")).digest()
-              return (int.from_bytes(digest[:4], "big") % 2147483646) + 1
+          def _chroma_bucket(chroma: Any) -> Tuple[int, ...]:
+              if not isinstance(chroma, (list, tuple)) or not chroma:
+                  return (0,)
+              return tuple(int(round(float(v) * 4.0)) for v in chroma[:12])
 
-          def _midi_bucket_key(tempo_bpm: float, bars: int, seed: int, bar_bucket: int = 1) -> Tuple[int, int, int, int]:
+          def _midi_bucket_key(
+              tempo_bpm: float,
+              bars: int,
+              seed: int,
+              live_bar: int = 0,
+              chord: str = "C",
+              chroma: Any = None,
+              energy: float = 0.45,
+              singing: bool = False,
+              style: str = "Contemporary Worship",
+          ) -> Tuple[Any, ...]:
               step = max(MIDI_BUCKET_BPM, 0.1)
-              return (int(round(float(tempo_bpm) / step)), int(bars), int(seed), max(1, int(bar_bucket)))
+              tempo_bucket = int(round(float(tempo_bpm) / step))
+              bar_bucket = max(0, int(live_bar)) // 2
+              energy_bucket = int(round(float(energy) * 10.0))
+              return (
+                  tempo_bucket,
+                  int(bars),
+                  int(seed),
+                  bar_bucket,
+                  str(chord or "C"),
+                  _chroma_bucket(chroma),
+                  energy_bucket,
+                  bool(singing),
+                  str(style or "Contemporary Worship"),
+              )
 
-          def _evict_tempo_bucket_locked(old_tempo: Optional[float], keep_tempo: float) -> None:
-              if old_tempo is None:
-                  return
-              step = max(MIDI_BUCKET_BPM, 0.1)
-              old_bucket = int(round(float(old_tempo) / step))
-              new_bucket = int(round(float(keep_tempo) / step))
-              if old_bucket == new_bucket:
-                  return
-              stale_keys = [k for k in _SIDECAR_PLANS.keys() if k[0] == old_bucket]
-              for k in stale_keys:
-                  _SIDECAR_PLANS.pop(k, None)
+          def _compute_plan_seed(live_bar: int, section: str, singing: bool, chord: str, base_seed: int = 1) -> int:
+              raw = f"{base_seed}:{max(0, int(live_bar))}:{section}:{int(bool(singing))}:{chord}".encode("utf-8")
+              acc = 2166136261
+              for b in raw:
+                  acc ^= b
+                  acc = (acc * 16777619) & 0xFFFFFFFF
+              return int(acc % 2147483647) or 1
 
-          def _background_zerogpu_refresh(tempo_bpm: float, bars: int, seed: int, bar_bucket: int = 1) -> None:
-              key = _midi_bucket_key(tempo_bpm, bars, seed, bar_bucket)
-              try:
-                  if _hf_get_cached_midi_plan is None:
-                      return
-                  plan = _hf_get_cached_midi_plan(tempo_bpm=tempo_bpm, bars=bars, seed=seed, ttl_sec=MIDI_CACHE_TTL_SEC, bucket_bpm=MIDI_BUCKET_BPM)
-                  if isinstance(plan, dict) and plan.get("source_model") != "local_fallback":
-                      with _SIDECAR_LOCK:
-                          _SIDECAR_PLANS[key] = (time.monotonic(), dict(plan))
-              except Exception as exc:
-                  logger.warning("zerogpu background refresh failed: %s", exc)
-              finally:
-                  with _SIDECAR_LOCK:
-                      _SIDECAR_IN_FLIGHT.discard(key)
-
-          def get_nonblocking_zerogpu_plan(tempo_bpm: float, bars: int = 2, seed: int = 1, vocal_meta: Optional[Dict[str, Any]] = None, live_bar: int = 0) -> Dict[str, Any]:
-              bar_bucket = _bar_bucket_4(live_bar if live_bar > 0 else bars)
-              key = _midi_bucket_key(tempo_bpm, bars, seed, bar_bucket)
-              now = time.monotonic()
-              with _SIDECAR_LOCK:
-                  exact = _SIDECAR_PLANS.get(key)
-                  cache_hit = exact is not None and (now - exact[0]) <= MIDI_CACHE_TTL_SEC
-                  plan_entry = exact[1] if exact is not None else None
-                  spawn = _hf_get_cached_midi_plan is not None and (not cache_hit) and (key not in _SIDECAR_IN_FLIGHT)
-                  if spawn:
-                      _SIDECAR_IN_FLIGHT.add(key)
-              if spawn:
-                  threading.Thread(target=_background_zerogpu_refresh, args=(tempo_bpm, bars, seed, bar_bucket), daemon=True).start()
-              if plan_entry is not None:
-                  return {"type": "plan", "plan_source": "zerogpu", "source": "zerogpu", "cache_hit": cache_hit, "retry_next_bar": not cache_hit, "tempo_bpm": float(tempo_bpm), "bars": int(bars), "seed": int(seed), "bar_bucket": bar_bucket, "events": plan_entry.get("events", []), "mixer": plan_entry.get("mixer", {}), "vocal": vocal_meta or {}}
-              if _hf_build_sidecar_frame is not None:
-                  try:
-                      frame = _hf_build_sidecar_frame(tempo_bpm=tempo_bpm, bars=bars, seed=seed, vocal_meta=vocal_meta or {}, ttl_sec=MIDI_CACHE_TTL_SEC, bucket_bpm=MIDI_BUCKET_BPM)
-                      if isinstance(frame, dict):
-                          frame.setdefault("type", "plan")
-                          frame.setdefault("plan_source", frame.get("source", "fallback"))
-                          frame.setdefault("retry_next_bar", True)
-                          frame.setdefault("bar_bucket", bar_bucket)
-                          return frame
-                  except Exception:
-                      pass
-              return {"type": "plan", "plan_source": "fallback", "source": "fallback", "cache_hit": False, "retry_next_bar": True, "tempo_bpm": float(tempo_bpm), "bars": int(bars), "seed": int(seed), "bar_bucket": bar_bucket, "events": [], "mixer": {str(i): {"preset": 0, "volume": 0.85 if i == 9 else 0.5, "pan": 0.0, "mute": False, "fade": 0.15} for i in range(16)}, "vocal": vocal_meta or {}}
+          def finalize_plan_contract(plan: Dict[str, Any], default_bar: int = 1, default_tempo: float = 120.0) -> Dict[str, Any]:
+              out = dict(plan or {})
+              bar_val = max(1, int(out.get("bar", default_bar) or default_bar))
+              tempo_val = float(out.get("tempo", out.get("tempo_bpm", default_tempo)) or default_tempo)
+              out["bar"] = bar_val
+              out["tempo"] = round(tempo_val, 1)
+              out["tempo_bpm"] = round(tempo_val, 1)
+              normalized_events: List[Dict[str, Any]] = []
+              raw_events = out.get("events")
+              if isinstance(raw_events, list):
+                  for ev in raw_events:
+                      if not isinstance(ev, dict):
+                          continue
+                      item = dict(ev)
+                      pitch_val = int(item.get("pitch", item.get("note", item.get("midi", 60))))
+                      pitch_val = max(0, min(127, pitch_val))
+                      beat_val = float(item.get("beat", item.get("timing", 0.0)) or 0.0)
+                      item["pitch"] = pitch_val
+                      item["note"] = pitch_val
+                      item["beat"] = beat_val
+                      item["timing"] = beat_val
+                      item["bar"] = int(item.get("bar", bar_val) or bar_val)
+                      item["channel"] = max(0, min(15, int(item.get("channel", 0))))
+                      normalized_events.append(item)
+              out["events"] = normalized_events
+              return out
 
           def normalize_mixer_16(raw_mixer: Any, fallback_mixer: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
               out: Dict[str, Dict[str, Any]] = {str(i): dict(fallback_mixer[str(i)]) for i in range(16)}
@@ -589,6 +414,86 @@ jobs:
               out["9"]["volume"] = max(0.05, min(1.0, float(out["9"].get("volume", 0.85))))
               out["9"]["mute"] = False
               return out
+
+          def _fetch_railway_plan_sync(payload: Dict[str, Any], worker_url: str) -> Optional[Dict[str, Any]]:
+              endpoint = _normalize_plan_endpoint(worker_url)
+              if not endpoint:
+                  return None
+              try:
+                  with httpx.Client(timeout=max(SIDECAR_LIVE_TIMEOUT_SEC, 6.0)) as client:
+                      resp = client.post(endpoint, json=payload)
+                      if resp.status_code == 200:
+                          data = resp.json()
+                          if isinstance(data, dict) and isinstance(data.get("events"), list):
+                              return data
+              except Exception as exc:
+                  logger.warning("railway /plan fetch failed: %s", exc)
+              return None
+
+          def _background_railway_refresh(key: Tuple[Any, ...], payload: Dict[str, Any], worker_url: str) -> None:
+              try:
+                  plan = _fetch_railway_plan_sync(payload, worker_url)
+                  if plan is not None:
+                      with _RAILWAY_LOCK:
+                          _RAILWAY_PLANS[key] = (time.monotonic(), dict(plan))
+              finally:
+                  with _RAILWAY_LOCK:
+                      _RAILWAY_IN_FLIGHT.discard(key)
+
+          def get_nonblocking_railway_plan(
+              tempo_bpm: float,
+              bars: int = 2,
+              seed: int = 1,
+              vocal_meta: Optional[Dict[str, Any]] = None,
+              style: str = "Contemporary Worship",
+              worker_url: Optional[str] = None,
+              force_refresh: bool = False,
+          ) -> Dict[str, Any]:
+              meta = vocal_meta or {}
+              live_bar = int(meta.get("bar", 0) or 0)
+              chord = str(meta.get("chord", "C") or "C")
+              chroma = meta.get("chroma")
+              energy = float(meta.get("energy", 0.45) or 0.45)
+              singing = bool(meta.get("singing", False))
+              key = _midi_bucket_key(tempo_bpm, bars, seed, live_bar, chord, chroma, energy, singing, style)
+              now = time.monotonic()
+              resolved_url = (worker_url or DEFAULT_BYO_MRT3_URL or "").strip()
+              payload = {
+                  "tempo_bpm": float(tempo_bpm),
+                  "bars": int(bars),
+                  "seed": int(seed),
+                  "bar": live_bar,
+                  "style": style,
+                  "chroma": chroma,
+                  "key": meta.get("key", chord),
+                  "tonic_pc": meta.get("tonic_pc", 0),
+                  "mode": meta.get("mode", "major"),
+                  "chord": chord,
+                  "energy": energy,
+                  "onset_density": meta.get("onset_density", 0.0),
+                  "vocal_active": singing,
+                  "singing": singing,
+                  "pcm_rms": meta.get("pcm_rms", 0.0),
+              }
+              with _RAILWAY_LOCK:
+                  if force_refresh:
+                      _RAILWAY_PLANS.pop(key, None)
+                  exact = _RAILWAY_PLANS.get(key)
+                  cache_hit = exact is not None and (now - exact[0]) <= MIDI_CACHE_TTL_SEC
+                  plan_entry = exact[1] if cache_hit and exact is not None else None
+                  spawn = bool(resolved_url) and (not cache_hit) and (key not in _RAILWAY_IN_FLIGHT)
+                  if spawn:
+                      _RAILWAY_IN_FLIGHT.add(key)
+              if spawn:
+                  threading.Thread(target=_background_railway_refresh, args=(key, payload, resolved_url), daemon=True).start()
+              if plan_entry is not None:
+                  merged = dict(plan_entry)
+                  merged.setdefault("type", "plan")
+                  merged["plan_source"] = str(merged.get("plan_source") or "railway")
+                  merged["cache_hit"] = True
+                  merged["seed"] = int(seed)
+                  return merged
+              return {"type": "plan", "plan_source": "fallback", "source": "fallback", "cache_hit": False, "retry_next_bar": True, "tempo_bpm": float(tempo_bpm), "bars": int(bars), "seed": int(seed), "events": [], "mixer": {}, "vocal": meta}
 
           class LiveVocalBuffer:
               def __init__(self, sample_rate: int = 16000, max_seconds: float = 3.0) -> None:
@@ -621,18 +526,13 @@ jobs:
                   self.samples.clear()
                   return arr, self.sample_rate
 
-          async def compute_live_analysis(vocal_buf: LiveVocalBuffer, fallback_tonic: int = 0) -> Dict[str, Any]:
+          async def compute_live_analysis(vocal_buf: LiveVocalBuffer) -> Dict[str, Any]:
               pcm, sr = vocal_buf.take_snapshot_and_clear()
               if pcm.size < max(1024, sr // 2):
                   return {}
               try:
                   info = await asyncio.wait_for(asyncio.to_thread(analyze_raw1_pcm, pcm, sr), timeout=0.35)
-                  if not info:
-                      return {}
-                  tonic_pc, mode = estimate_key_music21(info.get("chord", "C"), fallback_tonic)
-                  info["tonic_pc"] = tonic_pc
-                  info["mode"] = mode
-                  return info
+                  return info if isinstance(info, dict) else {}
               except Exception:
                   return {}
 
@@ -640,13 +540,13 @@ jobs:
               IDLE = "IDLE"; AUTHED = "AUTHED"; STREAMING = "STREAMING"; PAUSED_ON_DROP = "PAUSED_ON_DROP"; SETTLED = "SETTLED"
 
           class SessionRecord(BaseModel):
-              session_id: str; user_id: str; engine_mode: str = "local_fallback"; worker_url: Optional[str] = None
+              session_id: str; user_id: str; engine_mode: str = "byo_mrt3"; worker_url: Optional[str] = None
               state: SessionState = SessionState.IDLE; remaining_seconds: int = 3600; billed_seconds: int = 0
               active_started_at: Optional[float] = None; last_heartbeat_at: Optional[float] = None; created_at: float
               voiced_listen_sec: float = 0.0; groove_locked: bool = False; locked_tempo: Optional[float] = None; last_tick_at: Optional[float] = None
 
           class AuthRequest(BaseModel):
-              user_id: str = "demo_user"; engine_mode: str = "local_fallback"; worker_url: Optional[str] = None
+              user_id: str = "demo_user"; engine_mode: str = "byo_mrt3"; worker_url: Optional[str] = None
 
           class AuthResponse(BaseModel):
               session_id: str; state: SessionState; remaining_seconds: int; engine_mode: str; worker_url: Optional[str] = None
@@ -676,7 +576,6 @@ jobs:
           SESSIONS: Dict[str, SessionRecord] = {}
           ACTIVE_WS_LOCK = asyncio.Lock()
           ACTIVE_WS_OWNER: Optional[Tuple[str, WebSocket]] = None
-          PLAN_PREFETCH_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
           def _prune_sessions_locked(keep_session_id: Optional[str] = None) -> None:
               if len(SESSIONS) <= 16:
@@ -685,48 +584,6 @@ jobs:
               for sid, _ in ordered[:-16]:
                   if sid != keep_session_id:
                       SESSIONS.pop(sid, None)
-
-          class WorkerAdapter:
-              def __init__(self, timeout_sec: float = 30.0) -> None:
-                  self.timeout = httpx.Timeout(connect=10.0, read=timeout_sec, write=10.0, pool=10.0)
-              async def plan(self, worker_url: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-                  endpoint = _normalize_plan_endpoint(worker_url)
-                  if not endpoint: return None
-                  try:
-                      async with httpx.AsyncClient(timeout=self.timeout) as client:
-                          resp = await client.post(endpoint, json=payload)
-                          if resp.status_code == 200:
-                              data = resp.json()
-                              if isinstance(data, dict) and isinstance(data.get("events"), list): return data
-                  except Exception as exc:
-                      logger.warning("worker_adapter.plan failed for %s: %s", endpoint, exc)
-                  return None
-
-          worker_adapter = WorkerAdapter(timeout_sec=max(SIDECAR_LIVE_TIMEOUT_SEC, 6.0))
-
-          async def _refresh_sidecar_cache(cache_key: str, worker_url: str, payload: Dict[str, Any]) -> None:
-              try:
-                  plan = await worker_adapter.plan(worker_url, payload)
-                  if plan is not None:
-                      PLAN_PREFETCH_CACHE[cache_key] = (time.time(), plan)
-              except Exception:
-                  pass
-
-          async def get_sidecar_plan_with_prefetch(cache_key: str, worker_url: str, payload: Dict[str, Any], timeout_sec: float) -> Optional[Dict[str, Any]]:
-              cached = PLAN_PREFETCH_CACHE.get(cache_key)
-              now = time.time()
-              if cached and (now - cached[0]) <= MIDI_CACHE_TTL_SEC:
-                  asyncio.create_task(_refresh_sidecar_cache(cache_key, worker_url, payload))
-                  return cached[1]
-              try:
-                  plan = await asyncio.wait_for(worker_adapter.plan(worker_url, payload), timeout=timeout_sec)
-                  if plan is not None:
-                      PLAN_PREFETCH_CACHE[cache_key] = (time.time(), plan)
-                      return plan
-              except Exception:
-                  pass
-              asyncio.create_task(_refresh_sidecar_cache(cache_key, worker_url, payload))
-              return cached[1] if cached else None
 
           def _accrue_active_time(rec: SessionRecord, now: float) -> None:
               if rec.state == SessionState.STREAMING and rec.active_started_at is not None:
@@ -747,16 +604,10 @@ jobs:
                   if not rec.groove_locked and rec.voiced_listen_sec >= GROOVE_LOCK_SEC:
                       rec.groove_locked = True; rec.locked_tempo = round(tempo, 1); reconstructed = True
                   elif rec.groove_locked and rec.locked_tempo is not None and abs(tempo - rec.locked_tempo) >= TEMPO_RECONSTRUCT_BPM:
-                      old_tempo = rec.locked_tempo
                       rec.locked_tempo = round(tempo, 1); reconstructed = True
-                      with _SIDECAR_LOCK:
-                          _evict_tempo_bucket_locked(old_tempo, tempo)
-                      stale_keys = [k for k in PLAN_PREFETCH_CACHE.keys() if f":{int(round(old_tempo / max(MIDI_BUCKET_BPM, 0.1)))}:" in k]
-                      for k in stale_keys:
-                          PLAN_PREFETCH_CACHE.pop(k, None)
               return reconstructed
 
-          app = FastAPI(title="AFRINODE Live Band Backend", version="1.3.0")
+          app = FastAPI(title="AFRINODE Live Band Backend", version="1.4.0")
 
           def parse_root_pc(chord: str, fallback: int = 0) -> int:
               c = (chord or "").strip()
@@ -779,7 +630,7 @@ jobs:
               elif cue == "vamp": section = "bridge"
               elif cue == "fill": energy = max(energy, 0.75)
               root_pc = int(dsp.get("tonic_pc", parse_root_pc(chord, int(state.get("keyTonic", 0)))))
-              mode = str(dsp.get("mode", state.get("mode", "")))
+              mode = str(dsp.get("mode", ""))
               presets = STYLE_PRESETS.get(style, STYLE_PRESETS["Contemporary Worship"])
               is_minor = (mode == "minor") or ("min" in chord.lower() or chord.endswith("m"))
               third = 3 if is_minor else 4
@@ -824,8 +675,19 @@ jobs:
                   "14": {"preset": presets["pad"], "volume": 0.15, "pan": -0.15, "mute": False, "fade": 0.2},
                   "15": {"preset": presets["perc"], "volume": 0.15, "pan": 0.15, "mute": False, "fade": 0.2},
               }
-              seed = _compute_plan_seed(bar, section, singing, chord, int(state.get("seed", 1)))
-              return {"type": "plan", "plan_source": "librosa+music21+neural", "bar": bar, "seed": seed, "tempo": round(tempo, 1), "section": section, "chord": chord if chord != "-" else f"{NOTE_NAMES[root_pc]}{'m' if is_minor else ''}", "groove_locked": groove_locked, "locked_tempo": locked_tempo, "tempo_reconstructed": tempo_reconstructed, "events": events, "mixer": mixer}
+              return finalize_plan_contract({
+                  "type": "plan",
+                  "plan_source": "railway",
+                  "bar": bar,
+                  "tempo": round(tempo, 1),
+                  "section": section,
+                  "chord": chord if chord != "-" else f"{NOTE_NAMES[root_pc]}{'m' if is_minor else ''}",
+                  "groove_locked": groove_locked,
+                  "locked_tempo": locked_tempo,
+                  "tempo_reconstructed": tempo_reconstructed,
+                  "events": events,
+                  "mixer": mixer,
+              }, default_bar=bar, default_tempo=tempo)
 
           @app.get("/")
           async def root() -> JSONResponse:
@@ -834,15 +696,26 @@ jobs:
           @app.get("/health")
           async def health() -> JSONResponse:
               worker_url = DEFAULT_BYO_MRT3_URL or None
-              return JSONResponse({"ok": True, "engine": "librosa+music21+neural", "pattern_memory": False, "sidecar_wired": _hf_get_cached_midi_plan is not None, "worker_configured": bool(worker_url), "neural_worker_configured": bool(worker_url), "sidecar_url_set": bool(worker_url), "db_persistent": balances.persistent, "active_sessions": len(SESSIONS), "ts": time.time()})
+              return JSONResponse({
+                  "ok": True,
+                  "engine": "librosa",
+                  "pattern_memory": False,
+                  "librosa_last_error": get_last_librosa_error() or _LAST_LIBROSA_ERROR,
+                  "worker_configured": bool(worker_url),
+                  "neural_worker_configured": bool(worker_url),
+                  "db_persistent": balances.persistent,
+                  "active_sessions": len(SESSIONS),
+                  "ts": time.time(),
+              })
 
           @app.get("/plan")
-          async def plan_endpoint(tempo_bpm: float = 120.0, bars: int = 2, seed: int = 1, bar: int = 0, section: str = "verse", chord: str = "C", singing: bool = False, energy: float = 0.45) -> JSONResponse:
-              eff_seed = _compute_plan_seed(bar if bar > 0 else bars, section, singing, chord, seed)
-              vocal_meta = {"section": section, "chord": chord, "singing": singing, "energy": energy, "conditioning_sent": True}
-              frame = await asyncio.to_thread(get_nonblocking_zerogpu_plan, tempo_bpm, bars, eff_seed, vocal_meta, bar if bar > 0 else bars)
-              frame["mixer"] = normalize_mixer_16(frame.get("mixer"), build_plan({"tempo": tempo_bpm, "bar": bar, "section": section, "chord": chord, "singing": singing, "energy": energy, "seed": eff_seed})["mixer"])
-              return JSONResponse(frame)
+          async def plan_endpoint(tempo_bpm: float = 120.0, bars: int = 2, seed: int = 1, style: str = "Contemporary Worship") -> JSONResponse:
+              frame = await asyncio.to_thread(get_nonblocking_railway_plan, tempo_bpm, bars, seed, {"bar": 0}, style)
+              fallback = build_plan({"tempo": tempo_bpm, "style": style})
+              frame["mixer"] = normalize_mixer_16(frame.get("mixer"), fallback["mixer"])
+              if not frame.get("events"):
+                  frame["events"] = fallback["events"]
+              return JSONResponse(finalize_plan_contract(frame, default_bar=1, default_tempo=tempo_bpm))
 
           @app.post("/session/auth", response_model=AuthResponse)
           async def auth_session(req: AuthRequest) -> AuthResponse:
@@ -873,7 +746,7 @@ jobs:
               await ws.accept()
               session_id = ws.query_params.get("session_id") or str(uuid.uuid4())
               user_id = ws.query_params.get("user_id") or "demo_user"
-              engine_mode = ws.query_params.get("engine_mode") or "local_fallback"
+              engine_mode = ws.query_params.get("engine_mode") or "byo_mrt3"
               worker_url = (ws.query_params.get("worker_url") or DEFAULT_BYO_MRT3_URL or "").strip() or None
               async with ACTIVE_WS_LOCK:
                   global ACTIVE_WS_OWNER
@@ -888,75 +761,66 @@ jobs:
                   now = time.time()
                   rec = SessionRecord(session_id=session_id, user_id=user_id, engine_mode=engine_mode, worker_url=worker_url, state=SessionState.AUTHED, remaining_seconds=balances.get_balance(user_id), created_at=now, last_heartbeat_at=now)
                   SESSIONS[session_id] = rec
-              latest_state: Dict[str, Any] = {"bar": 0, "tempo": 120.0, "chord": "C", "section": "verse", "energy": 0.45, "singing": False, "keyTonic": 0, "mode": "major"}
+              latest_state: Dict[str, Any] = {"bar": 0, "tempo": 120.0, "chord": "C", "section": "verse", "energy": 0.45, "singing": False}
               vocal_buf = LiveVocalBuffer(sample_rate=16000, max_seconds=3.0)
-              prev_arranger_plan: Optional[Dict[str, Any]] = None
               last_voiced_at = 0.0
               last_pcm_rms, last_pcm_sr, pcm_chunks = 0.0, 16000, 0
               last_binary_plan_sent_at = 0.0
               prev_singing_state = False
 
               async def emit_plan(now_ts: float, cue: Optional[str] = None) -> None:
-                  nonlocal prev_arranger_plan
                   if last_voiced_at > 0.0 and (now_ts - last_voiced_at) > VOICE_HOLD_SEC:
                       latest_state["singing"] = False
                       latest_state["energy"] = max(0.28, float(latest_state.get("energy", 0.35)) * 0.85)
-                  dsp = await compute_live_analysis(vocal_buf, fallback_tonic=int(latest_state.get("keyTonic", 0)))
+                  dsp = await compute_live_analysis(vocal_buf)
                   if dsp:
                       latest_state["tempo"] = dsp.get("tempo", latest_state.get("tempo", 120.0))
                       latest_state["energy"] = max(0.28, float(dsp.get("energy", latest_state.get("energy", 0.45))))
                       latest_state["chord"] = dsp.get("chord", latest_state.get("chord", "C"))
-                      latest_state["keyTonic"] = int(dsp.get("tonic_pc", latest_state.get("keyTonic", 0)))
-                      latest_state["mode"] = str(dsp.get("mode", latest_state.get("mode", "major")))
-                      latest_state["chroma"] = dsp.get("chroma", [])
-                      latest_state["key"] = dsp.get("key", "C")
+                      latest_state["chroma"] = dsp.get("chroma")
+                      latest_state["tonic_pc"] = dsp.get("tonic_pc", 0)
+                      latest_state["mode"] = dsp.get("mode", "major")
                       latest_state["onset_density"] = dsp.get("onset_density", 0.0)
                   tempo_in = float(latest_state.get("tempo", 120.0))
                   singing_in = bool(latest_state.get("singing", False))
+                  live_bar = int(latest_state.get("bar", 0) or 0)
+                  section_in = str(latest_state.get("section", "verse"))
+                  chord_in = str(latest_state.get("chord", "C"))
+                  base_seed = int(latest_state.get("seed", 1) or 1)
                   tempo_reconstructed = _update_groove_lock(rec, now_ts, tempo_in, singing_in)
-                  arr_plan = build_arrangement_plan(session_id, latest_state, dsp, prev_plan=prev_arranger_plan)
-                  if rec.engine_mode == "byo_mrt3" and rec.worker_url:
-                      arr_plan = await try_neural_worker_plan(arr_plan, worker_url=rec.worker_url, timeout_s=SIDECAR_LIVE_TIMEOUT_SEC)
-                  prev_arranger_plan = arr_plan
+                  plan_seed = _compute_plan_seed(live_bar, section_in, singing_in, chord_in, base_seed)
                   plan = build_plan(latest_state, cue=cue, groove_locked=rec.groove_locked, locked_tempo=rec.locked_tempo, tempo_reconstructed=tempo_reconstructed, dsp_override=dsp)
-                  live_bar_now = int(latest_state.get("bar", 0))
-                  eff_seed = _compute_plan_seed(live_bar_now if live_bar_now > 0 else plan["bar"], str(plan.get("section", "verse")), singing_in, str(plan.get("chord", "C")), int(latest_state.get("seed", 1)))
-                  bar_bucket = _bar_bucket_4(live_bar_now if live_bar_now > 0 else plan["bar"])
                   vocal_meta = {
+                      "bar": live_bar,
+                      "chord": chord_in,
+                      "chroma": latest_state.get("chroma"),
+                      "key": chord_in,
+                      "tonic_pc": latest_state.get("tonic_pc", 0),
+                      "mode": latest_state.get("mode", "major"),
+                      "energy": float(latest_state.get("energy", 0.45)),
+                      "onset_density": float(latest_state.get("onset_density", 0.0)),
                       "singing": singing_in,
                       "pcm_rms": round(last_pcm_rms, 4),
-                      "chroma": dsp.get("chroma", latest_state.get("chroma", [])),
-                      "key": dsp.get("key", latest_state.get("key", "C")),
-                      "tonic_pc": int(latest_state.get("keyTonic", 0)),
-                      "mode": str(latest_state.get("mode", "major")),
-                      "chord": str(plan.get("chord", "C")),
-                      "energy": float(latest_state.get("energy", 0.45)),
-                      "onset_density": float(dsp.get("onset_density", latest_state.get("onset_density", 0.0))),
                   }
-                  sidecar_frame = await asyncio.to_thread(get_nonblocking_zerogpu_plan, tempo_in, int(latest_state.get("bars", 2)), eff_seed, vocal_meta, live_bar_now)
-                  if sidecar_frame.get("source") == "zerogpu" and sidecar_frame.get("events"):
-                      plan["events"] = sidecar_frame["events"]
-                      plan["plan_source"] = "zerogpu"
-                      plan["mixer"] = normalize_mixer_16(sidecar_frame.get("mixer"), plan["mixer"])
-                  if rec.engine_mode == "byo_mrt3" and rec.worker_url:
-                      worker_payload = {"session_id": rec.session_id, "tempo_bpm": tempo_in, "bars": int(latest_state.get("bars", 2)), "seed": eff_seed, "chroma": vocal_meta["chroma"], "key": vocal_meta["key"], "tonic_pc": vocal_meta["tonic_pc"], "mode": vocal_meta["mode"], "energy": vocal_meta["energy"], "onset_density": vocal_meta["onset_density"], "vocal_active": singing_in, "singing": singing_in, "pcm_rms": vocal_meta["pcm_rms"], "state": latest_state, "cue": cue, "groove_locked": rec.groove_locked, "locked_tempo": rec.locked_tempo, "tempo_reconstructed": tempo_reconstructed, "arrangement": arr_plan, "fallback_plan": plan}
-                      tempo_bucket = int(round(tempo_in / max(MIDI_BUCKET_BPM, 0.1)))
-                      cache_key = f"{rec.worker_url}:{tempo_bucket}:{bar_bucket}:{eff_seed}:{latest_state.get('style', 'Contemporary Worship')}"
-                      worker_plan = await get_sidecar_plan_with_prefetch(cache_key, rec.worker_url, worker_payload, SIDECAR_LIVE_TIMEOUT_SEC)
-                      if worker_plan is not None:
-                          fallback_mixer = plan["mixer"]
-                          plan = worker_plan
-                          plan.setdefault("type", "plan")
-                          plan["plan_source"] = str(worker_plan.get("plan_source") or "worker_mrt3")
-                          plan["mixer"] = normalize_mixer_16(worker_plan.get("mixer"), fallback_mixer)
-                          plan.setdefault("groove_locked", rec.groove_locked)
-                          plan.setdefault("locked_tempo", rec.locked_tempo)
-                          plan.setdefault("tempo_reconstructed", tempo_reconstructed)
-                  plan["seed"] = eff_seed
-                  plan["bar_bucket"] = bar_bucket
+                  railway_frame = await asyncio.to_thread(
+                      get_nonblocking_railway_plan,
+                      tempo_in,
+                      int(latest_state.get("bars", 2)),
+                      plan_seed,
+                      vocal_meta,
+                      str(latest_state.get("style", "Contemporary Worship")),
+                      rec.worker_url,
+                      tempo_reconstructed,
+                  )
+                  if railway_frame.get("events"):
+                      plan["events"] = railway_frame["events"]
+                      plan["plan_source"] = "railway"
+                      plan["mixer"] = normalize_mixer_16(railway_frame.get("mixer"), plan["mixer"])
                   plan["mixer"] = normalize_mixer_16(plan.get("mixer"), plan.get("mixer") or {})
+                  plan["seed"] = plan_seed
                   plan["session_id"] = rec.session_id; plan["session_state"] = rec.state; plan["remaining_seconds"] = rec.remaining_seconds
-                  plan["arrangement"] = arr_plan; plan["telemetry"] = {"pcm_chunks": pcm_chunks, "pcm_rms": round(last_pcm_rms, 4), "sample_rate": last_pcm_sr}
+                  plan["telemetry"] = {"pcm_chunks": pcm_chunks, "pcm_rms": round(last_pcm_rms, 4), "sample_rate": last_pcm_sr, "librosa_last_error": get_last_librosa_error()}
+                  plan = finalize_plan_contract(plan, default_bar=live_bar + 1, default_tempo=tempo_in)
                   await ws.send_text(json.dumps(plan)); await asyncio.sleep(0)
 
               try:
@@ -1382,6 +1246,8 @@ jobs:
               styleTitleLabel.setText("Style", juce::dontSendNotification);
               for (auto* b : {&startButton,&settingsButton,&vampButton,&dropButton,&chorusButton,&fillButton}) addAndMakeVisible(*b);
               addAndMakeVisible(speakerModeToggle); addAndMakeVisible(followTempoToggle); addAndMakeVisible(styleComboBox);
+              followTempoToggle.setToggleState(true, juce::dontSendNotification);
+              scheduler.setFollowServerTempo(true);
               addAndMakeVisible(tempoSlider); addAndMakeVisible(micSensitivitySlider); addAndMakeVisible(micLevelMeter);
               styleComboBox.addItemList({"Auto Groove","Gospel","Contemporary Worship","Traditional Worship","Afro-Gospel","Reggae","Ballad","Pop","Rock","Slow Worship"}, 1);
               styleComboBox.setSelectedId(3, juce::dontSendNotification);
@@ -1389,8 +1255,6 @@ jobs:
               tempoSlider.onValueChange = [this]() { scheduler.setTempo(tempoSlider.getValue()); tempoLabel.setText("Tempo: " + juce::String((int)tempoSlider.getValue()) + " BPM", juce::dontSendNotification); };
               micSensitivitySlider.setRange(0.002, 0.15, 0.001); micSensitivitySlider.setValue(0.012, juce::dontSendNotification);
               micSensitivitySlider.onValueChange = [this]() { if (detector) detector->setVoicedThreshold((float)micSensitivitySlider.getValue()); };
-              followTempoToggle.setToggleState(true, juce::dontSendNotification);
-              scheduler.setFollowServerTempo(true);
               followTempoToggle.onClick = [this]() { scheduler.setFollowServerTempo(followTempoToggle.getToggleState()); };
               startButton.onClick = [this]() { audioSessionActive.load() ? stopAudio() : startAudio(); };
               settingsButton.onClick = [this]() { showAudioSettings(); };
@@ -1415,7 +1279,7 @@ jobs:
                   if (serverChordText.isNotEmpty()) { std::strncpy(p.chord, serverChordText.toRawUTF8(), sizeof(p.chord) - 1); p.chord[sizeof(p.chord) - 1] = '\0'; }
                   const auto snap = scheduler.getInstrumentSnapshot();
                   for (int ch = 0; ch < 16; ++ch) {
-                      const int prevPreset = snap.ch[ch].present ? snap.ch[ch].preset : (ch == 9 ? 0 : -1);
+                      const int prevPreset = snap.ch[ch].present ? snap.ch[ch].preset : -1;
                       const float sliderVol = (ch < channelSliders.size()) ? juce::jlimit(0.05f, 1.0f, (float) channelSliders[ch]->getValue()) : 0.8f;
                       p.mixer[ch] = { true, prevPreset, sliderVol, 0.0f, false, 0.05f };
                   }
@@ -1423,7 +1287,7 @@ jobs:
                       const auto& msg = meta.getMessage();
                       if (msg.isProgramChange()) {
                           const int ch0 = juce::jlimit(0, 15, msg.getChannel() - 1);
-                          p.mixer[ch0].preset = (ch0 == 9) ? 0 : msg.getProgramChangeNumber();
+                          p.mixer[ch0].preset = msg.getProgramChangeNumber();
                       } else if (msg.isController() && msg.getControllerNumber() == 7) {
                           const int ch0 = juce::jlimit(0, 15, msg.getChannel() - 1);
                           p.mixer[ch0].volume = juce::jlimit(0.05f, 1.0f, msg.getControllerValue() / 127.0f);
@@ -1500,17 +1364,16 @@ jobs:
               double nowMs = juce::Time::getMillisecondCounterHiRes(); double dtSec = juce::jlimit(0.0, 0.5, (nowMs - lastLockEvalMs) / 1000.0);
               lastLockEvalMs = nowMs; micLevelNormalized = juce::jlimit(0.0, 1.0, (double)currentEnergy.load() * 6.0);
               int curBar = scheduler.getCurrentBar();
-              const int barSeed = ((curBar / 4) * 997 + 7) % 2147483646 + 1;
               bool srvOwns = arranger && arranger->isConnected() && !arranger->isQuotaExhausted() && scheduler.hasFreshServerPlan(curBar, nowMs, 8000.0);
               if (currentSinging.load()) {
                   voicedListenSec += dtSec; double estTempo = tempoEstimator.estimate().bpm;
                   if (!grooveLockedLocal && voicedListenSec >= 2.5) {
                       grooveLockedLocal = true; lockedTempoBpm = estTempo;
-                      if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, barSeed); }
+                      if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, 7); }
                   } else if (grooveLockedLocal && std::abs(estTempo - lockedTempoBpm) >= 4.0) {
                       lockedTempoBpm = estTempo; scheduler.triggerLiveCue(LiveCue::FillNow);
                       if (!srvOwns) sendState(false, (float)micLevelNormalized, currentLiveMidi.load(), currentSinging.load(), "fill", currentPeak.load());
-                      if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, barSeed); }
+                      if ((nowMs - lastMidiPlanProbeMs) >= 15000.0) { lastMidiPlanProbeMs = nowMs; triggerShadowMidiPlanCheck(estTempo, 2, 7); }
                   }
               }
               if (arranger && arranger->consumeJustOpened()) {
@@ -1662,7 +1525,7 @@ jobs:
           cat > AFRINODE_FULL_BAND_BASELINE.md <<'EOF'
           # AFRINODE AI Live Band — Baseline Audit
           - Client App (C++ / JUCE): Mic capture, YIN PitchDetector, NoteTracker, KeyEstimator, TempoEstimator, ChordInference, BandEngine, Scheduler, SoundFontSynth, LiveBandSessionController, MidiPlanClient, BandFrameTempoHelper.
-          - Server Engine: Deterministic librosa + music21 + neural DSP/theory arranger with non-blocking ZeroGPU sidecar cache.
+          - Server Engine: librosa DSP + Railway /plan non-blocking cache with rotating bar/chroma/tempo buckets.
           EOF
 
           cat > AFRINODE_DEVELOPMENT_ROADMAP.md <<'EOF'
@@ -1671,7 +1534,7 @@ jobs:
           EOF
 
           cat > AFRINODE_DEVELOPMENT_PROGRESS.json <<'EOF'
-          {"project":"AFRINODE AI Live Band","version":"1.3.0","status":"ready"}
+          {"project":"AFRINODE AI Live Band","version":"1.4.0","status":"ready"}
           EOF
 
           cat > Source/LiveBandSessionController.h <<'EOF'
@@ -2008,7 +1871,7 @@ jobs:
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
-              const juce::String getApplicationVersion() override { return "1.3.0"; }
+              const juce::String getApplicationVersion() override { return "1.4.0"; }
               bool moreThanOneInstanceAllowed() override { return true; }
               void initialise(const juce::String&) override { mainWindow = std::make_unique<MainWindow>(getApplicationName()); }
               void shutdown() override { mainWindow = nullptr; }
@@ -2295,7 +2158,7 @@ jobs:
           void SoundFontSynth::noteOn(int ch, int midi, float vel) { tsf* s = (ch == 0 || ch == 2 || ch == 4) && wetSynth ? wetSynth : drySynth; if (s) tsf_channel_note_on(s, ch, midi, (std::min)(1.0f, vel)); }
           void SoundFontSynth::noteOff(int ch, int midi) { tsf* s = (ch == 0 || ch == 2 || ch == 4) && wetSynth ? wetSynth : drySynth; if (s) tsf_channel_note_off(s, ch, midi); }
           void SoundFontSynth::allNotesOff() { if (drySynth) tsf_note_off_all(drySynth); if (wetSynth) tsf_note_off_all(wetSynth); }
-          void SoundFontSynth::setInstrument(int ch, int prog) { int drums = ch == 9 ? 1 : 0; int effProg = ch == 9 ? 0 : juce::jlimit(0, 127, prog); if (drySynth) tsf_channel_set_presetnumber(drySynth, ch, effProg, drums); if (wetSynth) tsf_channel_set_presetnumber(wetSynth, ch, effProg, drums); }
+          void SoundFontSynth::setInstrument(int ch, int prog) { int drums = ch == 9 ? 1 : 0; if (drySynth) tsf_channel_set_presetnumber(drySynth, ch, prog, drums); if (wetSynth) tsf_channel_set_presetnumber(wetSynth, ch, prog, drums); }
           void SoundFontSynth::setChannelVolume(int ch, float v) { const float safeV = juce::jlimit(0.05f, 1.0f, v); if (drySynth) tsf_channel_set_volume(drySynth, ch, safeV); if (wetSynth) tsf_channel_set_volume(wetSynth, ch, safeV); }
           void SoundFontSynth::setChannelPan(int ch, float p) { float pan01 = 0.5f * (p + 1.0f); if (drySynth) tsf_channel_set_pan(drySynth, ch, pan01); if (wetSynth) tsf_channel_set_pan(wetSynth, ch, pan01); }
           void SoundFontSynth::renderSlice(float* left, float* right, int startSample, int numSamples) {
@@ -2364,7 +2227,7 @@ jobs:
                   int ni = 1 - instSnapIdx.load(); InstrumentSnapshot snap = instSnap[1 - ni]; snap.activeBar = p.bar; snap.tempo = p.tempo;
                   std::strncpy(snap.section, p.section, sizeof(snap.section) - 1); std::strncpy(snap.chord, p.chord, sizeof(snap.chord) - 1);
                   for (int ch = 0; ch < 16; ++ch) if (p.mixer[ch].present) {
-                      snap.ch[ch].present = true; if (p.mixer[ch].preset >= 0) { const int effPreset = (ch == 9) ? 0 : p.mixer[ch].preset; snap.ch[ch].preset = effPreset; synth.setInstrument(ch, effPreset); }
+                      snap.ch[ch].present = true; if (p.mixer[ch].preset >= 0) { snap.ch[ch].preset = p.mixer[ch].preset; synth.setInstrument(ch, p.mixer[ch].preset); }
                       const float volFloor = p.mixer[ch].mute ? 0.05f : juce::jlimit(0.05f, 1.0f, p.mixer[ch].volume);
                       synth.setChannelVolume(ch, juce::jlimit(0.05f, 1.0f, userVolume[ch] * volFloor)); synth.setChannelPan(ch, p.mixer[ch].pan);
                   }
@@ -2429,7 +2292,7 @@ jobs:
           namespace ix { class WebSocket; }
           #endif
           struct AudioChunkHeaderMeta { juce::String sessionId; uint64_t seq = 0; int64_t tMs = 0; bool consent = true; juce::String singerId; bool allowSingerMemory = true; double tempo = 120.0; juce::String key = "C", chord = "C"; int bar = 0; double beat = 0.0; juce::String section = "verse", style = "auto"; int sampleRate = 48000, channels = 1; };
-          struct PlanPayload { int bar = 0; double tempo = 120.0; juce::String section, chord; uint64_t signature = 0; int remainingSeconds = 3600; juce::String sessionState; juce::String planSource{"librosa+music21+neural"}; bool grooveLocked = false; double lockedTempo = 0.0; bool hasLockedTempo = false; bool tempoReconstructed = false; struct Event { int bar = 0; double beat = 0.0; int channel = 0; int midi = 60; float velocity = 0.8f; double duration = 0.5; uint64_t eventSig = 0; }; std::vector<Event> events; std::array<ChannelMix, 16> mixer{}; };
+          struct PlanPayload { int bar = 0; double tempo = 120.0; juce::String section, chord; uint64_t signature = 0; int remainingSeconds = 3600; juce::String sessionState; juce::String planSource{"railway"}; bool grooveLocked = false; double lockedTempo = 0.0; bool hasLockedTempo = false; bool tempoReconstructed = false; struct Event { int bar = 0; double beat = 0.0; int channel = 0; int midi = 60; float velocity = 0.8f; double duration = 0.5; uint64_t eventSig = 0; }; std::vector<Event> events; std::array<ChannelMix, 16> mixer{}; };
           class Arranger : public EngineAdapter {
           public:
               enum class ConnectionState { Disconnected, Connecting, Connected };
@@ -2451,7 +2314,7 @@ jobs:
              #endif
               std::atomic<ConnectionState> connectionState{ConnectionState::Disconnected}; std::atomic<bool> justOpened{false}, quotaExhausted{false}, grooveLocked{false}, tempoReconstructed{false};
               std::atomic<float> rttMs{-1.0f}; std::atomic<double> lastPingSentMs{0.0}, lockedTempo{0.0}; std::atomic<int> remainingSeconds{3600};
-              mutable juce::CriticalSection statusLock, plansLock; juce::String statusDetail{"idle"}, lastPlanSource{"librosa+music21+neural"};
+              mutable juce::CriticalSection statusLock, plansLock; juce::String statusDetail{"idle"}, lastPlanSource{"railway"};
               std::vector<std::shared_ptr<PlanPayload>> pendingPlans;
           };
           EOF
@@ -2565,7 +2428,7 @@ jobs:
                   p->tempo = parsed.hasProperty("tempo") ? (double)parsed.getProperty("tempo", 120.0) : (double)parsed.getProperty("tempo_bpm", 120.0);
                   p->section = parsed.getProperty("section", "").toString(); if (p->section.isEmpty()) p->section = parsed.getProperty("feel", "verse").toString();
                   p->chord = parsed.getProperty("chord", "").toString(); p->remainingSeconds = remainingSeconds.load();
-                  p->sessionState = parsed.getProperty("session_state", "").toString(); p->planSource = parsed.getProperty("plan_source", "librosa+music21+neural").toString();
+                  p->sessionState = parsed.getProperty("session_state", "").toString(); p->planSource = parsed.getProperty("plan_source", "railway").toString();
                   p->grooveLocked = (bool)parsed.getProperty("groove_locked", grooveLocked.load()); p->tempoReconstructed = (bool)parsed.getProperty("tempo_reconstructed", false);
                   tempoReconstructed.store(p->tempoReconstructed);
                   if (!lockedVar.isVoid()) { p->hasLockedTempo = true; p->lockedTempo = (double)lockedVar; }
@@ -2624,7 +2487,7 @@ jobs:
 
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 1.3.0 LANGUAGES C CXX)
+          project(AILiveBand VERSION 1.4.0 LANGUAGES C CXX)
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
           set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
@@ -2638,7 +2501,7 @@ jobs:
               FetchContent_MakeAvailable(juce)
           endif()
           juce_add_binary_data(BinaryData SOURCES assets/SoundFont.sf2)
-          juce_add_gui_app(AILiveBand PRODUCT_NAME "AI Live Band" COMPANY_NAME "AILiveBand" VERSION "1.3.0" MICROPHONE_PERMISSION_ENABLED TRUE MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
+          juce_add_gui_app(AILiveBand PRODUCT_NAME "AI Live Band" COMPANY_NAME "AILiveBand" VERSION "1.4.0" MICROPHONE_PERMISSION_ENABLED TRUE MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
           juce_generate_juce_header(AILiveBand)
           if(NOT MSVC)
               set_source_files_properties(Source/SoundFontSynth.cpp PROPERTIES COMPILE_OPTIONS "-w")
@@ -2707,7 +2570,7 @@ jobs:
 
           cat > AILiveBand.jucer <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.3.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="1.4.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
             <MAINGROUP id="m" name="AI Live Band">
               <GROUP id="g" name="Source">
                 <FILE id="f1" name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
@@ -2774,15 +2637,15 @@ jobs:
           </JUCERPROJECT>
           EOF
 
-      - name: Guard against retired server IP and PatternMemory
+      - name: Guard against retired server IP and forbidden symbols
         run: |
           set -euo pipefail
           if grep -rnE "13\.140\.90\.83" Source server android_bridge CMakeLists.txt AILiveBand.jucer render.yaml 2>/dev/null; then
             echo "::error::Found retired IP 13.140.90.83 in generated sources."
             exit 1
           fi
-          if grep -rnE "PatternMemory|learned_live_patterns" server 2>/dev/null; then
-            echo "::error::Found forbidden PatternMemory or learned_live_patterns reference in server."
+          if grep -rnE "PatternMemory|learned_live_patterns|music21|build_arrangement_plan|get_nonblocking_zerogpu_plan" server 2>/dev/null; then
+            echo "::error::Found forbidden symbol in server."
             exit 1
           fi
 
@@ -2829,7 +2692,7 @@ jobs:
             "android_bridge/cpp/AndroidWsBridge.cpp"
             "assets/SoundFont.sf2" "CMakeLists.txt" "AILiveBand.jucer"
             "render.yaml" ".gitignore"
-            "server/app.py" "server/live_dsp.py" "server/neural_arranger.py" "server/arranger.py" "server/requirements.txt" "server/Dockerfile"
+            "server/app.py" "server/live_dsp.py" "server/requirements.txt" "server/Dockerfile"
           )
           for f in "${required[@]}"; do
             test -f "$f" || { echo "::error::Missing required file: $f"; exit 1; }
@@ -2839,7 +2702,7 @@ jobs:
           import ast, struct, sys
           sys.path.insert(0, ".")
           assert len(struct.pack("<4sIII", b"RAW1", 1, 48000, 1)) == 16
-          for path in ("server/app.py", "server/arranger.py", "server/live_dsp.py", "server/neural_arranger.py"):
+          for path in ("server/app.py", "server/live_dsp.py"):
               ast.parse(open(path, encoding="utf-8").read(), filename=path)
           print("AST_AND_RAW1_OK")
           PY
@@ -3128,145 +2991,255 @@ jobs:
               "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8",
               "org.gradle.daemon=false",
               "org.gradle.parallel=false",
-              "kotlin.incremental=false",
+              "kotlin.daemon.jvmargs=-Xmx2g",
           ]
           for kv in required_props:
-              k = kv.split("=", 1)[0]
-              if not re.search(rf"^{re.escape(k)}=", p_txt, flags=re.MULTILINE):
+              key = kv.split("=", 1)[0]
+              if re.search(rf"^{re.escape(key)}=", p_txt, flags=re.MULTILINE):
+                  p_txt = re.sub(rf"^{re.escape(key)}=.*$", kv, p_txt, flags=re.MULTILINE)
+              else:
                   p_txt += ("\n" if p_txt and not p_txt.endswith("\n") else "") + kv + "\n"
           props.write_text(p_txt, encoding="utf-8")
 
-          settings_path = pathlib.Path(gradle_path).parent.parent / "settings.gradle"
-          if not settings_path.exists():
-              settings_path = pathlib.Path(gradle_path).parent.parent / "settings.gradle.kts"
-          if settings_path.exists():
-              s_txt = settings_path.read_text(encoding="utf-8")
-              if "mavenCentral()" not in s_txt:
-                  s_txt = re.sub(r"repositories\s*\{", "repositories {\n        mavenCentral()", s_txt, count=1)
-              settings_path.write_text(s_txt, encoding="utf-8")
+          gradle_file = pathlib.Path(gradle_path)
+          if not gradle_file.exists():
+              raise SystemExit(f"Missing Gradle build file: {gradle_path}")
 
-          raw_flag = "0" if raw_audio.strip().lower() in ("false", "0", "no", "off") else "1"
-          low_ram_flag = "1" if low_ram_sf2.strip().lower() in ("true", "1", "yes", "on") else "0"
+          txt = gradle_file.read_text(encoding="utf-8")
+          is_kts = gradle_file.suffix == ".kts"
 
-          g = pathlib.Path(gradle_path)
-          txt = g.read_text(encoding="utf-8")
-          is_kts = g.suffix == ".kts"
+          def find_block(src: str, pattern: str, start_pos: int = 0):
+              m = re.search(pattern, src[start_pos:], flags=re.MULTILINE)
+              if not m:
+                  return None
+              brace = src.find("{", start_pos + m.start())
+              if brace == -1:
+                  return None
+              depth = 0
+              in_str = None
+              escape = False
+              for i in range(brace, len(src)):
+                  ch = src[i]
+                  if escape:
+                      escape = False
+                      continue
+                  if ch == "\\":
+                      escape = True
+                      continue
+                  if in_str:
+                      if ch == in_str:
+                          in_str = None
+                      continue
+                  if ch in ('"', "'"):
+                      in_str = ch
+                  elif ch == "{":
+                      depth += 1
+                  elif ch == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return (start_pos + m.start(), brace, i)
+              return None
 
-          txt = re.sub(r'ndkVersion\s+["\'][^"\']*["\']', f'ndkVersion "{ndk_ver}"', txt)
+          bs = find_block(txt, r'^\s*buildscript\s*\{')
+          if bs:
+              bs_start, bs_brace, bs_end = bs
+              bs_body = txt[bs_brace + 1:bs_end]
+              bs_deps = find_block(bs_body, r'\bdependencies\s*\{')
+              if bs_deps:
+                  d_s, d_b, d_e = bs_deps
+                  d_body = bs_body[d_b + 1:d_e]
+                  d_body = re.sub(r'^\s*(implementation|api|compileOnly|runtimeOnly|testImplementation|androidTestImplementation)\b[^\n]*\n?', '', d_body, flags=re.MULTILINE)
+                  bs_body = bs_body[:d_b + 1] + d_body + bs_body[d_e:]
+                  txt = txt[:bs_brace + 1] + bs_body + txt[bs_end:]
 
-          if not re.search(r"namespace\s+", txt):
-              txt = re.sub(r"(android\s*\{)", r'\1\n    namespace "com.ailiveband"', txt, count=1)
+          txt = re.sub(r'\bcompileSdkVersion\s+\d+', 'compileSdk 34', txt)
+          txt = re.sub(r'\bcompileSdk\s+\d+', 'compileSdk 34', txt)
+          txt = re.sub(r'\btargetSdkVersion\s+\d+', 'targetSdk 34', txt)
+          txt = re.sub(r'\bminSdkVersion\s+\d+', 'minSdk 29', txt)
+          txt = re.sub(r'^\s*ndkVersion\s*=?\s*["\'][^"\']+["\']\s*\r?\n?', '', txt, flags=re.MULTILINE)
+          txt = re.sub(r'abiFilters[^\n]*\n', '', txt)
 
-          txt = re.sub(r"compileSdkVersion\s+\d+", "compileSdkVersion 34", txt)
-          txt = re.sub(r"targetSdkVersion\s+\d+", "targetSdkVersion 34", txt)
-
-          if is_kts:
-              txt = re.sub(
-                  r'externalNativeBuild\s*\{[\s\S]*?cmake\s*\{[\s\S]*?\}\s*\}',
-                  'externalNativeBuild { cmake { cppFlags += listOf("-std=c++17", "-DAFRINODE_EMBED_DEV_DEFAULTS=1", "-DAFRINODE_DEFAULT_SERVER_URL=\\"' + esc(ws_url) + '\\"", "-DAFRINODE_DEFAULT_MIDI_PLAN_URL=\\"' + esc(midi_url) + '\\"", "-DAFRINODE_BUILD_TOKEN=\\"' + esc(tok) + '\\"", "-DAFRINODE_DEFAULT_ENGINE_MODE=\\"' + esc(engine_mode) + '\\"", "-DAFRINODE_DEFAULT_BYO_MRT3_URL=\\"' + esc(byo_url) + '\\"", "-DAFRINODE_SEND_RAW_AUDIO_DEFAULT=' + raw_flag + '", "-DAFRINODE_LOW_RAM_SF2=' + low_ram_flag + '") } }',
-                  txt,
-                  count=1,
-              )
-          else:
-              cmake_block = (
-                  'externalNativeBuild {\n'
-                  '            cmake {\n'
-                  '                cppFlags "-std=c++17",'
-                  ' "-DAFRINODE_EMBED_DEV_DEFAULTS=1",'
-                  ' "-DAFRINODE_DEFAULT_SERVER_URL=\\"' + esc(ws_url) + '\\"",'
-                  ' "-DAFRINODE_DEFAULT_MIDI_PLAN_URL=\\"' + esc(midi_url) + '\\"",'
-                  ' "-DAFRINODE_BUILD_TOKEN=\\"' + esc(tok) + '\\"",'
-                  ' "-DAFRINODE_DEFAULT_ENGINE_MODE=\\"' + esc(engine_mode) + '\\"",'
-                  ' "-DAFRINODE_DEFAULT_BYO_MRT3_URL=\\"' + esc(byo_url) + '\\"",'
-                  ' "-DAFRINODE_SEND_RAW_AUDIO_DEFAULT=' + raw_flag + '",'
-                  ' "-DAFRINODE_LOW_RAM_SF2=' + low_ram_flag + '"\n'
-                  '                arguments "-DANDROID_STL=c++_shared"\n'
-                  '            }\n'
-                  '        }'
-              )
-              if re.search(r"externalNativeBuild\s*\{[\s\S]*?cmake\s*\{[\s\S]*?\}\s*\}", txt):
-                  txt = re.sub(r"externalNativeBuild\s*\{[\s\S]*?cmake\s*\{[\s\S]*?\}\s*\}", cmake_block, txt, count=1)
-
-          if "abiFilters" not in txt:
-              txt = re.sub(
-                  r"(defaultConfig\s*\{)",
-                  r'\1\n        ndk {\n            abiFilters "arm64-v8a"\n        }',
-                  txt,
-                  count=1,
-              )
-
-          if is_kts:
-              if "kotlin-android" not in txt:
-                  txt = 'plugins { id("org.jetbrains.kotlin.android") version "' + kotlin_ver + '" apply false }\n' + txt
-              deps = (
-                  '\ndependencies {\n'
-                  '    implementation("com.squareup.okhttp3:okhttp:4.12.0")\n'
-                  '    implementation("com.squareup.okio:okio:3.9.0")\n'
-                  '    implementation("org.jetbrains.kotlin:kotlin-stdlib:' + kotlin_ver + '")\n'
-                  '}\n'
-              )
-          else:
-              if "com.android.application" in txt and "kotlin-android" not in txt:
-                  txt = re.sub(
-                      r"(apply plugin:\s*['\"]com\.android\.application['\"])",
-                      r"\1\napply plugin: 'kotlin-android'",
-                      txt,
-                      count=1,
-                  )
-              if "buildscript" not in txt:
+          if not is_kts:
+              if "apply plugin: 'kotlin-android'" not in txt:
+                  if re.search(r"apply\s+plugin:\s*['\"]com\.android\.application['\"]", txt):
+                      txt = re.sub(
+                          r"(apply\s+plugin:\s*['\"]com\.android\.application['\"][^\n]*\n)",
+                          r"\1apply plugin: 'kotlin-android'\n",
+                          txt,
+                          count=1,
+                      )
+                  else:
+                      txt = "apply plugin: 'kotlin-android'\n" + txt
+              if "buildscript {" in txt:
+                  if "kotlin-gradle-plugin" not in txt:
+                      txt = re.sub(r'(buildscript\s*\{[\s\S]*?dependencies\s*\{)', r'\1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '"', txt, count=1)
+              else:
                   txt = (
-                      'buildscript {\n'
-                      '    ext.kotlin_version = "' + kotlin_ver + '"\n'
-                      '    repositories { google(); mavenCentral() }\n'
-                      '    dependencies { classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:' + kotlin_ver + '" }\n'
-                      '}\n'
-                      'repositories { google(); mavenCentral() }\n'
-                  ) + txt
-              deps = (
-                  '\ndependencies {\n'
-                  '    implementation "com.squareup.okhttp3:okhttp:4.12.0"\n'
-                  '    implementation "com.squareup.okio:okio:3.9.0"\n'
-                  '    implementation "org.jetbrains.kotlin:kotlin-stdlib:' + kotlin_ver + '"\n'
-                  '}\n'
-              )
+                      "buildscript {\n"
+                      "    repositories { google(); mavenCentral() }\n"
+                      f'    dependencies {{ classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:{kotlin_ver}" }}\n'
+                      "}\n" + txt
+                  )
 
-          if "com.squareup.okhttp3:okhttp" not in txt:
-              txt += deps
+          pf = find_block(txt, r'^\s*productFlavors\s*\{')
+          if pf:
+              pf_s, pf_b, pf_e = pf
+              pf_body = txt[pf_b + 1:pf_e]
+              pf_lines = pf_body.splitlines()
+              cleaned = []
+              depth = 0
+              for line in pf_lines:
+                  opens = line.count("{")
+                  closes = line.count("}")
+                  if depth == 0 and line.strip() == "}":
+                      continue
+                  depth = max(0, depth + opens - closes)
+                  cleaned.append(line)
+              txt = txt[:pf_b + 1] + "\n" + "\n".join(cleaned) + "\n    " + txt[pf_e:]
 
-          g.write_text(txt, encoding="utf-8")
+          raw_bool = "false" if raw_audio.strip().lower() in ("false", "0", "no", "off") else "true"
+          low_ram_bool = "true" if low_ram_sf2.strip().lower() in ("true", "1", "yes", "on") else "false"
+          cfg_lines = "\n        ".join([
+              f'buildConfigField("String", "AFRINODE_SERVER_URL", "\\"{esc(ws_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_SERVER_URL", "\\"{esc(ws_url)}\\""',
+              f'buildConfigField("String", "AFRINODE_MIDI_PLAN_URL", "\\"{esc(midi_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_MIDI_PLAN_URL", "\\"{esc(midi_url)}\\""',
+              f'buildConfigField("String", "AFRINODE_ACCESS_TOKEN", "\\"{esc(tok)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_ACCESS_TOKEN", "\\"{esc(tok)}\\""',
+              f'buildConfigField("boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}")' if is_kts else f'buildConfigField "boolean", "AFRINODE_SEND_RAW_AUDIO", "{raw_bool}"',
+              f'buildConfigField("String", "AFRINODE_ENGINE_MODE", "\\"{esc(engine_mode)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_ENGINE_MODE", "\\"{esc(engine_mode)}\\""',
+              f'buildConfigField("String", "AFRINODE_BYO_MRT3_URL", "\\"{esc(byo_url)}\\"")' if is_kts else f'buildConfigField "String", "AFRINODE_BYO_MRT3_URL", "\\"{esc(byo_url)}\\""',
+              f'buildConfigField("boolean", "AFRINODE_LOW_RAM_SF2", "{low_ram_bool}")' if is_kts else f'buildConfigField "boolean", "AFRINODE_LOW_RAM_SF2", "{low_ram_bool}"',
+              'ndk { abiFilters "arm64-v8a", "armeabi-v7a" }',
+              'externalNativeBuild { cmake { arguments "-DAFRINODE_EMBED_DEV_DEFAULTS=ON", "-DAFRINODE_LOW_RAM_SF2=' + ('ON' if low_ram_bool == 'true' else 'OFF') + '" } }',
+          ])
+          dc = find_block(txt, r'\bdefaultConfig\s*\{')
+          if dc:
+              dc_s, dc_b, dc_e = dc
+              dc_body = txt[dc_b + 1:dc_e]
+              dc_body = re.sub(r'buildConfigField[^\n]*\n', '', dc_body)
+              txt = txt[:dc_b + 1] + dc_body + "\n        " + cfg_lines + "\n    " + txt[dc_e:]
+
+          android_blk = find_block(txt, r'^\s*android\s*\{')
+          if android_blk:
+              a_s, a_b, a_e = android_blk
+              a_body = txt[a_b + 1:a_e]
+              add_android = []
+              if "buildFeatures" not in a_body:
+                  add_android.append("buildFeatures { buildConfig = true }" if is_kts else "buildFeatures { buildConfig true }")
+              if "compileOptions" not in a_body:
+                  if is_kts:
+                      add_android.append(
+                          "compileOptions {\n"
+                          "        sourceCompatibility = JavaVersion.VERSION_17\n"
+                          "        targetCompatibility = JavaVersion.VERSION_17\n"
+                          "    }"
+                      )
+                  else:
+                      add_android.append(
+                          "compileOptions {\n"
+                          "        sourceCompatibility JavaVersion.VERSION_17\n"
+                          "        targetCompatibility JavaVersion.VERSION_17\n"
+                          "    }"
+                      )
+              if add_android:
+                  txt = txt[:a_e] + "\n    " + "\n    ".join(add_android) + "\n" + txt[a_e:]
+
+          if "kotlinOptions" not in txt and "jvmTarget" not in txt:
+              if is_kts:
+                  txt += (
+                      "\ntasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {\n"
+                      '    kotlinOptions.jvmTarget = "17"\n'
+                      "}\n"
+                  )
+              else:
+                  txt += (
+                      "\ntasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {\n"
+                      "    kotlinOptions.jvmTarget = '17'\n"
+                      "}\n"
+                  )
+
+          deps_matches = []
+          pos = 0
+          while True:
+              m = find_block(txt, r'^\s*dependencies\s*\{', pos)
+              if not m:
+                  break
+              deps_matches.append(m)
+              pos = m[2] + 1
+          if deps_matches:
+              d_s, d_b, d_e = deps_matches[-1]
+              d_body = txt[d_b + 1:d_e]
+              needed = [
+                  f'implementation("org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}")' if is_kts else f'implementation "org.jetbrains.kotlin:kotlin-stdlib:{kotlin_ver}"',
+                  'implementation("com.squareup.okhttp3:okhttp:4.12.0")' if is_kts else 'implementation "com.squareup.okhttp3:okhttp:4.12.0"',
+                  'implementation("com.squareup.okio:okio:3.9.0")' if is_kts else 'implementation "com.squareup.okio:okio:3.9.0"',
+              ]
+              for dep in needed:
+                  pkg = dep.split(":")[-2]
+                  if pkg not in d_body:
+                      d_body += f"\n    {dep}"
+              txt = txt[:d_b + 1] + d_body + "\n" + txt[d_e:]
+
+          def ensure_repos(src: str) -> str:
+              out = []
+              idx = 0
+              for m in re.finditer(r'\brepositories\s*\{', src):
+                  brace = src.find('{', m.start())
+                  out.append(src[idx:brace + 1])
+                  end = find_block(src, r'\brepositories\s*\{', m.start())
+                  if end:
+                      body = src[brace + 1:end[2]]
+                      add = []
+                      if 'google()' not in body:
+                          add.append('google()')
+                      if 'mavenCentral()' not in body:
+                          add.append('mavenCentral()')
+                      if add:
+                          out.append('\n        ' + '\n        '.join(add))
+                      out.append(src[end[1] + 1:end[2] + 1])
+                      idx = end[2] + 1
+              out.append(src[idx:])
+              return ''.join(out)
+
+          txt = ensure_repos(txt)
+          gradle_file.write_text(txt, encoding="utf-8")
+          PYEOF
+
+          python3 - "$PWD/Builds/Android" <<'PYEOF'
+          import pathlib, sys
+          proj = pathlib.Path(sys.argv[1])
+          for name in ("settings.gradle", "settings.gradle.kts"):
+              p = proj / name
+              if p.exists():
+                  txt = p.read_text(encoding="utf-8")
+                  if "dependencyResolutionManagement" not in txt:
+                      txt += (
+                          "\ndependencyResolutionManagement {\n"
+                          "    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)\n"
+                          "    repositories {\n"
+                          "        google()\n"
+                          "        mavenCentral()\n"
+                          "    }\n"
+                          "}\n"
+                      )
+                      p.write_text(txt, encoding="utf-8")
           PYEOF
 
           cd "$PWD/Builds/Android"
           chmod +x gradlew || true
-          if [ -x ./gradlew ]; then
-            ./gradlew --no-daemon assembleDebug
-          else
-            gradle --no-daemon assembleDebug
-          fi
-          cd "$PWD"
+          GRADLE_CMD="./gradlew"
+          [ -x "./gradlew" ] || GRADLE_CMD="gradle"
+          $GRADLE_CMD --no-daemon --stacktrace assembleDebug
 
+      - name: Collect Android APKs
+        run: |
+          set -euo pipefail
           mkdir -p apk-dist
-          find Builds/Android -name "*.apk" -type f -exec cp -f {} apk-dist/ \;
+          find Builds/Android -type f -name "*.apk" -exec cp -v {} apk-dist/ \;
           ls -lh apk-dist/
-          zip -j AILiveBand-android.zip apk-dist/*.apk
-      - uses: actions/upload-artifact@v4
-        with: { name: AILiveBand-android-apk, path: AILiveBand-android.zip }
+          test -n "$(ls -A apk-dist/*.apk 2>/dev/null)"
+          zip -rj AILiveBand-android.zip apk-dist/*.apk
 
-  package-release:
-    needs: [build-linux, build-windows, build-android]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with: { name: AILiveBand-linux }
-      - uses: actions/download-artifact@v4
-        with: { name: AILiveBand-windows }
-      - uses: actions/download-artifact@v4
-        with: { name: AILiveBand-android-apk }
-      - run: |
-          mkdir -p release-bundle
-          cp artifacts-linux.zip release-bundle/
-          cp artifacts-windows.zip release-bundle/
-          cp AILiveBand-android.zip release-bundle/
-          ls -lh release-bundle/
-      - uses: actions/upload-artifact@v4
-        with: { name: AILiveBand-release-bundle, path: release-bundle/ }
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AILiveBand-android
+          path: AILiveBand-android.zip
