@@ -424,6 +424,145 @@ jobs:
           void SoundFontSynth::noteOff(int, int) noexcept {}
           void SoundFontSynth::allNotesOff() noexcept {}
           """,
+              "Source/Scheduler.h": """#pragma once
+
+          class SoundFontSynth;
+
+          class Scheduler {
+          public:
+              Scheduler();
+              ~Scheduler() = default;
+
+              void setSampleRate(double sampleRate) noexcept;
+              void setTempo(double bpm) noexcept;
+              void setDensity(float density) noexcept;
+              void applyBeatPhaseCorrectionMs(int offsetMs) noexcept;
+              void startMetronome() noexcept;
+              void stopMetronome() noexcept;
+              void processBlockStereo(float* left, float* right, int numSamples, SoundFontSynth& synth) noexcept;
+
+          private:
+              double sampleRate = 48000.0;
+              double tempoBpm = 120.0;
+              float density = 0.5f;
+              int beatPhaseOffsetMs = 0;
+              bool metronomeRunning = false;
+          };
+          """,
+              "Source/Scheduler.cpp": """#include "Scheduler.h"
+          #include "SoundFontSynth.h"
+
+          Scheduler::Scheduler() = default;
+
+          void Scheduler::setSampleRate(double sr) noexcept {
+              sampleRate = sr > 0.0 ? sr : 48000.0;
+          }
+
+          void Scheduler::setTempo(double bpm) noexcept {
+              tempoBpm = bpm > 0.0 ? bpm : 120.0;
+          }
+
+          void Scheduler::setDensity(float d) noexcept {
+              density = d;
+          }
+
+          void Scheduler::applyBeatPhaseCorrectionMs(int offsetMs) noexcept {
+              beatPhaseOffsetMs = offsetMs;
+          }
+
+          void Scheduler::startMetronome() noexcept {
+              metronomeRunning = true;
+          }
+
+          void Scheduler::stopMetronome() noexcept {
+              metronomeRunning = false;
+          }
+
+          void Scheduler::processBlockStereo(float* left, float* right, int numSamples, SoundFontSynth&) noexcept {
+              if (left != nullptr) {
+                  for (int i = 0; i < numSamples; ++i) left[i] = 0.0f;
+              }
+              if (right != nullptr) {
+                  for (int i = 0; i < numSamples; ++i) right[i] = 0.0f;
+              }
+          }
+          """,
+              "Source/Arranger.h": """#pragma once
+          #include <JuceHeader.h>
+          #include <atomic>
+
+          struct MusicalStateMsg {
+              double tempoBpm = 120.0;
+              int beatPhaseCorrectionMs = 0;
+              float confidence = 0.0f;
+          };
+
+          class Arranger {
+          public:
+              Arranger();
+              ~Arranger();
+
+              void configure(const juce::String& host,
+                             const juce::String& path,
+                             const juce::String& style,
+                             bool lowRam,
+                             bool useOffline,
+                             int maxVoices,
+                             const juce::String& keyId,
+                             float density,
+                             bool autoFollow);
+
+              void startSession();
+              void endSession();
+              void setMuted(bool muted) noexcept;
+              void sendAudioChunk(const short* samples, int numSamples, long timestampMs);
+              bool consumeMusicalState(MusicalStateMsg& outState) noexcept;
+              void drainAccompaniment();
+
+          private:
+              std::atomic<bool> muted { false };
+              std::atomic<bool> running { false };
+              MusicalStateMsg latestState {};
+              std::atomic<bool> hasNewState { false };
+          };
+          """,
+              "Source/Arranger.cpp": """#include "Arranger.h"
+
+          Arranger::Arranger() = default;
+          Arranger::~Arranger() { endSession(); }
+
+          void Arranger::configure(const juce::String&,
+                                   const juce::String&,
+                                   const juce::String&,
+                                   bool,
+                                   bool,
+                                   int,
+                                   const juce::String&,
+                                   float,
+                                   bool) {}
+
+          void Arranger::startSession() {
+              running.store(true);
+          }
+
+          void Arranger::endSession() {
+              running.store(false);
+          }
+
+          void Arranger::setMuted(bool m) noexcept {
+              muted.store(m);
+          }
+
+          void Arranger::sendAudioChunk(const short*, int, long) {}
+
+          bool Arranger::consumeMusicalState(MusicalStateMsg& outState) noexcept {
+              if (!hasNewState.exchange(false)) return false;
+              outState = latestState;
+              return true;
+          }
+
+          void Arranger::drainAccompaniment() {}
+          """,
               "Source/GMNames.h": """#pragma once
 
           inline const char* gmProgramName(int program) noexcept {
@@ -582,7 +721,8 @@ jobs:
             "Source/ChordInference.cpp" "Source/ChordInference.h"
             "Source/KeyEstimator.cpp" "Source/KeyEstimator.h"
             "Source/TempoEstimator.cpp" "Source/TempoEstimator.h"
-            "Source/Arranger.h" "Source/LiveBandSessionController.h"
+            "Source/Arranger.cpp" "Source/Arranger.h"
+            "Source/LiveBandSessionController.h"
             "Source/BandFrameTempoHelper.h" "Source/MusicVaeBridge.h" "Source/OfflineUnlock.h"
             "Source/SoundFontSynth.cpp" "Source/SoundFontSynth.h"
             "Source/Config.h" "Source/GMNames.h" "Source/tsf.h"
@@ -833,7 +973,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v66-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v67-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
