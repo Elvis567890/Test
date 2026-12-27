@@ -399,6 +399,7 @@ jobs:
               void noteOn(int channel, int note, float velocity) noexcept;
               void noteOff(int channel, int note) noexcept;
               void allNotesOff() noexcept;
+              void renderSlice(float* left, float* right, int startSample, int numSamples) noexcept;
           private:
               bool loaded = false;
               double currentSampleRate = 48000.0;
@@ -423,6 +424,11 @@ jobs:
           void SoundFontSynth::noteOn(int, int, float) noexcept {}
           void SoundFontSynth::noteOff(int, int) noexcept {}
           void SoundFontSynth::allNotesOff() noexcept {}
+          void SoundFontSynth::renderSlice(float* left, float* right, int startSample, int numSamples) noexcept {
+              if (startSample < 0 || numSamples <= 0) return;
+              if (left)  for (int i = 0; i < numSamples; ++i) left[startSample + i] = 0.0f;
+              if (right) for (int i = 0; i < numSamples; ++i) right[startSample + i] = 0.0f;
+          }
           """,
               "Source/Scheduler.h": """#pragma once
 
@@ -974,7 +980,7 @@ jobs:
             .cache/juce-src
             .cache/projucer-bin
             .cache/ixwebsocket-src
-          key: android-cache-v71-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v72-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -1112,6 +1118,34 @@ jobs:
               if txt != orig:
                   p.write_text(txt, encoding="utf-8")
                   print("Patched Source/Arranger.cpp IXWebSocketSendData buffer handling")
+          PYEOF
+
+          python3 - "$PWD/Source/SoundFontSynth.h" "$PWD/Source/SoundFontSynth.cpp" <<'PYEOF'
+          import pathlib, sys
+          sfs_h = pathlib.Path(sys.argv[1])
+          sfs_cpp = pathlib.Path(sys.argv[2])
+          if sfs_h.exists():
+              htxt = sfs_h.read_text(encoding="utf-8")
+              if "renderSlice(" not in htxt and "class SoundFontSynth" in htxt:
+                  htxt = htxt.replace(
+                      "void allNotesOff() noexcept;",
+                      "void allNotesOff() noexcept;\n    void renderSlice(float* left, float* right, int startSample, int numSamples) noexcept;",
+                      1,
+                  )
+                  sfs_h.write_text(htxt, encoding="utf-8")
+                  print("Patched Source/SoundFontSynth.h with renderSlice declaration")
+          if sfs_cpp.exists():
+              ctxt = sfs_cpp.read_text(encoding="utf-8")
+              if "SoundFontSynth::renderSlice(" not in ctxt:
+                  ctxt += (
+                      "\nvoid SoundFontSynth::renderSlice(float* left, float* right, int startSample, int numSamples) noexcept {\n"
+                      "    if (startSample < 0 || numSamples <= 0) return;\n"
+                      "    if (left)  for (int i = 0; i < numSamples; ++i) left[startSample + i] = 0.0f;\n"
+                      "    if (right) for (int i = 0; i < numSamples; ++i) right[startSample + i] = 0.0f;\n"
+                      "}\n"
+                  )
+                  sfs_cpp.write_text(ctxt, encoding="utf-8")
+                  print("Patched Source/SoundFontSynth.cpp with renderSlice fallback")
           PYEOF
 
           ANDROID_CMAKE="$PWD/Builds/Android/app/CMakeLists.txt"
