@@ -159,8 +159,10 @@ jobs:
           UNLOCK_PUBLIC_KEY_B64: ${{ secrets.UNLOCK_PUBLIC_KEY_B64 }}
         run: |
           set -euo pipefail
+          mkdir -p .cache/offline-assets Source assets/models
           fetch_checked() {
             local name="$1" url="$2" out="$3" cache_file="$4" optional="${5:-0}"
+            mkdir -p "$(dirname "$out")" "$(dirname "$cache_file")"
             if [ -s "$cache_file" ]; then
               echo "[$name] cache hit: $cache_file"
               cp "$cache_file" "$out"
@@ -193,6 +195,7 @@ jobs:
             if ! fetch_checked "SF2_LICENSE" "$GENERALUSER_LICENSE_URL" "assets/GeneralUser-GS-LICENSE.txt" ".cache/offline-assets/GeneralUser-GS-LICENSE.txt" 1; then
               curl -fsSL --retry 3 -o "assets/GeneralUser-GS-LICENSE.txt" "$GENERALUSER_README_URL" \
                 || printf "GeneralUser-GS SoundFont; verify upstream license in repo.\n" > "assets/GeneralUser-GS-LICENSE.txt"
+              mkdir -p .cache/offline-assets
               cp "assets/GeneralUser-GS-LICENSE.txt" ".cache/offline-assets/GeneralUser-GS-LICENSE.txt"
             fi
           fi
