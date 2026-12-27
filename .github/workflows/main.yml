@@ -377,7 +377,7 @@ jobs:
         run: |
           set -euo pipefail
           cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
-          if ! ninja -C build-linux -v -j"$(nproc)"; then
+          if ! ninja -C build-linux -k 0 -v -j"$(nproc)"; then
             echo "::error::Ninja failed; dumping .ninja_log and build.ninja targets"
             tail -n 50 build-linux/.ninja_log || true
             grep -E '^build ' build-linux/build.ninja | head -n 40 || true
@@ -388,6 +388,7 @@ jobs:
           if [ -z "$(ls -A dist/linux 2>/dev/null)" ] && [ -x build-linux/AILiveBand ]; then
             cp build-linux/AILiveBand dist/linux/
           fi
+          ls -la dist/linux/ || true
           test -n "$(ls -A dist/linux 2>/dev/null)"
           zip -rj artifacts-linux.zip dist/linux/
       - uses: actions/upload-artifact@v4
@@ -408,20 +409,29 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $env:CMAKE_POLICY_DEFAULT_CMP0077 = "NEW"
-          cmake -B build-win -A x64 `
-            -DUSE_TLS=OFF `
-            -DUSE_MBEDTLS=OFF `
-            -DUSE_OPENSSL=OFF `
-            -DCMAKE_DISABLE_FIND_PACKAGE_MbedTLS=TRUE
+          $cmakeArgs = @(
+            "-B", "build-win", "-A", "x64",
+            "-DUSE_TLS=OFF",
+            "-DIXWEBSOCKET_USE_TLS=OFF",
+            "-DUSE_MBEDTLS=OFF",
+            "-DIXWEBSOCKET_USE_MBED_TLS=OFF",
+            "-DUSE_OPENSSL=OFF",
+            "-DIXWEBSOCKET_USE_OPENSSL=OFF"
+          )
 
-          if (-not (Test-Path "build-win/ALL_BUILD.vcxproj")) {
+          cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Initial CMake configure failed; patching ixwebsocket CMakeLists.txt to force TLS OFF"
             $ixLists = Get-ChildItem -Path "build-win/_deps" -Filter "CMakeLists.txt" -Recurse -ErrorAction SilentlyContinue |
               Where-Object { $_.FullName -like "*ixwebsocket*" } | Select-Object -First 1
             if ($ixLists) {
-              (Get-Content $ixLists.FullName -Raw) -replace 'find_package\(MbedTLS[^\)]*\)', '# MbedTLS disabled for CI' |
-                Set-Content $ixLists.FullName -NoNewline
-              cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_MBEDTLS=OFF -DCMAKE_DISABLE_FIND_PACKAGE_MbedTLS=TRUE
+              $txt = Get-Content $ixLists.FullName -Raw
+              $txt = $txt -replace 'option\(\s*USE_TLS[^\)]*\)', 'set(USE_TLS OFF CACHE BOOL "" FORCE)'
+              $txt = $txt -replace 'find_package\(MbedTLS[^\)]*\)', '# MbedTLS disabled for CI'
+              Set-Content $ixLists.FullName -Value $txt -NoNewline
             }
+            Remove-Item -Recurse -Force "build-win/CMakeCache.txt", "build-win/CMakeFiles" -ErrorAction SilentlyContinue
+            cmake @cmakeArgs
           }
 
           if (-not (Test-Path "build-win/ALL_BUILD.vcxproj")) {
@@ -459,7 +469,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v57-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v58-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
