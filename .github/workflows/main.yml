@@ -411,14 +411,20 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $env:CMAKE_POLICY_DEFAULT_CMP0077 = "NEW"
+
+          # Pre-patch ixwebsocket CMakeLists.txt if already fetched, or configure with TLS bypass
+          $preIxLists = Get-ChildItem -Path "build-win/_deps" -Filter "CMakeLists.txt" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*ixwebsocket*" } | Select-Object -First 1
+          if ($preIxLists) {
+            $txt = Get-Content $preIxLists.FullName -Raw
+            $txt = $txt -replace 'option\(\s*USE_TLS[^\)]*\)', 'set(USE_TLS OFF CACHE BOOL "" FORCE)'
+            $txt = $txt -replace 'find_package\(MbedTLS[^\)]*\)', '# MbedTLS disabled for CI'
+            Set-Content $preIxLists.FullName -Value $txt -NoNewline
+          }
+
           $cmakeArgs = @(
             "-B", "build-win", "-A", "x64",
-            "-DUSE_TLS=OFF",
-            "-DIXWEBSOCKET_USE_TLS=OFF",
-            "-DUSE_MBEDTLS=OFF",
-            "-DIXWEBSOCKET_USE_MBED_TLS=OFF",
-            "-DUSE_OPENSSL=OFF",
-            "-DIXWEBSOCKET_USE_OPENSSL=OFF"
+            "-DCMAKE_POLICY_DEFAULT_CMP0077=NEW"
           )
 
           cmake @cmakeArgs
@@ -439,18 +445,24 @@ jobs:
           if (-not (Test-Path "build-win/ALL_BUILD.vcxproj")) {
             throw "CMake configure did not generate build-win/ALL_BUILD.vcxproj"
           }
-          cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
+
+          Write-Host "=== CMake target help (first 80 lines) ==="
+          cmake --build build-win --config Release --target help 2>&1 | Select-Object -First 80
+
+          Write-Host "=== Building AILiveBand target ==="
+          cmake --build build-win --config Release --target AILiveBand -j $env:NUMBER_OF_PROCESSORS -- /v:minimal
 
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
-          $found = Get-ChildItem -Path "build-win" -Recurse -Include "*.exe","*.dll","*.vst3" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -notmatch "CMakeFiles|vcruntime|ucrt" }
+          $found = Get-ChildItem -Path "build-win" -Recurse -Include "*.exe","*.dll","*.vst3","*.lib" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch "CMakeFiles|vcruntime|ucrt|ixwebsocket\.lib" }
           if (-not $found) {
             Get-ChildItem -Path "build-win" -Recurse -Depth 3 | Select-Object FullName
-            throw "No Release binaries (.exe/.dll/.vst3) found under build-win"
+            throw "No Release binaries (.exe/.dll/.vst3/.lib) found under build-win"
           }
           foreach ($item in $found) {
             Copy-Item -Recurse -Force $item.FullName -Destination "dist-win/" -ErrorAction SilentlyContinue
           }
+          Get-ChildItem -Path "dist-win" | Select-Object Name, Length
           Compress-Archive -Path dist-win/* -DestinationPath artifacts-windows.zip -Force
       - uses: actions/upload-artifact@v4
         with: { name: AILiveBand-windows, path: artifacts-windows.zip }
@@ -478,7 +490,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v58-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v59-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
