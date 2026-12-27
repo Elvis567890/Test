@@ -74,6 +74,8 @@ jobs:
           ORT_ANDROID_VERSION: ${{ inputs.ort_android_version || '1.20.0' }}
         run: |
           set -euo pipefail
+          echo "HEAD: $(git rev-parse HEAD || true)"
+          ls -la scripts || true
           SCRIPT_PATH="scripts/prepare_offline_tree.sh"
           test -s "$SCRIPT_PATH" || { echo "::error::Missing or empty committed $SCRIPT_PATH"; exit 1; }
           git ls-files --error-unmatch "$SCRIPT_PATH" >/dev/null
