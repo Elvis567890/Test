@@ -422,10 +422,7 @@ jobs:
             Set-Content $preIxLists.FullName -Value $txt -NoNewline
           }
 
-          $cmakeArgs = @(
-            "-B", "build-win", "-A", "x64",
-            "-DCMAKE_POLICY_DEFAULT_CMP0077=NEW"
-          )
+          $cmakeArgs = @("-B", "build-win", "-A", "x64")
 
           cmake @cmakeArgs
           if ($LASTEXITCODE -ne 0) {
@@ -446,17 +443,19 @@ jobs:
             throw "CMake configure did not generate build-win/ALL_BUILD.vcxproj"
           }
 
-          Write-Host "=== CMake target help (first 80 lines) ==="
-          cmake --build build-win --config Release --target help 2>&1 | Select-Object -First 80
+          Write-Host "=== Generated .vcxproj targets ==="
+          $projTargets = Get-ChildItem -Path "build-win" -Recurse -Filter "*.vcxproj" |
+            Where-Object { $_.Name -notmatch "^(ZERO_CHECK|ALL_BUILD|INSTALL|Continuous|Experimental|Nightly)\.vcxproj$" }
+          $projTargets | Select-Object FullName
 
-          Write-Host "=== Building AILiveBand target ==="
-          cmake --build build-win --config Release --target AILiveBand -j $env:NUMBER_OF_PROCESSORS -- /v:minimal
+          Write-Host "=== Building ALL_BUILD (Release) ==="
+          cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS -- /v:minimal
 
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
           $found = Get-ChildItem -Path "build-win" -Recurse -Include "*.exe","*.dll","*.vst3","*.lib" -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -notmatch "CMakeFiles|vcruntime|ucrt|ixwebsocket\.lib" }
           if (-not $found) {
-            Get-ChildItem -Path "build-win" -Recurse -Depth 3 | Select-Object FullName
+            Get-ChildItem -Path "build-win" -Recurse -Depth 4 | Select-Object FullName
             throw "No Release binaries (.exe/.dll/.vst3/.lib) found under build-win"
           }
           foreach ($item in $found) {
@@ -490,7 +489,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v59-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v60-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
