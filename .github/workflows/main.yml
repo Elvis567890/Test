@@ -974,7 +974,7 @@ jobs:
             .cache/juce-src
             .cache/projucer-bin
             .cache/ixwebsocket-src
-          key: android-cache-v69-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v70-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -1119,7 +1119,7 @@ jobs:
               )
 
           if "AILIVEBAND_IXWEBSOCKET_PATCH" not in txt:
-              txt += f'''
+              patch = r'''
           # AILIVEBAND_IXWEBSOCKET_PATCH
           if(TARGET juce_jni)
             include(FetchContent)
@@ -1130,49 +1130,50 @@ jobs:
               ixwebsocket
               GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
               GIT_TAG v11.4.5
-              SOURCE_DIR "{ix_cache}"
+              SOURCE_DIR "__IX_CACHE__"
             )
             FetchContent_GetProperties(ixwebsocket)
             if(NOT ixwebsocket_POPULATED)
               FetchContent_Populate(ixwebsocket)
               set(_ix_srcs
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXNetSystem.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXSocket.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXSocketFactory.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXSocketConnect.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXDNSLookup.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXSelectInterrupt.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXSelectInterruptPipe.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXSetThreadName.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXUrlParser.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXUserAgent.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocket.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketCloseConstants.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketHandshake.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketHttpHeaders.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketPerMessageDeflate.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketPerMessageDeflateCodec.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketProxyServer.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketServer.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketTransport.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXCancellationRequest.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXConnectionState.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXExponentialBackoff.cpp"
-                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXGzipCodec.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXNetSystem.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXSocket.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXSocketFactory.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXSocketConnect.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXDNSLookup.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXSelectInterrupt.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXSelectInterruptPipe.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXSetThreadName.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXUrlParser.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXUserAgent.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXWebSocket.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXWebSocketCloseConstants.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXWebSocketHandshake.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXWebSocketHttpHeaders.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXWebSocketPerMessageDeflate.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXWebSocketPerMessageDeflateCodec.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXWebSocketProxyServer.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXWebSocketServer.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXWebSocketTransport.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXCancellationRequest.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXConnectionState.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXExponentialBackoff.cpp"
+                "${ixwebsocket_SOURCE_DIR}/ixwebsocket/IXGzipCodec.cpp"
               )
               set(_ix_existing "")
               foreach(_s IN LISTS _ix_srcs)
-                if(EXISTS "${{_s}}")
-                  list(APPEND _ix_existing "${{_s}}")
+                if(EXISTS "${_s}")
+                  list(APPEND _ix_existing "${_s}")
                 endif()
               endforeach()
               if(_ix_existing)
-                target_sources(juce_jni PRIVATE ${{_ix_existing}})
+                target_sources(juce_jni PRIVATE ${_ix_existing})
               endif()
             endif()
-            target_include_directories(juce_jni PRIVATE "{ix_cache}")
+            target_include_directories(juce_jni PRIVATE "__IX_CACHE__")
           endif()
-          '''
+          '''.replace("__IX_CACHE__", ix_cache)
+              txt += patch
 
           cmake_path.write_text(txt, encoding="utf-8")
           PYEOF
