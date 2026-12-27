@@ -452,6 +452,13 @@ jobs:
               versionCode = 1
               versionName = "0.1.0"
             }}
+            compileOptions {{
+              sourceCompatibility = JavaVersion.VERSION_17
+              targetCompatibility = JavaVersion.VERSION_17
+            }}
+            kotlinOptions {{
+              jvmTarget = "17"
+            }}
             buildTypes {{
               release {{
                 isMinifyEnabled = false
@@ -812,7 +819,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v63-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v64-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -872,8 +879,25 @@ jobs:
           jucer_path, modules_dir = sys.argv[1], os.path.abspath(sys.argv[2])
           rel_modules = os.path.relpath(modules_dir, os.path.dirname(os.path.abspath(jucer_path))).replace("\\", "/")
           tree = ET.parse(jucer_path); root = tree.getroot()
-          module_ids = [m.get("id") for m in root.findall("./MODULES/MODULE") if m.get("id")]
-          for m in root.findall("./MODULES/MODULE"): m.set("useGlobalPath", "0")
+          mods_el = root.find("./MODULES")
+          if mods_el is None:
+              mods_el = ET.SubElement(root, "MODULES")
+          required_mods = [
+              "juce_core", "juce_data_structures", "juce_events", "juce_graphics",
+              "juce_gui_basics", "juce_gui_extra", "juce_audio_basics",
+              "juce_audio_devices", "juce_audio_formats", "juce_audio_processors",
+              "juce_audio_utils",
+          ]
+          existing_ids = {m.get("id") for m in mods_el.findall("MODULE") if m.get("id")}
+          for mid in required_mods:
+              if mid not in existing_ids:
+                  el = ET.SubElement(mods_el, "MODULE")
+                  el.set("id", mid)
+                  el.set("showAllCode", "1")
+                  el.set("useLocalCopy", "0")
+                  el.set("useGlobalPath", "0")
+          module_ids = [m.get("id") for m in mods_el.findall("MODULE") if m.get("id")]
+          for m in mods_el.findall("MODULE"): m.set("useGlobalPath", "0")
           for exp in root.findall("./EXPORTFORMATS/*"):
               for old in exp.findall("MODULEPATHS"): exp.remove(old)
               paths_el = ET.SubElement(exp, "MODULEPATHS")
@@ -883,7 +907,7 @@ jobs:
           PYEOF
 
           rm -rf "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/app/build.gradle.kts" "$PWD/Builds/Android/app/.cxx"
-          "$PROJUCER_BIN" --resave --fix-missing-dependencies "$PWD/AILiveBand.jucer"
+          "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
 
           mkdir -p "$PWD/Builds/Android/app/src/main/res/values"
           if [ ! -f "$PWD/Builds/Android/app/src/main/res/values/strings.xml" ]; then
