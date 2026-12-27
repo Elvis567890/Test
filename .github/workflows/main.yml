@@ -69,12 +69,13 @@ jobs:
             esac
           fi
 
-      - name: Run committed scripts/prepare_offline_tree.sh
+      - name: Verify and run committed scripts/prepare_offline_tree.sh
         env:
           ORT_ANDROID_VERSION: ${{ inputs.ort_android_version || '1.20.0' }}
         run: |
           set -euo pipefail
           echo "HEAD: $(git rev-parse HEAD || true)"
+          echo "BRANCH/REF: ${GITHUB_REF:-unknown}"
           ls -la scripts || true
           SCRIPT_PATH="scripts/prepare_offline_tree.sh"
           test -s "$SCRIPT_PATH" || { echo "::error::Missing or empty committed $SCRIPT_PATH"; exit 1; }
