@@ -833,7 +833,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v65-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v66-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -933,27 +933,16 @@ jobs:
           fi
 
           ANDROID_CMAKE="$PWD/Builds/Android/app/CMakeLists.txt"
+          rm -f "$PWD/Builds/Android/app/juce_jni_stub.cpp"
           if [ -f "$ANDROID_CMAKE" ] && grep -q "juce_jni" "$ANDROID_CMAKE"; then
-            python3 - "$ANDROID_CMAKE" "$MODULES_DIR" <<'PYEOF'
+            python3 - "$ANDROID_CMAKE" <<'PYEOF'
           import pathlib, sys
           cmake_path = pathlib.Path(sys.argv[1])
-          modules_dir = pathlib.Path(sys.argv[2])
           txt = cmake_path.read_text(encoding="utf-8")
-
-          candidates = [
-              modules_dir / "juce_gui_basics/native/java/app/src/main/cpp/juce_jni.cpp",
-              modules_dir / "juce_core/native/juce_core_JNI.cpp",
-          ]
-          jni_src = next((p for p in candidates if p.exists()), None)
-          if jni_src is None:
-              jni_src = cmake_path.parent / "juce_jni_stub.cpp"
-              jni_src.write_text('#include <jni.h>\nextern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) { return JNI_VERSION_1_6; }\n', encoding="utf-8")
-
           patch = (
-              f'\nif(TARGET juce_jni)\n'
-              f'  target_sources(juce_jni PRIVATE "{jni_src.as_posix()}")\n'
-              f'  set_target_properties(juce_jni PROPERTIES LINKER_LANGUAGE CXX)\n'
-              f'endif()\n'
+              '\nif(TARGET juce_jni)\n'
+              '  set_target_properties(juce_jni PROPERTIES LINKER_LANGUAGE CXX)\n'
+              'endif()\n'
           )
           if "LINKER_LANGUAGE CXX" not in txt:
               txt += patch
