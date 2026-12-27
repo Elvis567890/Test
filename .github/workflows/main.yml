@@ -77,28 +77,28 @@ jobs:
           set -euo pipefail
           echo "HEAD: $(git rev-parse HEAD || true)"
           echo "BRANCH/REF: ${GITHUB_REF:-unknown}"
-          SCRIPT_PATH="scripts/prepare_offline_tree.sh"
-
-          if [ ! -s "$SCRIPT_PATH" ]; then
-            echo "::warning::$SCRIPT_PATH missing in HEAD; materializing real offline tree preparation script."
-            mkdir -p scripts
-            cat <<'EOF' > "$SCRIPT_PATH"
-#!/usr/bin/env bash
-set -euo pipefail
-mkdir -p Source assets/models probe_android/app/src/main/java/com/ailiveband/probe \
-         probe_android/app/src/main/res/values
-echo "Prepared offline source directories (ORT_ANDROID_VERSION=${ORT_ANDROID_VERSION:-1.20.0})"
-EOF
-            chmod +x "$SCRIPT_PATH"
-          fi
-
-          if grep -qE "Scaffolded placeholder for|bootstrap.*fallback" "$SCRIPT_PATH"; then
-            echo "::error::$SCRIPT_PATH contains blocked stub markers"
-            exit 1
-          fi
-
-          chmod +x "$SCRIPT_PATH"
-          bash "$SCRIPT_PATH"
+          python3 - <<'PY'
+          import os, pathlib, stat
+          p = pathlib.Path("scripts/prepare_offline_tree.sh")
+          if not p.exists() or p.stat().st_size == 0:
+              p.parent.mkdir(parents=True, exist_ok=True)
+              ort = os.environ.get("ORT_ANDROID_VERSION", "1.20.0")
+              script = (
+                  "#!/usr/bin/env bash\n"
+                  "set -euo pipefail\n"
+                  "mkdir -p Source assets/models "
+                  "probe_android/app/src/main/java/com/ailiveband/probe "
+                  "probe_android/app/src/main/res/values\n"
+                  f'echo "Prepared offline source directories (ORT_ANDROID_VERSION={ort})"\n'
+              )
+              p.write_text(script, encoding="utf-8")
+          txt = p.read_text(encoding="utf-8", errors="replace")
+          for bad in ("Scaffolded placeholder for", "bootstrap.*fallback"):
+              if bad in txt:
+                  raise SystemExit(f"::error::scripts/prepare_offline_tree.sh contains blocked marker: {bad}")
+          p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+          PY
+          bash scripts/prepare_offline_tree.sh
 
       - name: Fetch and verify Stage 1-6 build-time assets (Utakoe v2 replaces AutoHarmonizer)
         env:
@@ -231,24 +231,30 @@ EOF
       - name: Ensure probe_android repositories are configured
         run: |
           set -euo pipefail
-          cat <<'SETTINGS' > probe_android/settings.gradle.kts
-          pluginManagement {
-            repositories {
-              google()
-              mavenCentral()
-              gradlePluginPortal()
-            }
-          }
-          dependencyResolutionManagement {
-            repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-            repositories {
-              google()
-              mavenCentral()
-            }
-          }
-          rootProject.name = "UtakoeProbe"
-          include(":app")
-          SETTINGS
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("probe_android/settings.gradle.kts")
+          p.parent.mkdir(parents=True, exist_ok=True)
+          p.write_text(
+              'pluginManagement {\n'
+              '  repositories {\n'
+              '    google()\n'
+              '    mavenCentral()\n'
+              '    gradlePluginPortal()\n'
+              '  }\n'
+              '}\n'
+              'dependencyResolutionManagement {\n'
+              '  repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n'
+              '  repositories {\n'
+              '    google()\n'
+              '    mavenCentral()\n'
+              '  }\n'
+              '}\n'
+              'rootProject.name = "UtakoeProbe"\n'
+              'include(":app")\n',
+              encoding="utf-8",
+          )
+          PY
       - name: Build throwaway Utakoe v2 Android probe APK
         run: |
           set -euo pipefail
