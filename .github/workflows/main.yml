@@ -980,7 +980,7 @@ jobs:
             .cache/juce-src
             .cache/projucer-bin
             .cache/ixwebsocket-src
-          key: android-cache-v73-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v74-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -1214,9 +1214,9 @@ jobs:
             target_include_directories(juce_jni PRIVATE "__IX_CACHE__")
             find_library(_z_lib z)
             if(_z_lib)
-              target_link_libraries(juce_jni PRIVATE ${_z_lib})
+              target_link_libraries(juce_jni ${_z_lib})
             else()
-              target_link_libraries(juce_jni PRIVATE z)
+              target_link_libraries(juce_jni z)
             endif()
           endif()
           '''.replace("__IX_CACHE__", ix_cache)
