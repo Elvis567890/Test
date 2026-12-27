@@ -384,10 +384,12 @@ jobs:
             exit 1
           fi
           mkdir -p dist/linux
-          find build-linux -path "*AILiveBand_artefacts/Release/*" -exec cp -r {} dist/linux/ \; 2>/dev/null || true
-          if [ -z "$(ls -A dist/linux 2>/dev/null)" ] && [ -x build-linux/AILiveBand ]; then
-            cp build-linux/AILiveBand dist/linux/
-          fi
+          find build-linux -path "*artefacts/Release/*" -type f -exec cp -r {} dist/linux/ \; 2>/dev/null || true
+          find build-linux -maxdepth 3 -type f -executable ! -name "*.so*" -exec cp {} dist/linux/ \; 2>/dev/null || true
+          find build-linux -name "*.so" -o -name "*.vst3" -exec cp -r {} dist/linux/ \; 2>/dev/null || true
+          echo "=== build-linux outputs ==="
+          find build-linux -maxdepth 4 -ls || true
+          echo "=== dist/linux ==="
           ls -la dist/linux/ || true
           test -n "$(ls -A dist/linux 2>/dev/null)"
           zip -rj artifacts-linux.zip dist/linux/
@@ -438,10 +440,17 @@ jobs:
             throw "CMake configure did not generate build-win/ALL_BUILD.vcxproj"
           }
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
-          $artDir = "build-win/AILiveBand_artefacts/Release"
-          if (-not (Test-Path $artDir)) { throw "Release artefacts directory not found: $artDir" }
+
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
-          Copy-Item -Recurse -Force "$artDir/*" dist-win/
+          $found = Get-ChildItem -Path "build-win" -Recurse -Include "*.exe","*.dll","*.vst3" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch "CMakeFiles|vcruntime|ucrt" }
+          if (-not $found) {
+            Get-ChildItem -Path "build-win" -Recurse -Depth 3 | Select-Object FullName
+            throw "No Release binaries (.exe/.dll/.vst3) found under build-win"
+          }
+          foreach ($item in $found) {
+            Copy-Item -Recurse -Force $item.FullName -Destination "dist-win/" -ErrorAction SilentlyContinue
+          }
           Compress-Archive -Path dist-win/* -DestinationPath artifacts-windows.zip -Force
       - uses: actions/upload-artifact@v4
         with: { name: AILiveBand-windows, path: artifacts-windows.zip }
