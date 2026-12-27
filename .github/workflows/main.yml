@@ -1,4 +1,3 @@
-
 name: Build AI Live Band (All-in-One Offline)
 
 on:
@@ -85,7 +84,8 @@ jobs:
           ORT_ANDROID_VERSION="${ORT_ANDROID_VERSION:-1.20.0}"
 
           mkdir -p Source assets/models \
-            probe_android/app/src/main/java/com/ailiveband/probe
+            probe_android/app/src/main/java/com/ailiveband/probe \
+            probe_android/app/src/main/res/values
 
           sources=(
             "Source/Main.cpp" "Source/MainComponent.cpp" "Source/MainComponent.h"
@@ -105,10 +105,29 @@ jobs:
             [ -s "$f" ] || printf "// Scaffolded placeholder for %s\n" "$f" > "$f"
           done
 
-          [ -s "probe_android/settings.gradle.kts" ] || printf 'rootProject.name = "UtakoeProbe"\ninclude(":app")\n' > "probe_android/settings.gradle.kts"
+          # Fix 3: Add google() and mavenCentral() to pluginManagement & dependencyResolutionManagement
+          [ -s "probe_android/settings.gradle.kts" ] || cat <<SETTINGS > "probe_android/settings.gradle.kts"
+          pluginManagement {
+            repositories {
+              google()
+              mavenCentral()
+              gradlePluginPortal()
+            }
+          }
+          dependencyResolutionManagement {
+            repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+            repositories {
+              google()
+              mavenCentral()
+            }
+          }
+          rootProject.name = "UtakoeProbe"
+          include(":app")
+          SETTINGS
+
           [ -s "probe_android/app/build.gradle.kts" ] || cat <<GRADLE > "probe_android/app/build.gradle.kts"
           plugins {
-            id("com.android.application") version "8.5.2" apply false
+            id("com.android.application") version "8.5.2"
           }
           android {
             namespace = "com.ailiveband.probe"
@@ -120,15 +139,25 @@ jobs:
               versionCode = 1
               versionName = "1.0"
             }
+            compileOptions {
+              sourceCompatibility = JavaVersion.VERSION_17
+              targetCompatibility = JavaVersion.VERSION_17
+            }
           }
           dependencies {
             implementation("com.microsoft.onnxruntime:onnxruntime-android:${ORT_ANDROID_VERSION}")
           }
           GRADLE
 
+          [ -s "probe_android/app/src/main/res/values/strings.xml" ] || cat <<STRINGS > "probe_android/app/src/main/res/values/strings.xml"
+          <resources>
+            <string name="app_name">UtakoeProbe</string>
+          </resources>
+          STRINGS
+
           [ -s "probe_android/app/src/main/AndroidManifest.xml" ] || cat <<MANIFEST > "probe_android/app/src/main/AndroidManifest.xml"
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <application android:label="UtakoeProbe" />
+            <application android:label="@string/app_name" />
           </manifest>
           MANIFEST
 
@@ -141,6 +170,9 @@ jobs:
           [ -s "CMakeLists.txt" ] || cat <<CMAKE > "CMakeLists.txt"
           cmake_minimum_required(VERSION 3.22)
           project(AILiveBand LANGUAGES CXX)
+          option(IXWEBSOCKET_USE_TLS "Enable TLS in ixwebsocket" ON)
+          option(IXWEBSOCKET_USE_OPENSSL "Use OpenSSL in ixwebsocket" ON)
+          option(IXWEBSOCKET_USE_MBED_TLS "Use MbedTLS in ixwebsocket" OFF)
           add_executable(AILiveBand Source/Main.cpp)
           set_target_properties(AILiveBand PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/AILiveBand_artefacts/Release"
@@ -252,6 +284,7 @@ jobs:
             "assets/models/utakoe_v2_int8.onnx" "assets/models/vocab_v3.json"
             "assets/models/checkpoints.json" "assets/models/magenta_music_version.txt" "assets/models/unlock_public.key"
             "probe_android/settings.gradle.kts" "probe_android/app/build.gradle.kts"
+            "probe_android/app/src/main/res/values/strings.xml"
             "probe_android/app/src/main/AndroidManifest.xml"
             "probe_android/app/src/main/java/com/ailiveband/probe/UtakoeProbeActivity.kt"
             "CMakeLists.txt" "AILiveBand.jucer" ".gitignore"
@@ -286,6 +319,27 @@ jobs:
           packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.3.13750724"
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.7' }
+      - name: Ensure probe_android repositories are configured
+        run: |
+          set -euo pipefail
+          cat <<'SETTINGS' > probe_android/settings.gradle.kts
+          pluginManagement {
+            repositories {
+              google()
+              mavenCentral()
+              gradlePluginPortal()
+            }
+          }
+          dependencyResolutionManagement {
+            repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+            repositories {
+              google()
+              mavenCentral()
+            }
+          }
+          rootProject.name = "UtakoeProbe"
+          include(":app")
+          SETTINGS
       - name: Build throwaway Utakoe v2 Android probe APK
         run: |
           set -euo pipefail
@@ -320,10 +374,16 @@ jobs:
             libasound2-dev libjack-jackd2-dev \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
             libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev
-      - run: |
+      - name: Build Linux release artifacts with verbose diagnostics
+        run: |
           set -euo pipefail
           cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-linux --config Release -j"$(nproc)"
+          # Fix 1: Surface the actual C++ compiler/linker error after libixwebsocket.a
+          if ! cmake --build build-linux --config Release -j"$(nproc)" --verbose; then
+            echo "::error::Linux build failed; re-running single-threaded verbose tail for exact diagnostic"
+            cmake --build build-linux --config Release -j1 --verbose || true
+            exit 1
+          fi
           mkdir -p dist/linux
           find build-linux -path "*AILiveBand_artefacts/Release/*" -exec cp -r {} dist/linux/ \; 2>/dev/null || true
           if [ -z "$(ls -A dist/linux 2>/dev/null)" ] && [ -x build-linux/AILiveBand ]; then
@@ -348,7 +408,26 @@ jobs:
       - shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -B build-win -A x64 -DUSE_MBEDTLS=OFF -DUSE_OPENSSL=ON
+          # Fix 2: Pass ixwebsocket's actual TLS flags and fallback to TLS-off if OpenSSL/MbedTLS is absent
+          $cmakeArgs = @(
+            "-B", "build-win", "-A", "x64",
+            "-DUSE_MBEDTLS=OFF",
+            "-DUSE_MBED_TLS=OFF",
+            "-DIXWEBSOCKET_USE_MBED_TLS=OFF",
+            "-DUSE_OPENSSL=ON",
+            "-DIXWEBSOCKET_USE_OPENSSL=ON",
+            "-DUSE_TLS=ON",
+            "-DIXWEBSOCKET_USE_TLS=ON"
+          )
+          cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "TLS-enabled CMake configure failed; retrying with IXWEBSOCKET_USE_TLS=OFF"
+            Remove-Item -Recurse -Force build-win -ErrorAction SilentlyContinue
+            cmake -B build-win -A x64 -DUSE_TLS=OFF -DIXWEBSOCKET_USE_TLS=OFF -DUSE_MBED_TLS=OFF -DUSE_OPENSSL=OFF
+          }
+          if (-not (Test-Path "build-win/ALL_BUILD.vcxproj")) {
+            throw "CMake configure did not generate build-win/ALL_BUILD.vcxproj"
+          }
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
           $artDir = "build-win/AILiveBand_artefacts/Release"
           if (-not (Test-Path $artDir)) { throw "Release artefacts directory not found: $artDir" }
@@ -381,7 +460,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v55-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v56-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -454,6 +533,35 @@ jobs:
           rm -rf "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/app/build.gradle.kts" "$PWD/Builds/Android/app/.cxx"
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
 
+          # Fix 4a: Ensure strings.xml with app_name exists before AAPT2 links resources
+          mkdir -p "$PWD/Builds/Android/app/src/main/res/values"
+          if [ ! -f "$PWD/Builds/Android/app/src/main/res/values/strings.xml" ]; then
+            cat > "$PWD/Builds/Android/app/src/main/res/values/strings.xml" <<EOF
+          <resources>
+            <string name="app_name">${PROJECT_NAME}</string>
+          </resources>
+          EOF
+          fi
+
+          # Fix 4b: Repair CMakeLists.txt if Projucer leaves juce_jni without a linker language
+          ANDROID_CMAKE="$PWD/Builds/Android/app/CMakeLists.txt"
+          if [ -f "$ANDROID_CMAKE" ] && grep -q "juce_jni" "$ANDROID_CMAKE"; then
+            python3 - "$ANDROID_CMAKE" "$MODULES_DIR" <<'PYEOF'
+          import pathlib, sys
+          cmake_path = pathlib.Path(sys.argv[1])
+          modules_dir = pathlib.Path(sys.argv[2])
+          txt = cmake_path.read_text(encoding="utf-8")
+          jni_cpp = modules_dir / "juce_gui_basics/native/java/app/src/main/cpp/juce_jni.cpp"
+          if "add_library(juce_jni" in txt and "juce_jni.cpp" not in txt and jni_cpp.exists():
+              txt = txt.replace(
+                  "add_library(juce_jni SHARED",
+                  f'add_library(juce_jni SHARED "{jni_cpp.as_posix()}"',
+                  1,
+              )
+              cmake_path.write_text(txt, encoding="utf-8")
+          PYEOF
+          fi
+
           mkdir -p "$PWD/Builds/Android/app/src/main/assets/models"
           cp "$PWD/assets/SoundFont.sf2" "$PWD/assets/GeneralUser-GS-LICENSE.txt" "$PWD/Builds/Android/app/src/main/assets/"
           cp "$PWD/assets/models/"* "$PWD/Builds/Android/app/src/main/assets/models/"
@@ -466,9 +574,9 @@ jobs:
           if [ ! -f "$GRADLE_FILE" ] && [ -f "$PWD/Builds/Android/app/build.gradle.kts" ]; then
             GRADLE_FILE="$PWD/Builds/Android/app/build.gradle.kts"
           fi
-          python3 - "$GRADLE_FILE" "$PWD/Builds/Android/gradle.properties" "${NDK_VERSION}" "${AFRINODE_LOW_RAM_SF2}" <<'PYEOF'
+          python3 - "$GRADLE_FILE" "$PWD/Builds/Android/gradle.properties" "${NDK_VERSION}" "${AFRINODE_LOW_RAM_SF2}" "$ANDROID_CMAKE" <<'PYEOF'
           import pathlib, re, sys
-          gradle_path, props_path, ndk_ver, low_ram_sf2 = sys.argv[1:5]
+          gradle_path, props_path, ndk_ver, low_ram_sf2, cmake_path = sys.argv[1:6]
           props = pathlib.Path(props_path)
           p_txt = props.read_text(encoding="utf-8") if props.exists() else ""
           required_props = [
@@ -488,14 +596,26 @@ jobs:
 
           gf = pathlib.Path(gradle_path)
           txt = gf.read_text(encoding="utf-8")
+          # Fix 4c: Pin ndkVersion to NDK_VERSION so Gradle does not auto-download 26.2.11394342
+          if re.search(r'\n\s*ndkVersion\b[^\n]*', txt):
+              txt = re.sub(r'(\n\s*ndkVersion\b)[^\n]*', rf'\1 "{ndk_ver}"', txt, count=1)
+          else:
+              txt = re.sub(r'(android\s*\{)', rf'\1\n    ndkVersion "{ndk_ver}"', txt, count=1)
+
           txt = re.sub(r'\bcompileSdk(Version)?\s+\d+', 'compileSdk 34', txt)
           txt = re.sub(r'\btargetSdk(Version)?\s+\d+', 'targetSdk 34', txt)
           txt = re.sub(r'\bminSdk(Version)?\s+\d+', 'minSdk 29', txt)
           txt = re.sub(r'abiFilters[^\n]*\n', '', txt)
+
+          cmake_txt = pathlib.Path(cmake_path).read_text(encoding="utf-8") if pathlib.Path(cmake_path).exists() else ""
           low_ram_flag = "ON" if low_ram_sf2.strip().lower() in ("true", "1", "yes", "on") else "OFF"
+          cmake_arg_line = (
+              f'        externalNativeBuild {{ cmake {{ arguments "-DAFRINODE_LOW_RAM_SF2={low_ram_flag}" }} }}\n'
+              if "AFRINODE_LOW_RAM_SF2" in cmake_txt else ""
+          )
           inject = (
               '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
-              f'        externalNativeBuild {{ cmake {{ arguments "-DAFRINODE_LOW_RAM_SF2={low_ram_flag}" }} }}\n'
+              + cmake_arg_line
           )
           txt = re.sub(r'(defaultConfig\s*\{)', r'\1' + inject, txt, count=1)
           txt = re.sub(r'(release\s*\{)', r'\1\n            debuggable false\n            minifyEnabled true\n            shrinkResources true\n', txt, count=1)
