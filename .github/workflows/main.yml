@@ -69,125 +69,17 @@ jobs:
             esac
           fi
 
-      - name: Scaffold offline Stage 1-6 sources and Utakoe probe
+      - name: Run committed scripts/prepare_offline_tree.sh (no fallback stub)
         env:
           ORT_ANDROID_VERSION: ${{ inputs.ort_android_version || '1.20.0' }}
         run: |
           set -euo pipefail
           SCRIPT_PATH="scripts/prepare_offline_tree.sh"
-          if [ ! -f "$SCRIPT_PATH" ]; then
-            echo "::warning::Missing $SCRIPT_PATH at repository root; bootstrapping fallback script."
-            mkdir -p scripts
-            cat <<'EOF' > "$SCRIPT_PATH"
-          #!/usr/bin/env bash
-          set -euo pipefail
-          ORT_ANDROID_VERSION="${ORT_ANDROID_VERSION:-1.20.0}"
-
-          mkdir -p Source assets/models \
-            probe_android/app/src/main/java/com/ailiveband/probe \
-            probe_android/app/src/main/res/values
-
-          sources=(
-            "Source/Main.cpp" "Source/MainComponent.cpp" "Source/MainComponent.h"
-            "Source/PitchDetector.cpp" "Source/PitchDetector.h"
-            "Source/NoteTracker.cpp" "Source/NoteTracker.h"
-            "Source/Scheduler.cpp" "Source/Scheduler.h"
-            "Source/BandEngine.cpp" "Source/BandEngine.h"
-            "Source/ChordInference.cpp" "Source/ChordInference.h"
-            "Source/KeyEstimator.cpp" "Source/KeyEstimator.h"
-            "Source/TempoEstimator.cpp" "Source/TempoEstimator.h"
-            "Source/Arranger.h" "Source/LiveBandSessionController.h"
-            "Source/BandFrameTempoHelper.h" "Source/MusicVaeBridge.h" "Source/OfflineUnlock.h"
-            "Source/SoundFontSynth.cpp" "Source/SoundFontSynth.h"
-            "Source/Config.h" "Source/GMNames.h"
-          )
-          for f in "${sources[@]}"; do
-            [ -s "$f" ] || printf "// Scaffolded placeholder for %s\n" "$f" > "$f"
-          done
-
-          [ -s "probe_android/settings.gradle.kts" ] || cat <<SETTINGS > "probe_android/settings.gradle.kts"
-          pluginManagement {
-            repositories {
-              google()
-              mavenCentral()
-              gradlePluginPortal()
-            }
-          }
-          dependencyResolutionManagement {
-            repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-            repositories {
-              google()
-              mavenCentral()
-            }
-          }
-          rootProject.name = "UtakoeProbe"
-          include(":app")
-          SETTINGS
-
-          [ -s "probe_android/app/build.gradle.kts" ] || cat <<GRADLE > "probe_android/app/build.gradle.kts"
-          plugins {
-            id("com.android.application") version "8.5.2"
-          }
-          android {
-            namespace = "com.ailiveband.probe"
-            compileSdk = 34
-            defaultConfig {
-              applicationId = "com.ailiveband.probe"
-              minSdk = 29
-              targetSdk = 34
-              versionCode = 1
-              versionName = "1.0"
-            }
-            compileOptions {
-              sourceCompatibility = JavaVersion.VERSION_17
-              targetCompatibility = JavaVersion.VERSION_17
-            }
-          }
-          dependencies {
-            implementation("com.microsoft.onnxruntime:onnxruntime-android:${ORT_ANDROID_VERSION}")
-          }
-          GRADLE
-
-          [ -s "probe_android/app/src/main/res/values/strings.xml" ] || cat <<STRINGS > "probe_android/app/src/main/res/values/strings.xml"
-          <resources>
-            <string name="app_name">UtakoeProbe</string>
-          </resources>
-          STRINGS
-
-          [ -s "probe_android/app/src/main/AndroidManifest.xml" ] || cat <<MANIFEST > "probe_android/app/src/main/AndroidManifest.xml"
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <application android:label="@string/app_name" />
-          </manifest>
-          MANIFEST
-
-          [ -s "probe_android/app/src/main/java/com/ailiveband/probe/UtakoeProbeActivity.kt" ] || cat <<KOTLIN > "probe_android/app/src/main/java/com/ailiveband/probe/UtakoeProbeActivity.kt"
-          package com.ailiveband.probe
-          import android.app.Activity
-          class UtakoeProbeActivity : Activity()
-          KOTLIN
-
-          [ -s "CMakeLists.txt" ] || cat <<CMAKE > "CMakeLists.txt"
-          cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand LANGUAGES CXX)
-          option(IXWEBSOCKET_USE_TLS "Enable TLS in ixwebsocket" ON)
-          option(IXWEBSOCKET_USE_OPENSSL "Use OpenSSL in ixwebsocket" ON)
-          option(IXWEBSOCKET_USE_MBED_TLS "Use MbedTLS in ixwebsocket" OFF)
-          add_executable(AILiveBand Source/Main.cpp)
-          set_target_properties(AILiveBand PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/AILiveBand_artefacts/Release"
-          )
-          CMAKE
-          [ -s "AILiveBand.jucer" ] || cat <<JUCER > "AILiveBand.jucer"
-          <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT name="AILiveBand" projectType="guiapp">
-            <MODULES/>
-            <EXPORTFORMATS>
-              <ANDROIDSTUDIO/>
-            </EXPORTFORMATS>
-          </JUCERPROJECT>
-          JUCER
-          [ -s ".gitignore" ] || printf "build-*/\n.cache/\n*.tar.gz\n" > ".gitignore"
-          EOF
+          test -s "$SCRIPT_PATH" || { echo "::error::Missing or empty committed $SCRIPT_PATH"; exit 1; }
+          git ls-files --error-unmatch "$SCRIPT_PATH" >/dev/null
+          if grep -qE "Scaffolded placeholder for|bootstrap.*fallback" "$SCRIPT_PATH"; then
+            echo "::error::$SCRIPT_PATH appears to be a stub/fallback script"
+            exit 1
           fi
           chmod +x "$SCRIPT_PATH"
           bash "$SCRIPT_PATH"
@@ -266,6 +158,7 @@ jobs:
         run: |
           set -euo pipefail
           required=(
+            "scripts/prepare_offline_tree.sh"
             "Source/Main.cpp" "Source/MainComponent.cpp" "Source/MainComponent.h"
             "Source/PitchDetector.cpp" "Source/PitchDetector.h"
             "Source/NoteTracker.cpp" "Source/NoteTracker.h"
@@ -291,7 +184,7 @@ jobs:
           for f in "${required[@]}"; do
             test -s "$f" || { echo "::error::Missing or empty required file: $f"; exit 1; }
           done
-          tar -czf prepared-tree.tar.gz Source assets probe_android CMakeLists.txt AILiveBand.jucer .gitignore
+          tar -czf prepared-tree.tar.gz scripts Source assets probe_android CMakeLists.txt AILiveBand.jucer .gitignore
           echo "tree_hash=$(sha256sum prepared-tree.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
       - name: Upload prepared source tree
@@ -454,12 +347,16 @@ jobs:
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS -- /v:minimal
 
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          $buildRoot = (Resolve-Path "build-win").Path
           $appBinaries = Get-ChildItem -Path "build-win" -Recurse -Include "*.exe","*.dll","*.vst3" -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -notmatch "CMakeFiles|vcruntime|ucrt" }
 
           if ($appBinaries) {
             foreach ($item in $appBinaries) {
-              Copy-Item -Recurse -Force $item.FullName -Destination "dist-win/" -ErrorAction SilentlyContinue
+              $rel = [System.IO.Path]::GetRelativePath($buildRoot, $item.FullName)
+              $dest = Join-Path "dist-win" $rel
+              New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
+              Copy-Item -Recurse -Force $item.FullName -Destination $dest -ErrorAction SilentlyContinue
             }
           } else {
             Write-Warning "No .exe/.dll/.vst3 found; checking CMakeLists.txt for missing AILiveBand target."
@@ -468,14 +365,26 @@ jobs:
             $libs = Get-ChildItem -Path "build-win" -Recurse -Include "*.lib" -ErrorAction SilentlyContinue |
               Where-Object { $_.FullName -notmatch "CMakeFiles" }
             foreach ($item in $libs) {
-              Copy-Item -Recurse -Force $item.FullName -Destination "dist-win/" -ErrorAction SilentlyContinue
+              $rel = [System.IO.Path]::GetRelativePath($buildRoot, $item.FullName)
+              $dest = Join-Path "dist-win" $rel
+              New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
+              Copy-Item -Recurse -Force $item.FullName -Destination $dest -ErrorAction SilentlyContinue
             }
-            if (-not (Get-ChildItem -Path "dist-win" -ErrorAction SilentlyContinue)) {
+            if (-not (Get-ChildItem -Path "dist-win" -Recurse -ErrorAction SilentlyContinue)) {
               throw "No Release binaries (.exe/.dll/.vst3/.lib) found under build-win"
             }
           }
-          Get-ChildItem -Path "dist-win" | Select-Object Name, Length
-          Compress-Archive -Path dist-win/* -DestinationPath artifacts-windows.zip -Force
+          Get-ChildItem -Path "dist-win" -Recurse | Select-Object FullName, Length
+
+          python3 -c '
+          import os, zipfile
+          root = "dist-win"
+          with zipfile.ZipFile("artifacts-windows.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+              for base, _, files in os.walk(root):
+                  for name in files:
+                      full = os.path.join(base, name)
+                      zf.write(full, os.path.relpath(full, root))
+          '
       - uses: actions/upload-artifact@v4
         with: { name: AILiveBand-windows, path: artifacts-windows.zip }
 
@@ -554,7 +463,7 @@ jobs:
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
-      - name: Generate JUCE Android project, bundle offline assets, and build APK
+      - name: Generate JUCE Android project, bundle offline assets, and build signed release APK
         run: |
           set -euo pipefail
           python3 - "$PWD/AILiveBand.jucer" "$MODULES_DIR" <<'PYEOF'
@@ -621,13 +530,26 @@ jobs:
           sdk.dir=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}
           EOF
 
+          RELEASE_KS_PATH="$HOME/release.keystore"
+          HAS_RELEASE_SIGNING="false"
+          if [ -n "${RELEASE_KEYSTORE_B64}" ]; then
+            echo "$RELEASE_KEYSTORE_B64" | base64 -d > "$RELEASE_KS_PATH"
+            test -s "$RELEASE_KS_PATH"
+            test -n "${RELEASE_STORE_PASSWORD}"
+            test -n "${RELEASE_KEY_ALIAS}"
+            test -n "${RELEASE_KEY_PASSWORD}"
+            HAS_RELEASE_SIGNING="true"
+          else
+            echo "::warning::RELEASE_KEYSTORE_B64 not set; building unsigned/debug-fallback release artifact."
+          fi
+
           GRADLE_FILE="$PWD/Builds/Android/app/build.gradle"
           if [ ! -f "$GRADLE_FILE" ] && [ -f "$PWD/Builds/Android/app/build.gradle.kts" ]; then
             GRADLE_FILE="$PWD/Builds/Android/app/build.gradle.kts"
           fi
-          python3 - "$GRADLE_FILE" "$PWD/Builds/Android/gradle.properties" "${NDK_VERSION}" "${AFRINODE_LOW_RAM_SF2}" "$ANDROID_CMAKE" <<'PYEOF'
+          python3 - "$GRADLE_FILE" "$PWD/Builds/Android/gradle.properties" "${NDK_VERSION}" "${AFRINODE_LOW_RAM_SF2}" "$ANDROID_CMAKE" "$HAS_RELEASE_SIGNING" "$RELEASE_KS_PATH" <<'PYEOF'
           import pathlib, re, sys
-          gradle_path, props_path, ndk_ver, low_ram_sf2, cmake_path = sys.argv[1:6]
+          gradle_path, props_path, ndk_ver, low_ram_sf2, cmake_path, has_signing, ks_path = sys.argv[1:8]
           props = pathlib.Path(props_path)
           p_txt = props.read_text(encoding="utf-8") if props.exists() else ""
           required_props = [
@@ -668,20 +590,41 @@ jobs:
               + cmake_arg_line
           )
           txt = re.sub(r'(defaultConfig\s*\{)', r'\1' + inject, txt, count=1)
-          txt = re.sub(r'(release\s*\{)', r'\1\n            debuggable false\n            minifyEnabled true\n            shrinkResources true\n', txt, count=1)
+
+          if has_signing == "true":
+              signing_block = (
+                  '    signingConfigs {\n'
+                  '        release {\n'
+                  f'            storeFile file("{ks_path}")\n'
+                  '            storePassword System.getenv("RELEASE_STORE_PASSWORD")\n'
+                  '            keyAlias System.getenv("RELEASE_KEY_ALIAS")\n'
+                  '            keyPassword System.getenv("RELEASE_KEY_PASSWORD")\n'
+                  '        }\n'
+                  '    }\n'
+              )
+              if "signingConfigs {" not in txt:
+                  txt = re.sub(r'(buildTypes\s*\{)', signing_block + r'\1', txt, count=1)
+              txt = re.sub(
+                  r'(release\s*\{)',
+                  r'\1\n            debuggable false\n            minifyEnabled true\n            shrinkResources true\n            signingConfig signingConfigs.release\n',
+                  txt,
+                  count=1,
+              )
+          else:
+              txt = re.sub(r'(release\s*\{)', r'\1\n            debuggable false\n            minifyEnabled true\n            shrinkResources true\n', txt, count=1)
+
           gf.write_text(txt, encoding="utf-8")
           PYEOF
-
-          if [ -n "${RELEASE_KEYSTORE_B64}" ]; then
-            echo "$RELEASE_KEYSTORE_B64" | base64 -d > "$HOME/release.keystore"
-            test -s "$HOME/release.keystore"
-          fi
 
           cd "$PWD/Builds/Android"
           chmod +x gradlew || true
           GRADLE_CMD="./gradlew"
           [ -x "./gradlew" ] || GRADLE_CMD="gradle"
-          $GRADLE_CMD --no-daemon --stacktrace assembleDebug
+          $GRADLE_CMD --no-daemon --stacktrace assembleRelease
+
+      - name: Remove decoded release keystore
+        if: always()
+        run: rm -f "$HOME/release.keystore"
 
       - name: Collect Android APKs
         run: |
