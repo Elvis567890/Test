@@ -973,7 +973,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v67-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v68-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -1075,18 +1075,35 @@ jobs:
           ANDROID_CMAKE="$PWD/Builds/Android/app/CMakeLists.txt"
           rm -f "$PWD/Builds/Android/app/juce_jni_stub.cpp"
           if [ -f "$ANDROID_CMAKE" ] && grep -q "juce_jni" "$ANDROID_CMAKE"; then
-            python3 - "$ANDROID_CMAKE" <<'PYEOF'
+            python3 - "$ANDROID_CMAKE" "$PWD/Source" <<'PYEOF'
           import pathlib, sys
           cmake_path = pathlib.Path(sys.argv[1])
+          src_dir = pathlib.Path(sys.argv[2])
           txt = cmake_path.read_text(encoding="utf-8")
-          patch = (
-              '\nif(TARGET juce_jni)\n'
-              '  set_target_properties(juce_jni PROPERTIES LINKER_LANGUAGE CXX)\n'
-              'endif()\n'
-          )
+
           if "LINKER_LANGUAGE CXX" not in txt:
-              txt += patch
-              cmake_path.write_text(txt, encoding="utf-8")
+              txt += (
+                  '\nif(TARGET juce_jni)\n'
+                  '  set_target_properties(juce_jni PROPERTIES LINKER_LANGUAGE CXX)\n'
+                  'endif()\n'
+              )
+
+          extra_srcs = sorted(
+              p.as_posix() for p in src_dir.glob("*.cpp")
+              if p.name not in ("Main.cpp", "MainComponent.cpp")
+          )
+          if extra_srcs and "AILIVEBAND_EXTRA_SOURCES" not in txt:
+              joined = "\n    ".join(extra_srcs)
+              txt += (
+                  '\nif(TARGET juce_jni)\n'
+                  '  set(AILIVEBAND_EXTRA_SOURCES\n'
+                  f'    {joined}\n'
+                  '  )\n'
+                  '  target_sources(juce_jni PRIVATE ${AILIVEBAND_EXTRA_SOURCES})\n'
+                  'endif()\n'
+              )
+
+          cmake_path.write_text(txt, encoding="utf-8")
           PYEOF
           fi
 
