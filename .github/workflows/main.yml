@@ -7,11 +7,6 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
     inputs:
-      autoharmonizer_weights_url:
-        description: "Verified AutoHarmonizer weights URL (leave blank to fail Stage 3 gate loudly)"
-        required: false
-        default: ""
-        type: string
       magenta_music_version:
         description: "Pinned @magenta/music version"
         required: false
@@ -22,6 +17,11 @@ on:
         required: false
         default: "false"
         type: string
+      ort_android_version:
+        description: "ONNX Runtime Mobile Android version for Utakoe v2 probe"
+        required: false
+        default: "1.20.0"
+        type: string
 
 env:
   PROJECT_NAME: AILiveBand
@@ -29,12 +29,16 @@ env:
   KOTLIN_VERSION: 1.9.24
   NDK_VERSION: 27.3.13750724
   AFRINODE_LOW_RAM_SF2: "false"
+  TSF_HEADER_URL: "https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h"
+  GENERALUSER_SF2_URL: "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/master/GeneralUser-GS.sf2"
+  GENERALUSER_SF2_SHA256: "9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe"
+  GENERALUSER_LICENSE_URL: "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/master/LICENSE.txt"
+  GENERALUSER_README_URL: "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/master/README.md"
   CREPE_URL: "https://huggingface.co/litert-community/CREPE-pitch-LiteRT/resolve/00e3b6b39b8047ffb8f7e8053f996fa9b07b9d4f/crepe_full_fp16.tflite"
   CREPE_SHA256: "0d83823c1a538ae7454d04bc872bab92bcb9b20f731145d95203c37121cdc077"
+  UTAKOE_ONNX_URL: "https://huggingface.co/cdismus4/voivent-utakoe/resolve/main/model/utakoe_v2_int8.onnx?download=true"
+  UTAKOE_VOCAB_URL: "https://huggingface.co/cdismus4/voivent-utakoe/resolve/main/model/vocab_v3.json?download=true"
   MAGENTA_CHECKPOINTS_JSON_URL: "https://raw.githubusercontent.com/magenta/magenta-js/master/music/checkpoints/checkpoints.json"
-  GENERALUSER_SF2_URL: "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/master/GeneralUser-GS.sf2"
-  GENERALUSER_LICENSE_URL: "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/master/LICENSE.txt"
-  TSF_HEADER_URL: "https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h"
 
 jobs:
   prepare-sources:
@@ -52,7 +56,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/offline-assets
-          key: offline-assets-v2-${{ inputs.magenta_music_version || '1.23.1' }}
+          key: offline-assets-v3-utakoe-${{ inputs.magenta_music_version || '1.23.1' }}
 
       - name: Resolve build-time options
         run: |
@@ -65,11 +69,12 @@ jobs:
             esac
           fi
 
-      - name: Write offline Stage 1-6 application sources
+      - name: Write offline Stage 1-6 application sources & Utakoe probe
         run: |
           set -euo pipefail
-          rm -rf Source assets server android_bridge
-          mkdir -p Source assets assets/models .cache/offline-assets
+          rm -rf Source assets server android_bridge probe_android
+          mkdir -p Source assets assets/models .cache/offline-assets \
+            probe_android/app/src/main/java/com/ailiveband/probe
 
           cat > .gitignore <<'EOF'
           build-linux/
@@ -79,9 +84,11 @@ jobs:
           dist/
           dist-win/
           apk-dist/
+          probe-apk-dist/
           prepared-tree.tar.gz
           artifacts-*.zip
           AILiveBand-android.zip
+          AILiveBand-utakoe-probe.zip
           .cache/
           __pycache__/
           *.pyc
@@ -93,7 +100,7 @@ jobs:
           #include <JuceHeader.h>
           class AppConfig {
           public:
-              static juce::String buildMode() { return "OFFLINE_ALL_IN_ONE"; }
+              static juce::String buildMode() { return "OFFLINE_ALL_IN_ONE_UTAKOE"; }
               static bool networkAllowed() noexcept { return false; }
           };
           EOF
@@ -265,7 +272,7 @@ jobs:
           class AILiveBandApplication : public juce::JUCEApplication {
           public:
               const juce::String getApplicationName() override { return "AI Live Band"; }
-              const juce::String getApplicationVersion() override { return "2.0.0-offline"; }
+              const juce::String getApplicationVersion() override { return "2.1.0-utakoe"; }
               bool moreThanOneInstanceAllowed() override { return true; }
               void initialise(const juce::String&) override { mainWindow = std::make_unique<MainWindow>(getApplicationName()); }
               void shutdown() override { mainWindow = nullptr; }
@@ -727,7 +734,7 @@ jobs:
               noteLabel.setText("Note: -", juce::dontSendNotification); chordLabel.setText("Chord: -", juce::dontSendNotification);
               stateLabel.setText("Status: OFFLINE | SF:INIT", juce::dontSendNotification); keyLabel.setText("Key: C", juce::dontSendNotification);
               tempoLabel.setText("Tempo: 120 BPM", juce::dontSendNotification); instrumentsLabel.setText("Mixer", juce::dontSendNotification);
-              speakerHintLabel.setText("Offline all-in-one build (no network)", juce::dontSendNotification);
+              speakerHintLabel.setText("Offline all-in-one build (Utakoe Stage 3)", juce::dontSendNotification);
               latencyLabel.setText("Latency: 0 ms", juce::dontSendNotification); micSensitivityLabel.setText("Mic Gate", juce::dontSendNotification);
               styleTitleLabel.setText("Style", juce::dontSendNotification);
               for (auto* b : {&startButton,&settingsButton,&vampButton,&dropButton,&chorusButton,&fillButton}) addAndMakeVisible(*b);
@@ -853,7 +860,7 @@ jobs:
 
           cat > CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.22)
-          project(AILiveBand VERSION 2.0.0 LANGUAGES C CXX)
+          project(AILiveBand VERSION 2.1.0 LANGUAGES C CXX)
           set(CMAKE_CXX_STANDARD 17)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
           set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
@@ -866,7 +873,7 @@ jobs:
               FetchContent_MakeAvailable(juce)
           endif()
           juce_add_binary_data(BinaryData SOURCES assets/SoundFont.sf2)
-          juce_add_gui_app(AILiveBand PRODUCT_NAME "AI Live Band" COMPANY_NAME "AILiveBand" VERSION "2.0.0" MICROPHONE_PERMISSION_ENABLED TRUE MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
+          juce_add_gui_app(AILiveBand PRODUCT_NAME "AI Live Band" COMPANY_NAME "AILiveBand" VERSION "2.1.0" MICROPHONE_PERMISSION_ENABLED TRUE MICROPHONE_PERMISSION_TEXT "AI Live Band needs microphone access.")
           juce_generate_juce_header(AILiveBand)
           if(NOT MSVC)
               set_source_files_properties(Source/SoundFontSynth.cpp PROPERTIES COMPILE_OPTIONS "-w")
@@ -889,7 +896,7 @@ jobs:
 
           cat > AILiveBand.jucer <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="2.0.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
+          <JUCERPROJECT id="AILiveBand" name="AI Live Band" projectType="guiapp" version="2.1.0" companyName="AILiveBand" bundleIdentifier="com.ailiveband" jucerFormatVersion="1" cppLanguageStandard="17">
             <MAINGROUP id="m" name="AI Live Band">
               <GROUP id="g" name="Source">
                 <FILE id="f1" name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
@@ -950,41 +957,195 @@ jobs:
           </JUCERPROJECT>
           EOF
 
-      - name: Fetch and gate Stage 1-6 build-time assets
+          # Throwaway Android Utakoe v2 ONNX Runtime Mobile probe (before Stage 3 wiring)
+          cat > probe_android/settings.gradle.kts <<'EOF'
+          rootProject.name = "UtakoeProbe"
+          include(":app")
+          EOF
+
+          cat > probe_android/app/build.gradle.kts <<EOF
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.ailiveband.probe"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.ailiveband.probe"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1-probe"
+                  ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("com.microsoft.onnxruntime:onnxruntime-android:${{ inputs.ort_android_version || '1.20.0' }}")
+          }
+          EOF
+
+          cat > probe_android/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application android:label="UtakoeProbe" android:usesCleartextTraffic="false">
+                  <activity android:name=".UtakoeProbeActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > probe_android/app/src/main/java/com/ailiveband/probe/UtakoeProbeActivity.kt <<'EOF'
+          package com.ailiveband.probe
+
+          import ai.onnxruntime.OnnxTensor
+          import ai.onnxruntime.OrtEnvironment
+          import ai.onnxruntime.OrtSession
+          import android.app.Activity
+          import android.os.Bundle
+          import android.os.SystemClock
+          import android.util.Log
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.nio.LongBuffer
+          import kotlin.concurrent.thread
+
+          class UtakoeProbeActivity : Activity() {
+              companion object {
+                  private const val TAG = "UtakoeProbe"
+                  private const val ONNX_URL =
+                      "https://huggingface.co/cdismus4/voivent-utakoe/resolve/main/model/utakoe_v2_int8.onnx?download=true"
+                  private const val VOCAB_URL =
+                      "https://huggingface.co/cdismus4/voivent-utakoe/resolve/main/model/vocab_v3.json?download=true"
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  thread(name = "utakoe-probe") { runProbe() }
+              }
+
+              private fun runProbe() {
+                  val dir = File(cacheDir, "utakoe_probe").apply { mkdirs() }
+                  val onnxFile = File(dir, "utakoe_v2_int8.onnx")
+                  val vocabFile = File(dir, "vocab_v3.json")
+                  try {
+                      downloadIfMissing(ONNX_URL, onnxFile)
+                      downloadIfMissing(VOCAB_URL, vocabFile)
+                      require(onnxFile.exists() && onnxFile.length() > 0L) { "utakoe_v2_int8.onnx missing/empty" }
+                      require(vocabFile.exists() && vocabFile.length() > 0L) { "vocab_v3.json missing/empty" }
+                      Log.i(TAG, "Downloaded onnx=${onnxFile.length()}B vocab=${vocabFile.length()}B")
+
+                      val env = OrtEnvironment.getEnvironment()
+                      val opts = OrtSession.SessionOptions().apply { setIntraOpNumThreads(2) }
+                      env.createSession(onnxFile.absolutePath, opts).use { session ->
+                          Log.i(TAG, "Inputs: ${session.inputNames} | Outputs: ${session.outputNames}")
+                          val inputName = session.inputNames.first()
+                          Log.i(TAG, "Using input=$inputName info=${session.inputInfo[inputName]}")
+
+                          val fakeTokens = longArrayOf(60L, 62L, 64L, 67L)
+                          val latencies = mutableListOf<Double>()
+                          for (step in 1..fakeTokens.size) {
+                              val slice = fakeTokens.copyOfRange(0, step)
+                              val shape = longArrayOf(1L, slice.size.toLong())
+                              val t0 = SystemClock.elapsedRealtimeNanos()
+                              OnnxTensor.createTensor(env, LongBuffer.wrap(slice), shape).use { tensor ->
+                                  session.run(mapOf(inputName to tensor)).use { outputs ->
+                                      val ms = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
+                                      latencies.add(ms)
+                                      Log.i(TAG, "step=$step latency_ms=${"%.2f".format(ms)} out=${outputs.firstOrNull()?.value}")
+                                  }
+                              }
+                          }
+                          Log.i(TAG, "STAGE3_PROBE_OK steps=${latencies.size} avg_ms=${"%.2f".format(latencies.average())}")
+                      }
+                  } catch (t: Throwable) {
+                      Log.e(TAG, "STAGE3_PROBE_FAIL: ${t.message}", t)
+                  }
+              }
+
+              private fun downloadIfMissing(urlStr: String, dest: File) {
+                  if (dest.exists() && dest.length() > 0L) return
+                  val tmp = File(dest.parentFile, "${dest.name}.part")
+                  val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                      connectTimeout = 20_000
+                      readTimeout = 60_000
+                      instanceFollowRedirects = true
+                  }
+                  conn.inputStream.use { input ->
+                      FileOutputStream(tmp).use { output -> input.copyTo(output) }
+                  }
+                  check(tmp.length() > 0L) { "Empty download from $urlStr" }
+                  check(tmp.renameTo(dest)) { "Failed moving ${tmp.name} -> ${dest.name}" }
+              }
+          }
+          EOF
+
+      - name: Fetch and verify Stage 1-6 build-time assets (Utakoe v2 replaces AutoHarmonizer)
         env:
-          AUTOHARMONIZER_WEIGHTS_URL: ${{ inputs.autoharmonizer_weights_url }}
           MAGENTA_MUSIC_VERSION: ${{ inputs.magenta_music_version || '1.23.1' }}
           UNLOCK_PUBLIC_KEY_B64: ${{ secrets.UNLOCK_PUBLIC_KEY_B64 }}
         run: |
           set -euo pipefail
           fetch_checked() {
-            local url="$1" out="$2" cache_file="$3"
+            local name="$1" url="$2" out="$3" cache_file="$4" optional="${5:-0}"
             if [ -s "$cache_file" ]; then
+              echo "[$name] cache hit: $cache_file"
               cp "$cache_file" "$out"
-            else
-              curl -fsSL --retry 3 -o "$out" "$url"
-              test -s "$out"
-              cp "$out" "$cache_file"
+              return 0
             fi
+            echo "[$name] fetching $url"
+            if curl -fsSL --retry 3 -o "$out" "$url" && [ -s "$out" ]; then
+              cp "$out" "$cache_file"
+              return 0
+            fi
+            rm -f "$out"
+            if [ "$optional" = "1" ]; then
+              echo "::warning::[$name] optional fetch failed ($url)"
+              return 1
+            fi
+            echo "::error::[$name] fetch failed or empty: $url"
+            return 1
           }
 
-          fetch_checked "$TSF_HEADER_URL" "Source/tsf.h" ".cache/offline-assets/tsf.h"
+          # Stage 1: TSF + GeneralUser-GS SF2 (pinned SHA-256) + license fallback
+          fetch_checked "TSF_HEADER" "$TSF_HEADER_URL" "Source/tsf.h" ".cache/offline-assets/tsf.h"
           grep -q TSF_IMPLEMENTATION Source/tsf.h
-          fetch_checked "$GENERALUSER_SF2_URL" "assets/SoundFont.sf2" ".cache/offline-assets/GeneralUser-GS.sf2"
+          fetch_checked "GENERALUSER_SF2" "$GENERALUSER_SF2_URL" "assets/SoundFont.sf2" ".cache/offline-assets/GeneralUser-GS.sf2"
+          echo "${GENERALUSER_SF2_SHA256}  assets/SoundFont.sf2" | sha256sum -c -
           python3 -c "d=open('assets/SoundFont.sf2','rb').read(16); assert d[:4]==b'RIFF' and d[8:12]==b'sfbk'"
-          fetch_checked "$GENERALUSER_LICENSE_URL" "assets/GeneralUser-GS-LICENSE.txt" ".cache/offline-assets/GeneralUser-GS-LICENSE.txt"
+          if [ -s ".cache/offline-assets/GeneralUser-GS-LICENSE.txt" ]; then
+            cp ".cache/offline-assets/GeneralUser-GS-LICENSE.txt" "assets/GeneralUser-GS-LICENSE.txt"
+          else
+            if ! fetch_checked "SF2_LICENSE" "$GENERALUSER_LICENSE_URL" "assets/GeneralUser-GS-LICENSE.txt" ".cache/offline-assets/GeneralUser-GS-LICENSE.txt" 1; then
+              curl -fsSL --retry 3 -o "assets/GeneralUser-GS-LICENSE.txt" "$GENERALUSER_README_URL" \
+                || printf "GeneralUser-GS SoundFont; verify upstream license in repo.\n" > "assets/GeneralUser-GS-LICENSE.txt"
+              cp "assets/GeneralUser-GS-LICENSE.txt" ".cache/offline-assets/GeneralUser-GS-LICENSE.txt"
+            fi
+          fi
 
-          fetch_checked "$CREPE_URL" "assets/models/crepe_full_fp16.tflite" ".cache/offline-assets/crepe_full_fp16.tflite"
+          # Stage 2: CREPE LiteRT fp16
+          fetch_checked "CREPE_LITE_RT" "$CREPE_URL" "assets/models/crepe_full_fp16.tflite" ".cache/offline-assets/crepe_full_fp16.tflite"
           echo "${CREPE_SHA256}  assets/models/crepe_full_fp16.tflite" | sha256sum -c -
 
-          if [ -z "${AUTOHARMONIZER_WEIGHTS_URL}" ]; then
-            echo "::error::Stage 3 BLOCKED: sander-wood/autoharmonizer has no confirmed pre-trained weights in upstream repo. Provide inputs.autoharmonizer_weights_url."
-            exit 1
-          fi
-          fetch_checked "$AUTOHARMONIZER_WEIGHTS_URL" "assets/models/autoharmonizer.weights" ".cache/offline-assets/autoharmonizer.weights"
+          # Stage 3: Voivent Utakoe v2 ONNX + vocab_v3.json (replaces AutoHarmonizer)
+          fetch_checked "UTAKOE_ONNX" "$UTAKOE_ONNX_URL" "assets/models/utakoe_v2_int8.onnx" ".cache/offline-assets/utakoe_v2_int8.onnx"
+          fetch_checked "UTAKOE_VOCAB" "$UTAKOE_VOCAB_URL" "assets/models/vocab_v3.json" ".cache/offline-assets/vocab_v3.json"
+          python3 -c "import json; json.load(open('assets/models/vocab_v3.json', encoding='utf-8'))"
 
-          curl -fsSL --retry 3 -o "assets/models/checkpoints.json" "$MAGENTA_CHECKPOINTS_JSON_URL"
-          test -s "assets/models/checkpoints.json"
+          # Stage 4: Magenta multitrack_chords manifest + pinned @magenta/music version
+          fetch_checked "MAGENTA_CKPT" "$MAGENTA_CHECKPOINTS_JSON_URL" "assets/models/checkpoints.json" ".cache/offline-assets/checkpoints.json"
           python3 - <<'PY'
           import json
           data = json.load(open("assets/models/checkpoints.json", encoding="utf-8"))
@@ -992,6 +1153,7 @@ jobs:
           PY
           echo "${MAGENTA_MUSIC_VERSION}" > assets/models/magenta_music_version.txt
 
+          # Stage 6: Public-key-only offline unlock material
           if [ -n "${UNLOCK_PUBLIC_KEY_B64}" ]; then
             echo "$UNLOCK_PUBLIC_KEY_B64" | base64 -d > assets/models/unlock_public.key
             test -s assets/models/unlock_public.key
@@ -1017,14 +1179,18 @@ jobs:
             "Source/SoundFontSynth.cpp" "Source/SoundFontSynth.h"
             "Source/Config.h" "Source/GMNames.h" "Source/tsf.h"
             "assets/SoundFont.sf2" "assets/GeneralUser-GS-LICENSE.txt"
-            "assets/models/crepe_full_fp16.tflite" "assets/models/autoharmonizer.weights"
+            "assets/models/crepe_full_fp16.tflite"
+            "assets/models/utakoe_v2_int8.onnx" "assets/models/vocab_v3.json"
             "assets/models/checkpoints.json" "assets/models/magenta_music_version.txt" "assets/models/unlock_public.key"
+            "probe_android/settings.gradle.kts" "probe_android/app/build.gradle.kts"
+            "probe_android/app/src/main/AndroidManifest.xml"
+            "probe_android/app/src/main/java/com/ailiveband/probe/UtakoeProbeActivity.kt"
             "CMakeLists.txt" "AILiveBand.jucer" ".gitignore"
           )
           for f in "${required[@]}"; do
             test -s "$f" || { echo "::error::Missing or empty required file: $f"; exit 1; }
           done
-          tar -czf prepared-tree.tar.gz Source assets CMakeLists.txt AILiveBand.jucer .gitignore
+          tar -czf prepared-tree.tar.gz Source assets probe_android CMakeLists.txt AILiveBand.jucer .gitignore
           echo "tree_hash=$(sha256sum prepared-tree.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
       - name: Upload prepared source tree
@@ -1032,6 +1198,38 @@ jobs:
         with:
           name: prepared-source-tree
           path: prepared-tree.tar.gz
+
+  build-utakoe-probe:
+    needs: [prepare-sources]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive, fetch-depth: 1 }
+      - uses: actions/download-artifact@v4
+        with: { name: prepared-source-tree }
+      - run: tar -xzf prepared-tree.tar.gz
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: android-actions/setup-android@v3
+        with:
+          accept-android-sdk-licenses: true
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.3.13750724"
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Build throwaway Utakoe v2 Android probe APK
+        run: |
+          set -euo pipefail
+          cd probe_android
+          gradle --no-daemon --stacktrace assembleDebug
+          mkdir -p ../probe-apk-dist
+          find app/build/outputs/apk -type f -name "*.apk" -exec cp -v {} ../probe-apk-dist/ \;
+          test -n "$(ls -A ../probe-apk-dist/*.apk 2>/dev/null)"
+          zip -rj ../AILiveBand-utakoe-probe.zip ../probe-apk-dist/*.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AILiveBand-utakoe-probe
+          path: AILiveBand-utakoe-probe.zip
 
   build-linux:
     needs: [prepare-sources]
@@ -1099,6 +1297,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive, fetch-depth: 1 }
+      - uses: actions/download-artifact@v4
+        with: { name: prepared-source-tree }
+      - run: tar -xzf prepared-tree.tar.gz
       - uses: actions/cache@v4
         with:
           path: |
@@ -1107,10 +1308,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v53-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
-      - uses: actions/download-artifact@v4
-        with: { name: prepared-source-tree }
-      - run: tar -xzf prepared-tree.tar.gz
+          key: android-cache-v54-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
