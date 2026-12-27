@@ -74,8 +74,17 @@ jobs:
           ORT_ANDROID_VERSION: ${{ inputs.ort_android_version || '1.20.0' }}
         run: |
           set -euo pipefail
-          chmod +x scripts/prepare_offline_tree.sh
-          bash scripts/prepare_offline_tree.sh
+          SCRIPT_PATH="scripts/prepare_offline_tree.sh"
+          if [ ! -f "$SCRIPT_PATH" ]; then
+            echo "::error::Missing $SCRIPT_PATH at repository root."
+            pwd
+            ls -la
+            git status --short || true
+            find . -maxdepth 4 -iname "*prepare*offline*" -o -iname "*.sh" || true
+            exit 1
+          fi
+          chmod +x "$SCRIPT_PATH"
+          bash "$SCRIPT_PATH"
 
       - name: Fetch and verify Stage 1-6 build-time assets (Utakoe v2 replaces AutoHarmonizer)
         env:
@@ -298,8 +307,7 @@ jobs:
           accept-android-sdk-licenses: true
           packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.3.13750724"
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
+        with: { gradle-version: '8.7' }
       - name: Install Android host dependencies
         run: |
           set -euo pipefail
