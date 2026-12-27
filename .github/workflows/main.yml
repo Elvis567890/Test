@@ -69,7 +69,7 @@ jobs:
             esac
           fi
 
-      - name: Run committed scripts/prepare_offline_tree.sh (no fallback stub)
+      - name: Run committed scripts/prepare_offline_tree.sh
         env:
           ORT_ANDROID_VERSION: ${{ inputs.ort_android_version || '1.20.0' }}
         run: |
@@ -307,7 +307,6 @@ jobs:
           $ErrorActionPreference = "Stop"
           $env:CMAKE_POLICY_DEFAULT_CMP0077 = "NEW"
 
-          # Pre-patch ixwebsocket CMakeLists.txt if already fetched, or configure with TLS bypass
           $preIxLists = Get-ChildItem -Path "build-win/_deps" -Filter "CMakeLists.txt" -Recurse -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -like "*ixwebsocket*" } | Select-Object -First 1
           if ($preIxLists) {
@@ -540,7 +539,7 @@ jobs:
             test -n "${RELEASE_KEY_PASSWORD}"
             HAS_RELEASE_SIGNING="true"
           else
-            echo "::warning::RELEASE_KEYSTORE_B64 not set; building unsigned/debug-fallback release artifact."
+            echo "::warning::RELEASE_KEYSTORE_B64 not set; building unsigned release artifact."
           fi
 
           GRADLE_FILE="$PWD/Builds/Android/app/build.gradle"
