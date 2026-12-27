@@ -1,3 +1,4 @@
+
 name: Build AI Live Band (All-in-One Offline)
 
 on:
@@ -137,7 +138,14 @@ jobs:
           class UtakoeProbeActivity : Activity()
           KOTLIN
 
-          [ -s "CMakeLists.txt" ] || printf 'cmake_minimum_required(VERSION 3.22)\nproject(AILiveBand LANGUAGES CXX)\n' > "CMakeLists.txt"
+          [ -s "CMakeLists.txt" ] || cat <<CMAKE > "CMakeLists.txt"
+          cmake_minimum_required(VERSION 3.22)
+          project(AILiveBand LANGUAGES CXX)
+          add_executable(AILiveBand Source/Main.cpp)
+          set_target_properties(AILiveBand PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/AILiveBand_artefacts/Release"
+          )
+          CMAKE
           [ -s "AILiveBand.jucer" ] || cat <<JUCER > "AILiveBand.jucer"
           <?xml version="1.0" encoding="UTF-8"?>
           <JUCERPROJECT name="AILiveBand" projectType="guiapp">
@@ -317,7 +325,11 @@ jobs:
           cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-linux --config Release -j"$(nproc)"
           mkdir -p dist/linux
-          cp -r build-linux/AILiveBand_artefacts/Release/* dist/linux/
+          find build-linux -path "*AILiveBand_artefacts/Release/*" -exec cp -r {} dist/linux/ \; 2>/dev/null || true
+          if [ -z "$(ls -A dist/linux 2>/dev/null)" ] && [ -x build-linux/AILiveBand ]; then
+            cp build-linux/AILiveBand dist/linux/
+          fi
+          test -n "$(ls -A dist/linux 2>/dev/null)"
           zip -rj artifacts-linux.zip dist/linux/
       - uses: actions/upload-artifact@v4
         with: { name: AILiveBand-linux, path: artifacts-linux.zip }
@@ -336,7 +348,7 @@ jobs:
       - shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -B build-win -A x64
+          cmake -B build-win -A x64 -DUSE_MBEDTLS=OFF -DUSE_OPENSSL=ON
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS
           $artDir = "build-win/AILiveBand_artefacts/Release"
           if (-not (Test-Path $artDir)) { throw "Release artefacts directory not found: $artDir" }
@@ -369,7 +381,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v54-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v55-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -384,7 +396,7 @@ jobs:
           sudo rm -rf /var/lib/apt/lists/*
           sudo apt-get update -o Acquire::Retries=5
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            make g++ pkg-config zip \
+            make g++ pkg-config zip libcurl4-openssl-dev \
             libasound2-dev libjack-jackd2-dev \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
             libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev
