@@ -439,8 +439,8 @@ jobs:
           include(":app")
           """,
               "probe_android/app/build.gradle.kts": f"""plugins {{
-            id("com.android.application") version "8.5.2" apply false
-            id("org.jetbrains.kotlin.android") version "{kotlin_ver}" apply false
+            id("com.android.application") version "8.5.2"
+            id("org.jetbrains.kotlin.android") version "{kotlin_ver}"
           }}
           android {{
             namespace = "com.ailiveband.probe"
@@ -504,9 +504,11 @@ jobs:
             </MAINGROUP>
             <MODULES>
               <MODULE id="juce_core" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+              <MODULE id="juce_data_structures" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
               <MODULE id="juce_events" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
               <MODULE id="juce_graphics" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
               <MODULE id="juce_gui_basics" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+              <MODULE id="juce_gui_extra" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
               <MODULE id="juce_audio_basics" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
               <MODULE id="juce_audio_devices" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
               <MODULE id="juce_audio_formats" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
@@ -810,7 +812,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v62-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v63-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -881,7 +883,7 @@ jobs:
           PYEOF
 
           rm -rf "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/app/build.gradle.kts" "$PWD/Builds/Android/app/.cxx"
-          "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
+          "$PROJUCER_BIN" --resave --fix-missing-dependencies "$PWD/AILiveBand.jucer"
 
           mkdir -p "$PWD/Builds/Android/app/src/main/res/values"
           if [ ! -f "$PWD/Builds/Android/app/src/main/res/values/strings.xml" ]; then
