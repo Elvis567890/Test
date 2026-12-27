@@ -974,7 +974,7 @@ jobs:
             .cache/juce-src
             .cache/projucer-bin
             .cache/ixwebsocket-src
-          key: android-cache-v70-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v71-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -1085,6 +1085,34 @@ jobs:
               p.write_text(txt, encoding="utf-8")
           PYEOF
           fi
+
+          python3 - "$PWD/Source/Arranger.cpp" <<'PYEOF'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          if p.exists():
+              txt = p.read_text(encoding="utf-8")
+              orig = txt
+              if "ix::IXWebSocketSendData" in txt and "#include <vector>" not in txt:
+                  txt = "#include <vector>\n" + txt
+              txt = re.sub(
+                  r'ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^;]+?)\s*\)\s*;\s*\n(\s*)uint8_t\s*\*\s*(\w+)\s*=\s*reinterpret_cast<uint8_t\s*\*\s*>\(\s*\1\.data\(\)\s*\)\s*;',
+                  r'std::vector<uint8_t> \1Buf(\2);\n\3uint8_t* \4 = \1Buf.data();',
+                  txt,
+              )
+              txt = re.sub(
+                  r'sendBinary\(\s*(\w+)packet\s*\)',
+                  r'sendBinary(ix::IXWebSocketSendData(\1Buf))',
+                  txt,
+              )
+              txt = re.sub(
+                  r'\b(sendBinary|send)\(\s*packet\s*\)',
+                  r'\1(ix::IXWebSocketSendData(packetBuf))',
+                  txt,
+              )
+              if txt != orig:
+                  p.write_text(txt, encoding="utf-8")
+                  print("Patched Source/Arranger.cpp IXWebSocketSendData buffer handling")
+          PYEOF
 
           ANDROID_CMAKE="$PWD/Builds/Android/app/CMakeLists.txt"
           rm -f "$PWD/Builds/Android/app/juce_jni_stub.cpp"
