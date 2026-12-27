@@ -973,7 +973,8 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v68-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+            .cache/ixwebsocket-src
+          key: android-cache-v69-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -1072,13 +1073,27 @@ jobs:
           EOF
           fi
 
+          ANDROID_MANIFEST="$PWD/Builds/Android/app/src/main/AndroidManifest.xml"
+          if [ -f "$ANDROID_MANIFEST" ] && ! grep -q "android.permission.INTERNET" "$ANDROID_MANIFEST"; then
+            python3 - "$ANDROID_MANIFEST" <<'PYEOF'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = p.read_text(encoding="utf-8")
+          perm = '    <uses-permission android:name="android.permission.INTERNET" />\n'
+          if "<manifest" in txt:
+              txt = re.sub(r'(<manifest[^>]*>)', r'\1\n' + perm, txt, count=1)
+              p.write_text(txt, encoding="utf-8")
+          PYEOF
+          fi
+
           ANDROID_CMAKE="$PWD/Builds/Android/app/CMakeLists.txt"
           rm -f "$PWD/Builds/Android/app/juce_jni_stub.cpp"
           if [ -f "$ANDROID_CMAKE" ] && grep -q "juce_jni" "$ANDROID_CMAKE"; then
-            python3 - "$ANDROID_CMAKE" "$PWD/Source" <<'PYEOF'
+            python3 - "$ANDROID_CMAKE" "$PWD/Source" "$PWD/.cache/ixwebsocket-src" <<'PYEOF'
           import pathlib, sys
           cmake_path = pathlib.Path(sys.argv[1])
           src_dir = pathlib.Path(sys.argv[2])
+          ix_cache = pathlib.Path(sys.argv[3]).as_posix()
           txt = cmake_path.read_text(encoding="utf-8")
 
           if "LINKER_LANGUAGE CXX" not in txt:
@@ -1102,6 +1117,62 @@ jobs:
                   '  target_sources(juce_jni PRIVATE ${AILIVEBAND_EXTRA_SOURCES})\n'
                   'endif()\n'
               )
+
+          if "AILIVEBAND_IXWEBSOCKET_PATCH" not in txt:
+              txt += f'''
+          # AILIVEBAND_IXWEBSOCKET_PATCH
+          if(TARGET juce_jni)
+            include(FetchContent)
+            set(USE_TLS OFF CACHE BOOL "" FORCE)
+            set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+            set(IXWEBSOCKET_INSTALL OFF CACHE BOOL "" FORCE)
+            FetchContent_Declare(
+              ixwebsocket
+              GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+              GIT_TAG v11.4.5
+              SOURCE_DIR "{ix_cache}"
+            )
+            FetchContent_GetProperties(ixwebsocket)
+            if(NOT ixwebsocket_POPULATED)
+              FetchContent_Populate(ixwebsocket)
+              set(_ix_srcs
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXNetSystem.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXSocket.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXSocketFactory.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXSocketConnect.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXDNSLookup.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXSelectInterrupt.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXSelectInterruptPipe.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXSetThreadName.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXUrlParser.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXUserAgent.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocket.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketCloseConstants.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketHandshake.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketHttpHeaders.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketPerMessageDeflate.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketPerMessageDeflateCodec.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketProxyServer.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketServer.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXWebSocketTransport.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXCancellationRequest.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXConnectionState.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXExponentialBackoff.cpp"
+                "${{ixwebsocket_SOURCE_DIR}}/ixwebsocket/IXGzipCodec.cpp"
+              )
+              set(_ix_existing "")
+              foreach(_s IN LISTS _ix_srcs)
+                if(EXISTS "${{_s}}")
+                  list(APPEND _ix_existing "${{_s}}")
+                endif()
+              endforeach()
+              if(_ix_existing)
+                target_sources(juce_jni PRIVATE ${{_ix_existing}})
+              endif()
+            endif()
+            target_include_directories(juce_jni PRIVATE "{ix_cache}")
+          endif()
+          '''
 
           cmake_path.write_text(txt, encoding="utf-8")
           PYEOF
