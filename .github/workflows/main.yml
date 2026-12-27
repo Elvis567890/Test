@@ -22,12 +22,18 @@ on:
         required: false
         default: "1.20.0"
         type: string
+      allow_unsigned_release:
+        description: "Allow unsigned release APK on non-release builds (true/false)"
+        required: false
+        default: "false"
+        type: string
 
 env:
   PROJECT_NAME: AILiveBand
   JUCE_TAG: 8.0.4
   KOTLIN_VERSION: 1.9.24
   NDK_VERSION: 27.3.13750724
+  BUILD_TOOLS_VERSION: 34.0.0
   AFRINODE_LOW_RAM_SF2: "false"
   TSF_HEADER_URL: "https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h"
   GENERALUSER_SF2_URL: "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/master/GeneralUser-GS.sf2"
@@ -56,9 +62,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/offline-assets
-          key: offline-assets-v4-utakoe-${{ inputs.magenta_music_version || '1.23.1' }}-${{ inputs.ort_android_version || '1.20.0' }}
+          key: offline-assets-v5-utakoe-${{ inputs.magenta_music_version || '1.23.1' }}-${{ inputs.ort_android_version || '1.20.0' }}
           restore-keys: |
-            offline-assets-v3-utakoe-${{ inputs.magenta_music_version || '1.23.1' }}
+            offline-assets-v4-utakoe-${{ inputs.magenta_music_version || '1.23.1' }}
 
       - name: Resolve build-time options
         run: |
@@ -166,6 +172,9 @@ jobs:
             echo "$UNLOCK_PUBLIC_KEY_B64" | base64 -d > assets/models/unlock_public.key
             test -s assets/models/unlock_public.key
           else
+            if [ "${GITHUB_REF:-}" = "refs/heads/main" ] || [ "${GITHUB_REF:-}" = "refs/heads/master" ]; then
+              echo "::warning::UNLOCK_PUBLIC_KEY_B64 not set; writing placeholder unlock_public.key"
+            fi
             printf "MISSING_PUBLIC_KEY\n" > assets/models/unlock_public.key
           fi
 
@@ -776,7 +785,7 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           accept-android-sdk-licenses: true
-          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.3.13750724"
+          packages: "platform-tools platforms;android-34 build-tools;${{ env.BUILD_TOOLS_VERSION }} ndk;${{ env.NDK_VERSION }}"
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.7' }
       - name: Ensure probe_android repositories are configured
@@ -809,12 +818,11 @@ jobs:
       - name: Build throwaway Utakoe v2 Android probe APK
         run: |
           set -euo pipefail
-          cd probe_android
-          gradle --no-daemon --stacktrace assembleDebug
-          mkdir -p ../probe-apk-dist
-          find app/build/outputs/apk -type f -name "*.apk" -exec cp -v {} ../probe-apk-dist/ \;
-          test -n "$(ls -A ../probe-apk-dist/*.apk 2>/dev/null)"
-          zip -rj ../AILiveBand-utakoe-probe.zip ../probe-apk-dist/*.apk
+          gradle -p probe_android --no-daemon --stacktrace assembleDebug
+          mkdir -p probe-apk-dist
+          find probe_android/app/build/outputs/apk -type f -name "*.apk" -exec cp -v {} probe-apk-dist/ \;
+          test -n "$(ls -A probe-apk-dist/*.apk 2>/dev/null)"
+          zip -rj AILiveBand-utakoe-probe.zip probe-apk-dist/*.apk
       - uses: actions/upload-artifact@v4
         with:
           name: AILiveBand-utakoe-probe
@@ -965,6 +973,7 @@ jobs:
       RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
       RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
       RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+      ALLOW_UNSIGNED_RELEASE: ${{ inputs.allow_unsigned_release || 'false' }}
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive, fetch-depth: 1 }
@@ -980,13 +989,13 @@ jobs:
             .cache/juce-src
             .cache/projucer-bin
             .cache/ixwebsocket-src
-          key: android-cache-v74-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v75-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}-${{ inputs.ort_android_version || '1.20.0' }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
         with:
           accept-android-sdk-licenses: true
-          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.3.13750724"
+          packages: "platform-tools platforms;android-34 build-tools;${{ env.BUILD_TOOLS_VERSION }} ndk;${{ env.NDK_VERSION }}"
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.7' }
       - name: Install Android host dependencies
@@ -1032,7 +1041,7 @@ jobs:
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
-      - name: Generate JUCE Android project, bundle offline assets, and build signed release APK
+      - name: Generate JUCE Android project, bundle offline assets, and build release APK
         run: |
           set -euo pipefail
           python3 - "$PWD/AILiveBand.jucer" "$MODULES_DIR" <<'PYEOF'
@@ -1080,15 +1089,20 @@ jobs:
           fi
 
           ANDROID_MANIFEST="$PWD/Builds/Android/app/src/main/AndroidManifest.xml"
-          if [ -f "$ANDROID_MANIFEST" ] && ! grep -q "android.permission.INTERNET" "$ANDROID_MANIFEST"; then
+          if [ -f "$ANDROID_MANIFEST" ]; then
             python3 - "$ANDROID_MANIFEST" <<'PYEOF'
           import pathlib, re, sys
           p = pathlib.Path(sys.argv[1])
           txt = p.read_text(encoding="utf-8")
-          perm = '    <uses-permission android:name="android.permission.INTERNET" />\n'
-          if "<manifest" in txt:
-              txt = re.sub(r'(<manifest[^>]*>)', r'\1\n' + perm, txt, count=1)
-              p.write_text(txt, encoding="utf-8")
+          perms = [
+              "android.permission.INTERNET",
+              "android.permission.RECORD_AUDIO",
+          ]
+          for perm in perms:
+              if perm not in txt:
+                  tag = f'    <uses-permission android:name="{perm}" />\n'
+                  txt = re.sub(r'(<manifest[^>]*>)', r'\1\n' + tag, txt, count=1)
+          p.write_text(txt, encoding="utf-8")
           PYEOF
           fi
 
@@ -1243,8 +1257,11 @@ jobs:
             test -n "${RELEASE_KEY_ALIAS}"
             test -n "${RELEASE_KEY_PASSWORD}"
             HAS_RELEASE_SIGNING="true"
+          elif [ "${ALLOW_UNSIGNED_RELEASE,,}" != "true" ]; then
+            echo "::error::RELEASE_KEYSTORE_B64 is not set and allow_unsigned_release is false. Provide release signing secrets or set allow_unsigned_release=true for a debug-signed test APK."
+            exit 1
           else
-            echo "::warning::RELEASE_KEYSTORE_B64 not set; building unsigned release artifact."
+            echo "::warning::RELEASE_KEYSTORE_B64 not set; building release APK and signing with debug keystore for device testing."
           fi
 
           GRADLE_FILE="$PWD/Builds/Android/app/build.gradle"
@@ -1252,7 +1269,7 @@ jobs:
             GRADLE_FILE="$PWD/Builds/Android/app/build.gradle.kts"
           fi
           python3 - "$GRADLE_FILE" "$PWD/Builds/Android/gradle.properties" "${NDK_VERSION}" "${AFRINODE_LOW_RAM_SF2}" "$ANDROID_CMAKE" "$HAS_RELEASE_SIGNING" "$RELEASE_KS_PATH" <<'PYEOF'
-          import pathlib, re, sys
+          import json, pathlib, re, sys
           gradle_path, props_path, ndk_ver, low_ram_sf2, cmake_path, has_signing, ks_path = sys.argv[1:8]
           props = pathlib.Path(props_path)
           p_txt = props.read_text(encoding="utf-8") if props.exists() else ""
@@ -1296,10 +1313,11 @@ jobs:
           txt = re.sub(r'(defaultConfig\s*\{)', r'\1' + inject, txt, count=1)
 
           if has_signing == "true":
+              ks_json = json.dumps(ks_path)
               signing_block = (
                   '    signingConfigs {\n'
                   '        release {\n'
-                  f'            storeFile file("{ks_path}")\n'
+                  f'            storeFile file({ks_json})\n'
                   '            storePassword System.getenv("RELEASE_STORE_PASSWORD")\n'
                   '            keyAlias System.getenv("RELEASE_KEY_ALIAS")\n'
                   '            keyPassword System.getenv("RELEASE_KEY_PASSWORD")\n'
@@ -1309,34 +1327,68 @@ jobs:
               if "signingConfigs {" not in txt:
                   txt = re.sub(r'(buildTypes\s*\{)', signing_block + r'\1', txt, count=1)
               txt = re.sub(
-                  r'(release\s*\{)',
+                  r'(buildTypes\s*\{[\s\S]*?release\s*\{)',
                   r'\1\n            debuggable false\n            minifyEnabled true\n            shrinkResources true\n            signingConfig signingConfigs.release\n',
                   txt,
                   count=1,
               )
           else:
-              txt = re.sub(r'(release\s*\{)', r'\1\n            debuggable false\n            minifyEnabled true\n            shrinkResources true\n', txt, count=1)
+              txt = re.sub(
+                  r'(buildTypes\s*\{[\s\S]*?release\s*\{)',
+                  r'\1\n            debuggable false\n            minifyEnabled true\n            shrinkResources true\n',
+                  txt,
+                  count=1,
+              )
 
           gf.write_text(txt, encoding="utf-8")
           PYEOF
 
-          cd "$PWD/Builds/Android"
-          chmod +x gradlew || true
-          GRADLE_CMD="./gradlew"
-          [ -x "./gradlew" ] || GRADLE_CMD="gradle"
-          $GRADLE_CMD --no-daemon --stacktrace assembleRelease
+          gradle -p "$PWD/Builds/Android" --no-daemon --stacktrace assembleRelease
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/${BUILD_TOOLS_VERSION}"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+          ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+
+          mkdir -p apk-dist
+          RELEASE_APK_DIR="Builds/Android/app/build/outputs/apk/release"
+          test -d "$RELEASE_APK_DIR"
+
+          if [ "$HAS_RELEASE_SIGNING" = "true" ]; then
+            cp -v "$RELEASE_APK_DIR"/*.apk apk-dist/
+            for apk in apk-dist/*.apk; do
+              "$APKSIGNER" verify --verbose "$apk"
+            done
+          else
+            UNSIGNED_APK="$(find "$RELEASE_APK_DIR" -maxdepth 1 -type f -name "*unsigned*.apk" | head -n 1)"
+            test -n "$UNSIGNED_APK"
+            ALIGNED_APK="$PWD/apk-dist/app-release-aligned.apk"
+            SIGNED_APK="$PWD/apk-dist/app-release-debug-signed.apk"
+            "$ZIPALIGN" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+            "$APKSIGNER" sign \
+              --ks "$HOME/.android/debug.keystore" \
+              --ks-pass pass:android \
+              --ks-key-alias androiddebugkey \
+              --key-pass pass:android \
+              --out "$SIGNED_APK" \
+              "$ALIGNED_APK"
+            rm -f "$ALIGNED_APK"
+            "$APKSIGNER" verify --verbose "$SIGNED_APK"
+          fi
 
       - name: Remove decoded release keystore
         if: always()
         run: rm -f "$HOME/release.keystore"
 
-      - name: Collect Android APKs
+      - name: Verify APK native libs and package artifact
         run: |
           set -euo pipefail
-          mkdir -p apk-dist
-          find Builds/Android -type f -name "*.apk" -exec cp -v {} apk-dist/ \;
           ls -lh apk-dist/
           test -n "$(ls -A apk-dist/*.apk 2>/dev/null)"
+          for apk in apk-dist/*.apk; do
+            echo "=== Native libs in $apk ==="
+            unzip -l "$apk" | grep -E '\.so$' || echo "::warning::No .so libraries found inside $apk"
+          done
           zip -rj AILiveBand-android.zip apk-dist/*.apk
 
       - name: Upload Android APK artifact
