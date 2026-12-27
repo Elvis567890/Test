@@ -173,6 +173,11 @@ jobs:
         id: bundle
         run: |
           set -euo pipefail
+          echo "=== Repository source/probe layout ==="
+          find Source assets probe_android -maxdepth 5 2>/dev/null | sort || true
+          echo "=== Tracked files matching Source/probe/CMake/jucer ==="
+          git ls-files | grep -iE '^(source|src|probe_android|cmake|ailiveband\.jucer)' || true
+
           required=(
             "scripts/prepare_offline_tree.sh"
             "Source/Main.cpp" "Source/MainComponent.cpp" "Source/MainComponent.h"
@@ -197,9 +202,15 @@ jobs:
             "probe_android/app/src/main/java/com/ailiveband/probe/UtakoeProbeActivity.kt"
             "CMakeLists.txt" "AILiveBand.jucer" ".gitignore"
           )
+          missing=0
           for f in "${required[@]}"; do
-            test -s "$f" || { echo "::error::Missing or empty required file: $f"; exit 1; }
+            if [ ! -s "$f" ]; then
+              echo "::error::Missing or empty required file: $f"
+              missing=1
+            fi
           done
+          test "$missing" -eq 0
+
           tar -czf prepared-tree.tar.gz scripts Source assets probe_android CMakeLists.txt AILiveBand.jucer .gitignore
           echo "tree_hash=$(sha256sum prepared-tree.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
