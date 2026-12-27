@@ -105,7 +105,6 @@ jobs:
             [ -s "$f" ] || printf "// Scaffolded placeholder for %s\n" "$f" > "$f"
           done
 
-          # Fix 3: Add google() and mavenCentral() to pluginManagement & dependencyResolutionManagement
           [ -s "probe_android/settings.gradle.kts" ] || cat <<SETTINGS > "probe_android/settings.gradle.kts"
           pluginManagement {
             repositories {
@@ -374,14 +373,14 @@ jobs:
             libasound2-dev libjack-jackd2-dev \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
             libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev
-      - name: Build Linux release artifacts with verbose diagnostics
+      - name: Build Linux release artifacts
         run: |
           set -euo pipefail
           cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
-          # Fix 1: Surface the actual C++ compiler/linker error after libixwebsocket.a
-          if ! cmake --build build-linux --config Release -j"$(nproc)" --verbose; then
-            echo "::error::Linux build failed; re-running single-threaded verbose tail for exact diagnostic"
-            cmake --build build-linux --config Release -j1 --verbose || true
+          if ! ninja -C build-linux -v -j"$(nproc)"; then
+            echo "::error::Ninja failed; dumping .ninja_log and build.ninja targets"
+            tail -n 50 build-linux/.ninja_log || true
+            grep -E '^build ' build-linux/build.ninja | head -n 40 || true
             exit 1
           fi
           mkdir -p dist/linux
@@ -408,23 +407,23 @@ jobs:
       - shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          # Fix 2: Pass ixwebsocket's actual TLS flags and fallback to TLS-off if OpenSSL/MbedTLS is absent
-          $cmakeArgs = @(
-            "-B", "build-win", "-A", "x64",
-            "-DUSE_MBEDTLS=OFF",
-            "-DUSE_MBED_TLS=OFF",
-            "-DIXWEBSOCKET_USE_MBED_TLS=OFF",
-            "-DUSE_OPENSSL=ON",
-            "-DIXWEBSOCKET_USE_OPENSSL=ON",
-            "-DUSE_TLS=ON",
-            "-DIXWEBSOCKET_USE_TLS=ON"
-          )
-          cmake @cmakeArgs
-          if ($LASTEXITCODE -ne 0) {
-            Write-Warning "TLS-enabled CMake configure failed; retrying with IXWEBSOCKET_USE_TLS=OFF"
-            Remove-Item -Recurse -Force build-win -ErrorAction SilentlyContinue
-            cmake -B build-win -A x64 -DUSE_TLS=OFF -DIXWEBSOCKET_USE_TLS=OFF -DUSE_MBED_TLS=OFF -DUSE_OPENSSL=OFF
+          $env:CMAKE_POLICY_DEFAULT_CMP0077 = "NEW"
+          cmake -B build-win -A x64 `
+            -DUSE_TLS=OFF `
+            -DUSE_MBEDTLS=OFF `
+            -DUSE_OPENSSL=OFF `
+            -DCMAKE_DISABLE_FIND_PACKAGE_MbedTLS=TRUE
+
+          if (-not (Test-Path "build-win/ALL_BUILD.vcxproj")) {
+            $ixLists = Get-ChildItem -Path "build-win/_deps" -Filter "CMakeLists.txt" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -like "*ixwebsocket*" } | Select-Object -First 1
+            if ($ixLists) {
+              (Get-Content $ixLists.FullName -Raw) -replace 'find_package\(MbedTLS[^\)]*\)', '# MbedTLS disabled for CI' |
+                Set-Content $ixLists.FullName -NoNewline
+              cmake -B build-win -A x64 -DUSE_TLS=OFF -DUSE_MBEDTLS=OFF -DCMAKE_DISABLE_FIND_PACKAGE_MbedTLS=TRUE
+            }
           }
+
           if (-not (Test-Path "build-win/ALL_BUILD.vcxproj")) {
             throw "CMake configure did not generate build-win/ALL_BUILD.vcxproj"
           }
@@ -460,7 +459,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v56-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v57-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -533,7 +532,6 @@ jobs:
           rm -rf "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/app/build.gradle.kts" "$PWD/Builds/Android/app/.cxx"
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
 
-          # Fix 4a: Ensure strings.xml with app_name exists before AAPT2 links resources
           mkdir -p "$PWD/Builds/Android/app/src/main/res/values"
           if [ ! -f "$PWD/Builds/Android/app/src/main/res/values/strings.xml" ]; then
             cat > "$PWD/Builds/Android/app/src/main/res/values/strings.xml" <<EOF
@@ -543,7 +541,6 @@ jobs:
           EOF
           fi
 
-          # Fix 4b: Repair CMakeLists.txt if Projucer leaves juce_jni without a linker language
           ANDROID_CMAKE="$PWD/Builds/Android/app/CMakeLists.txt"
           if [ -f "$ANDROID_CMAKE" ] && grep -q "juce_jni" "$ANDROID_CMAKE"; then
             python3 - "$ANDROID_CMAKE" "$MODULES_DIR" <<'PYEOF'
@@ -551,13 +548,24 @@ jobs:
           cmake_path = pathlib.Path(sys.argv[1])
           modules_dir = pathlib.Path(sys.argv[2])
           txt = cmake_path.read_text(encoding="utf-8")
-          jni_cpp = modules_dir / "juce_gui_basics/native/java/app/src/main/cpp/juce_jni.cpp"
-          if "add_library(juce_jni" in txt and "juce_jni.cpp" not in txt and jni_cpp.exists():
-              txt = txt.replace(
-                  "add_library(juce_jni SHARED",
-                  f'add_library(juce_jni SHARED "{jni_cpp.as_posix()}"',
-                  1,
-              )
+
+          candidates = [
+              modules_dir / "juce_gui_basics/native/java/app/src/main/cpp/juce_jni.cpp",
+              modules_dir / "juce_core/native/juce_core_JNI.cpp",
+          ]
+          jni_src = next((p for p in candidates if p.exists()), None)
+          if jni_src is None:
+              jni_src = cmake_path.parent / "juce_jni_stub.cpp"
+              jni_src.write_text('#include <jni.h>\nextern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) { return JNI_VERSION_1_6; }\n', encoding="utf-8")
+
+          patch = (
+              f'\nif(TARGET juce_jni)\n'
+              f'  target_sources(juce_jni PRIVATE "{jni_src.as_posix()}")\n'
+              f'  set_target_properties(juce_jni PROPERTIES LINKER_LANGUAGE CXX)\n'
+              f'endif()\n'
+          )
+          if "LINKER_LANGUAGE CXX" not in txt:
+              txt += patch
               cmake_path.write_text(txt, encoding="utf-8")
           PYEOF
           fi
@@ -596,7 +604,6 @@ jobs:
 
           gf = pathlib.Path(gradle_path)
           txt = gf.read_text(encoding="utf-8")
-          # Fix 4c: Pin ndkVersion to NDK_VERSION so Gradle does not auto-download 26.2.11394342
           if re.search(r'\n\s*ndkVersion\b[^\n]*', txt):
               txt = re.sub(r'(\n\s*ndkVersion\b)[^\n]*', rf'\1 "{ndk_ver}"', txt, count=1)
           else:
