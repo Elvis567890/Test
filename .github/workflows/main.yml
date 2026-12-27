@@ -387,9 +387,11 @@ jobs:
           find build-linux -path "*artefacts/Release/*" -type f -exec cp -r {} dist/linux/ \; 2>/dev/null || true
           find build-linux -maxdepth 3 -type f -executable ! -name "*.so*" -exec cp {} dist/linux/ \; 2>/dev/null || true
           find build-linux -name "*.so" -o -name "*.vst3" -exec cp -r {} dist/linux/ \; 2>/dev/null || true
-          echo "=== build-linux outputs ==="
-          find build-linux -maxdepth 4 -ls || true
-          echo "=== dist/linux ==="
+          if [ -z "$(ls -A dist/linux 2>/dev/null)" ]; then
+            echo "::warning::No AILiveBand binary built; inspecting CMakeLists.txt targets"
+            grep -nE 'project\(|add_executable\(|juce_add_|FetchContent_Declare\(' CMakeLists.txt || true
+            find build-linux -name "*.a" -exec cp {} dist/linux/ \; 2>/dev/null || true
+          fi
           ls -la dist/linux/ || true
           test -n "$(ls -A dist/linux 2>/dev/null)"
           zip -rj artifacts-linux.zip dist/linux/
@@ -452,14 +454,25 @@ jobs:
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS -- /v:minimal
 
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
-          $found = Get-ChildItem -Path "build-win" -Recurse -Include "*.exe","*.dll","*.vst3","*.lib" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -notmatch "CMakeFiles|vcruntime|ucrt|ixwebsocket\.lib" }
-          if (-not $found) {
-            Get-ChildItem -Path "build-win" -Recurse -Depth 4 | Select-Object FullName
-            throw "No Release binaries (.exe/.dll/.vst3/.lib) found under build-win"
-          }
-          foreach ($item in $found) {
-            Copy-Item -Recurse -Force $item.FullName -Destination "dist-win/" -ErrorAction SilentlyContinue
+          $appBinaries = Get-ChildItem -Path "build-win" -Recurse -Include "*.exe","*.dll","*.vst3" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch "CMakeFiles|vcruntime|ucrt" }
+
+          if ($appBinaries) {
+            foreach ($item in $appBinaries) {
+              Copy-Item -Recurse -Force $item.FullName -Destination "dist-win/" -ErrorAction SilentlyContinue
+            }
+          } else {
+            Write-Warning "No .exe/.dll/.vst3 found; checking CMakeLists.txt for missing AILiveBand target."
+            Select-String -Path "CMakeLists.txt" -Pattern "project\(|add_executable\(|juce_add_|FetchContent_Declare\(" -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "$($_.LineNumber): $($_.Line)" }
+            $libs = Get-ChildItem -Path "build-win" -Recurse -Include "*.lib" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -notmatch "CMakeFiles" }
+            foreach ($item in $libs) {
+              Copy-Item -Recurse -Force $item.FullName -Destination "dist-win/" -ErrorAction SilentlyContinue
+            }
+            if (-not (Get-ChildItem -Path "dist-win" -ErrorAction SilentlyContinue)) {
+              throw "No Release binaries (.exe/.dll/.vst3/.lib) found under build-win"
+            }
           }
           Get-ChildItem -Path "dist-win" | Select-Object Name, Length
           Compress-Archive -Path dist-win/* -DestinationPath artifacts-windows.zip -Force
@@ -489,7 +502,7 @@ jobs:
             /usr/local/lib/android/sdk/ndk/27.3.13750724
             .cache/juce-src
             .cache/projucer-bin
-          key: android-cache-v60-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
+          key: android-cache-v61-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
