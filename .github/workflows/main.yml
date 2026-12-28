@@ -23,9 +23,9 @@ on:
         default: "1.20.0"
         type: string
       allow_unsigned_release:
-        description: "Allow unsigned release APK on non-release builds (true/false)"
+        description: "Fall back to debug-signed release APK when release secrets are missing (true/false)"
         required: false
-        default: "false"
+        default: "true"
         type: string
 
 env:
@@ -973,7 +973,7 @@ jobs:
       RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
       RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
       RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-      ALLOW_UNSIGNED_RELEASE: ${{ inputs.allow_unsigned_release || 'false' }}
+      ALLOW_UNSIGNED_RELEASE: ${{ inputs.allow_unsigned_release || 'true' }}
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive, fetch-depth: 1 }
