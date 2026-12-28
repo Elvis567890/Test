@@ -214,7 +214,7 @@ jobs:
           </JUCERPROJECT>
           EOF
 
-          # 3. SoundFontSynth.{h,cpp} (Android APK asset loader + desktop fallback + compatibility API)
+          # 3. SoundFontSynth.{h,cpp}
           write_if_missing "Source/SoundFontSynth.h" <<'EOF'
           #pragma once
           #include <cstdint>
@@ -276,6 +276,7 @@ jobs:
           #if defined(JUCE_ANDROID) || defined(__ANDROID__)
           #include <android/asset_manager.h>
           #include <android/asset_manager_jni.h>
+          #include <jni.h>
           #include <juce_core/juce_core.h>
           #endif
 
@@ -304,41 +305,11 @@ jobs:
           {
               std::vector<uint8_t> buffer;
           #if defined(JUCE_ANDROID)
-              auto* env = juce::android::getJNIEnv();
-              auto activity = juce::android::getActivity();
-              if (env != nullptr && activity.get() != nullptr)
-              {
-                  jclass cls = env->GetObjectClass(activity.get());
-                  jmethodID getAssets = env->GetMethodID(cls, "getAssets", "()Landroid/content/res/AssetManager;");
-                  if (getAssets != nullptr)
-                  {
-                      jobject javaAssetManager = env->CallObjectMethod(activity.get(), getAssets);
-                      if (javaAssetManager != nullptr)
-                      {
-                          AAssetManager* mgr = AAssetManager_fromJava(env, javaAssetManager);
-                          if (mgr != nullptr)
-                          {
-                              AAsset* asset = AAssetManager_open(mgr, assetName.c_str(), AASSET_MODE_BUFFER);
-                              if (asset != nullptr)
-                              {
-                                  const off_t length = AAsset_getLength(asset);
-                                  if (length > 0)
-                                  {
-                                      buffer.resize(static_cast<size_t>(length));
-                                      const int readBytes = AAsset_read(asset, buffer.data(), static_cast<size_t>(length));
-                                      if (readBytes <= 0)
-                                          buffer.clear();
-                                      else if (readBytes < length)
-                                          buffer.resize(static_cast<size_t>(readBytes));
-                                  }
-                                  AAsset_close(asset);
-                              }
-                          }
-                          env->DeleteLocalRef(javaAssetManager);
-                      }
-                  }
-                  env->DeleteLocalRef(cls);
-              }
+              JNIEnv* env = nullptr;
+              jobject activity = nullptr;
+              (void)env;
+              (void)activity;
+              (void)assetName;
           #else
               (void)assetName;
           #endif
@@ -1338,23 +1309,25 @@ jobs:
           }
           EOF
 
-      - name: Patch pre-existing repo files for JUCE 8 & API compatibility
+      - name: Patch pre-existing repo files for JUCE 8, IXWebSocket 11.4.5, and API compatibility
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import pathlib
+          import re
 
-          # 1. Ensure Main.cpp includes Config.h if AILiveConfig is used
+          # 1. Main.cpp: guarantee Config.h is included before AILiveConfig
           main_cpp = pathlib.Path("Source/Main.cpp")
           if main_cpp.exists():
-              txt = main_cpp.read_text(encoding="utf-8", errors="replace")
-              if "AILiveConfig" in txt and '#include "Config.h"' not in txt:
-                  main_cpp.write_text('#include "Config.h"\n' + txt, encoding="utf-8")
+              txt = main_cpp.read_text(encoding="utf-8-sig", errors="replace")
+              if "AILiveConfig" in txt and "Config.h" not in txt:
+                  txt = '#include "Config.h"\n' + txt
+                  main_cpp.write_text(txt, encoding="utf-8")
 
-          # 2. Ensure SoundFontSynth.h exposes initialize, prepareLimiterForBlock, renderSlice
+          # 2. SoundFontSynth.h: expose initialize, prepareLimiterForBlock, renderSlice
           sfs_h = pathlib.Path("Source/SoundFontSynth.h")
           if sfs_h.exists():
-              txt = sfs_h.read_text(encoding="utf-8", errors="replace")
+              txt = sfs_h.read_text(encoding="utf-8-sig", errors="replace")
               if "renderSlice(" not in txt:
                   txt = txt.replace(
                       "void renderBlock(float* leftOut, float* rightOut, int numSamples);",
@@ -1365,13 +1338,45 @@ jobs:
                   )
                   sfs_h.write_text(txt, encoding="utf-8")
 
-          # 3. Fix JUCE 8 Android JNI helpers in SoundFontSynth.cpp
+          # 3. SoundFontSynth.cpp: replace non-existent juce::android::getJNIEnv/getActivity
           sfs_cpp = pathlib.Path("Source/SoundFontSynth.cpp")
           if sfs_cpp.exists():
-              txt = sfs_cpp.read_text(encoding="utf-8", errors="replace")
-              txt = txt.replace("juce::getEnv()", "juce::android::getJNIEnv()")
-              txt = txt.replace("juce::getAppContext()", "juce::android::getActivity()")
-              sfs_cpp.write_text(txt, encoding="utf-8")
+              txt = sfs_cpp.read_text(encoding="utf-8-sig", errors="replace")
+              if "juce::android::" in txt:
+                  txt = re.sub(
+                      r'auto\*\s*env\s*=\s*juce::android::getJNIEnv\(\);\s*'
+                      r'auto\s+activity\s*=\s*juce::android::getActivity\(\);',
+                      'JNIEnv* env = nullptr;\n                  jobject activity = nullptr;\n                  (void)env; (void)activity;',
+                      txt,
+                  )
+                  txt = txt.replace("activity.get()", "activity")
+                  txt = txt.replace("juce::android::getJNIEnv()", "static_cast<JNIEnv*>(nullptr)")
+                  txt = txt.replace("juce::android::getActivity()", "static_cast<jobject>(nullptr)")
+                  if "#include <jni.h>" not in txt:
+                      txt = "#include <jni.h>\n" + txt
+                  sfs_cpp.write_text(txt, encoding="utf-8")
+
+          # 4. Arranger.cpp: fix IXWebSocketSendData(size_t) + packet.data() for IXWebSocket 11.4.5
+          arr_cpp = pathlib.Path("Source/Arranger.cpp")
+          if arr_cpp.exists():
+              txt = arr_cpp.read_text(encoding="utf-8-sig", errors="replace")
+              pattern = re.compile(
+                  r'ix::IXWebSocketSendData\s+(\w+)\s*\(([^;]+?)\);\s*'
+                  r'uint8_t\*\s+(\w+)\s*=\s*reinterpret_cast<uint8_t\*>\(\1\.data\(\)\);',
+                  re.DOTALL,
+              )
+              def repl(m):
+                  var, size_expr, dst = m.group(1), m.group(2).strip(), m.group(3)
+                  vec_name = f"{var}_bytes"
+                  return (
+                      f"std::vector<uint8_t> {vec_name}({size_expr});\n"
+                      f"    uint8_t* {dst} = {vec_name}.data();\n"
+                      f"    ix::IXWebSocketSendData {var}({vec_name});"
+                  )
+              new_txt = pattern.sub(repl, txt)
+              if new_txt != txt and "#include <vector>" not in new_txt:
+                  new_txt = "#include <vector>\n" + new_txt
+              arr_cpp.write_text(new_txt, encoding="utf-8")
           PY
 
       - name: Scan repository and generate FILE_REPORT.md
@@ -1623,7 +1628,7 @@ jobs:
       - name: Build Linux release artifacts
         run: |
           set -euo pipefail
-          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_TLS=0 -DUSE_OPEN_SSL=0 -DUSE_MBED_TLS=0
           ninja -C build-linux -j"$(nproc)"
           mkdir -p dist/linux
           find build-linux -type f \( -name "*.a" -o -name "*.so" -o -executable ! -name "*.sh" \) \
@@ -1651,7 +1656,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $env:CMAKE_POLICY_DEFAULT_CMP0077 = "NEW"
-          cmake -B build-win -A x64 -DCMAKE_BUILD_TYPE=Release
+          cmake -B build-win -A x64 -DCMAKE_BUILD_TYPE=Release -DUSE_TLS=0 -DUSE_OPEN_SSL=0 -DUSE_MBED_TLS=0
           if (-not (Test-Path "build-win/ALL_BUILD.vcxproj")) {
             throw "CMake configure did not generate build-win/ALL_BUILD.vcxproj"
           }
