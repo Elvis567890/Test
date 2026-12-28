@@ -1843,7 +1843,7 @@ jobs:
             .cache/juce-src
             .cache/projucer-bin
             .cache/ixwebsocket-src
-          key: android-cache-v76-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}-${{ inputs.ort_android_version || '1.20.0' }}
+          key: android-cache-v77-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}-${{ inputs.ort_android_version || '1.20.0' }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -2067,18 +2067,40 @@ jobs:
           ZIPALIGN="$SDK_ROOT/build-tools/${BUILD_TOOLS_VERSION}/zipalign"
 
           mkdir -p apk-dist
-          UNSIGNED_APK="$(find Builds/Android/app/build/outputs/apk/release -maxdepth 1 -type f -name "*unsigned*.apk" | head -n 1)"
-          test -n "$UNSIGNED_APK"
-          "$ZIPALIGN" -p -f 4 "$UNSIGNED_APK" apk-dist/app-release-aligned.apk
-          "$APKSIGNER" sign \
-            --ks "$HOME/.android/debug.keystore" \
-            --ks-pass pass:android \
-            --ks-key-alias androiddebugkey \
-            --key-pass pass:android \
-            --out apk-dist/app-release-debug-signed.apk \
-            apk-dist/app-release-aligned.apk
+          find Builds/Android/app/build/outputs/apk -type f -name "*.apk" -print
+          SOURCE_APK="$(find Builds/Android/app/build/outputs/apk -type f -name "*unsigned*.apk" | head -n 1)"
+          if [ -z "$SOURCE_APK" ]; then
+            SOURCE_APK="$(find Builds/Android/app/build/outputs/apk -type f -name "*.apk" | head -n 1)"
+          fi
+          test -n "$SOURCE_APK"
+
+          "$ZIPALIGN" -p -f 4 "$SOURCE_APK" apk-dist/app-release-aligned.apk
+
+          if [ -n "${RELEASE_KEYSTORE_B64:-}" ] && [ -n "${RELEASE_STORE_PASSWORD:-}" ] && [ -n "${RELEASE_KEY_ALIAS:-}" ] && [ -n "${RELEASE_KEY_PASSWORD:-}" ]; then
+            printf '%s' "$RELEASE_KEYSTORE_B64" | base64 -d > /tmp/release.keystore
+            "$APKSIGNER" sign \
+              --ks /tmp/release.keystore \
+              --ks-pass "env:RELEASE_STORE_PASSWORD" \
+              --ks-key-alias "$RELEASE_KEY_ALIAS" \
+              --key-pass "env:RELEASE_KEY_PASSWORD" \
+              --out apk-dist/app-release-signed.apk \
+              apk-dist/app-release-aligned.apk
+            rm -f /tmp/release.keystore
+          elif [ "${ALLOW_UNSIGNED_RELEASE,,}" = "true" ]; then
+            "$APKSIGNER" sign \
+              --ks "$HOME/.android/debug.keystore" \
+              --ks-pass pass:android \
+              --ks-key-alias androiddebugkey \
+              --key-pass pass:android \
+              --out apk-dist/app-release-debug-signed.apk \
+              apk-dist/app-release-aligned.apk
+          else
+            echo "::error::Release keystore secrets are missing and allow_unsigned_release is false."
+            exit 1
+          fi
+
           rm -f apk-dist/app-release-aligned.apk
-          "$APKSIGNER" verify --verbose apk-dist/app-release-debug-signed.apk
+          "$APKSIGNER" verify --verbose apk-dist/*.apk
           zip -rj AILiveBand-android.zip apk-dist/*.apk
       - uses: actions/upload-artifact@v4
         with:
