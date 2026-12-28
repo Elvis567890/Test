@@ -1316,50 +1316,88 @@ jobs:
 
           src = pathlib.Path("Source")
 
+          def read_text(p: pathlib.Path) -> str:
+              return p.read_text(encoding="utf-8-sig", errors="replace")
+
           def ensure_include(path: pathlib.Path, header: str):
               if not path.exists():
                   return
-              txt = path.read_text(encoding="utf-8-sig", errors="replace")
-              if header not in txt:
-                  if "#include <JuceHeader.h>" in txt:
-                      txt = txt.replace("#include <JuceHeader.h>", f'#include <JuceHeader.h>\n#include "{header}"', 1)
-                  else:
-                      txt = f'#include "{header}"\n' + txt
-                  path.write_text(txt, encoding="utf-8")
+              txt = read_text(path)
+              if f'#include "{header}"' in txt or f"#include <{header}>" in txt:
+                  return
+              if "#pragma once" in txt:
+                  txt = txt.replace("#pragma once", f'#pragma once\n#include "{header}"', 1)
+              elif "#include <JuceHeader.h>" in txt:
+                  txt = txt.replace("#include <JuceHeader.h>", f'#include <JuceHeader.h>\n#include "{header}"', 1)
+              else:
+                  txt = f'#include "{header}"\n' + txt
+              path.write_text(txt, encoding="utf-8")
 
-          # 1. Ensure Config.h is included wherever AILiveConfig is referenced
-          for rel in ("Main.cpp", "TempoEstimator.h", "BandEngine.cpp", "Arranger.cpp", "Scheduler.cpp"):
-              p = src / rel
-              if p.exists():
-                  txt = p.read_text(encoding="utf-8-sig", errors="replace")
+          # 1. Ensure Config.h has all constants expected by Main/TempoEstimator/BandEngine
+          cfg = src / "Config.h"
+          cfg_defaults = {
+              "kAppName": 'constexpr const char* kAppName = "AILiveBand";',
+              "kAppVersion": 'constexpr const char* kAppVersion = "1.0.0";',
+              "kDefaultSampleRate": "constexpr double kDefaultSampleRate = 44100.0;",
+              "kDefaultBlockSize": "constexpr int kDefaultBlockSize = 512;",
+              "kDefaultTempoBpm": "constexpr double kDefaultTempoBpm = 110.0;",
+              "kMinTempoBpm": "constexpr double kMinTempoBpm = 50.0;",
+              "kMaxTempoBpm": "constexpr double kMaxTempoBpm = 220.0;",
+              "kMaxMidiChannels": "constexpr int kMaxMidiChannels = 16;",
+              "kDrumChannel": "constexpr int kDrumChannel = 9;",
+              "kSoundFontAsset": 'constexpr const char* kSoundFontAsset = "SoundFont.sf2";',
+          }
+          if cfg.exists():
+              ctxt = read_text(cfg)
+              missing_decls = [decl for sym, decl in cfg_defaults.items() if sym not in ctxt]
+              if missing_decls:
+                  m = re.search(r"namespace\s+AILiveConfig\s*\{", ctxt)
+                  if m:
+                      ins = "\n    " + "\n    ".join(missing_decls)
+                      ctxt = ctxt[:m.end()] + ins + ctxt[m.end():]
+                  else:
+                      ctxt += "\nnamespace AILiveConfig {\n    " + "\n    ".join(missing_decls) + "\n}\n"
+                  cfg.write_text(ctxt, encoding="utf-8")
+
+          # 2. Ensure Config.h is included wherever AILiveConfig is referenced
+          for p in sorted(src.glob("*")):
+              if p.suffix in (".h", ".hpp", ".cpp") and p.name != "Config.h":
+                  txt = read_text(p)
                   if "AILiveConfig" in txt:
                       ensure_include(p, "Config.h")
 
-          # 2. Ensure Config.h has all constants expected by Main/TempoEstimator/BandEngine
-          cfg = src / "Config.h"
-          if cfg.exists():
-              ctxt = cfg.read_text(encoding="utf-8-sig", errors="replace")
-              additions = []
-              if "kAppName" not in ctxt:
-                  additions.append('constexpr const char* kAppName = "AILiveBand";')
-              if "kAppVersion" not in ctxt:
-                  additions.append('constexpr const char* kAppVersion = "1.0.0";')
-              if "kDefaultTempoBpm" not in ctxt:
-                  additions.append('constexpr double kDefaultTempoBpm = 110.0;')
-              if "kDrumChannel" not in ctxt:
-                  additions.append('constexpr int kDrumChannel = 9;')
-              if additions and "namespace AILiveConfig" in ctxt:
-                  ctxt = ctxt.replace(
-                      "namespace AILiveConfig\n{",
-                      "namespace AILiveConfig\n{\n    " + "\n    ".join(additions),
-                      1,
-                  )
-                  cfg.write_text(ctxt, encoding="utf-8")
+          # 3. ChordInference.h: ensure struct Chord exists and Arranger.h sees it + ScheduledNote alias
+          ci_h = src / "ChordInference.h"
+          has_chord_struct = False
+          if ci_h.exists():
+              citxt = read_text(ci_h)
+              has_chord_struct = bool(re.search(r"\b(struct|class)\s+Chord\b", citxt))
+              if not has_chord_struct:
+                  citxt += "\nstruct Chord { int root = 0; bool isMinor = false; };\n"
+                  ci_h.write_text(citxt, encoding="utf-8")
+                  has_chord_struct = True
 
-          # 3. SoundFontSynth.h: expose initialize, prepareLimiterForBlock, renderSlice
+          arr_h = src / "Arranger.h"
+          arr_cpp = src / "Arranger.cpp"
+          if arr_h.exists():
+              atxt = read_text(arr_h)
+              if ci_h.exists() and "ChordInference.h" not in atxt:
+                  ensure_include(arr_h, "ChordInference.h")
+                  atxt = read_text(arr_h)
+              if "ScheduledMidiNote" in atxt and not re.search(r"\b(struct|class|using\s+ScheduledNote\b|typedef\s+.*\bScheduledNote\b)", atxt):
+                  alias = "\nusing ScheduledNote = ScheduledMidiNote;\n"
+                  if "#pragma once" in atxt:
+                      atxt = atxt.replace("#pragma once", "#pragma once" + alias, 1)
+                  else:
+                      atxt = alias + atxt
+              if not has_chord_struct and not re.search(r"\b(struct|class)\s+Chord\b", atxt):
+                  atxt = atxt.replace("struct ScheduledMidiNote", "struct Chord { int root = 0; bool isMinor = false; };\nstruct ScheduledMidiNote", 1)
+              arr_h.write_text(atxt, encoding="utf-8")
+
+          # 4. SoundFontSynth.h: expose initialize, prepareLimiterForBlock, renderSlice
           sfs_h = src / "SoundFontSynth.h"
           if sfs_h.exists():
-              txt = sfs_h.read_text(encoding="utf-8-sig", errors="replace")
+              txt = read_text(sfs_h)
               if "renderSlice(" not in txt:
                   txt = txt.replace(
                       "void renderBlock(float* leftOut, float* rightOut, int numSamples);",
@@ -1370,10 +1408,10 @@ jobs:
                   )
                   sfs_h.write_text(txt, encoding="utf-8")
 
-          # 4. SoundFontSynth.cpp: replace non-existent juce::android::getJNIEnv/getActivity
+          # 5. SoundFontSynth.cpp: replace non-existent juce::android::getJNIEnv/getActivity
           sfs_cpp = src / "SoundFontSynth.cpp"
           if sfs_cpp.exists():
-              txt = sfs_cpp.read_text(encoding="utf-8-sig", errors="replace")
+              txt = read_text(sfs_cpp)
               if "juce::android::" in txt:
                   txt = re.sub(
                       r'auto\*\s*env\s*=\s*juce::android::getJNIEnv\(\);\s*'
@@ -1388,10 +1426,9 @@ jobs:
                       txt = "#include <jni.h>\n" + txt
                   sfs_cpp.write_text(txt, encoding="utf-8")
 
-          # 5. Arranger.cpp: fix IXWebSocketSendData(size_t) + packet.data() for IXWebSocket 11.4.5
-          arr_cpp = src / "Arranger.cpp"
+          # 6. Arranger.cpp: fix IXWebSocketSendData(size_t) + packet.data() for IXWebSocket 11.4.5
           if arr_cpp.exists():
-              txt = arr_cpp.read_text(encoding="utf-8-sig", errors="replace")
+              txt = read_text(arr_cpp)
               pattern = re.compile(
                   r'ix::IXWebSocketSendData\s+(\w+)\s*\(([^;]+?)\);\s*'
                   r'uint8_t\*\s+(\w+)\s*=\s*reinterpret_cast<uint8_t\*>\(\1\.data\(\)\);',
@@ -1410,47 +1447,51 @@ jobs:
                   new_txt = "#include <vector>\n" + new_txt
               arr_cpp.write_text(new_txt, encoding="utf-8")
 
-          # 6. Scheduler: add missing clear(), queueBar(), advance() stubs if repo's version lacks them
+          # 7. Scheduler: ensure Arranger.h is included and stubs match ScheduledMidiNote/ScheduledNote
           sch_h = src / "Scheduler.h"
           sch_cpp = src / "Scheduler.cpp"
+          note_type = "ScheduledMidiNote"
+          if arr_h.exists() and "ScheduledNote" in read_text(arr_h) and "ScheduledMidiNote" not in read_text(arr_h):
+              note_type = "ScheduledNote"
+          if sch_h.exists():
+              ensure_include(sch_h, "Arranger.h")
           if sch_h.exists() and sch_cpp.exists():
-              htxt = sch_h.read_text(encoding="utf-8-sig", errors="replace")
-              ctxt = sch_cpp.read_text(encoding="utf-8-sig", errors="replace")
+              htxt = read_text(sch_h)
+              ctxt = read_text(sch_cpp)
               if "clear(" not in htxt and "class Scheduler" in htxt:
                   htxt = htxt.replace(
                       "public:",
-                      "public:\n    void clear();\n    void queueBar(const std::vector<ScheduledNote>& notes);\n    void advance(double deltaSeconds, SoundFontSynth& synth);",
+                      f"public:\n    void clear();\n    void queueBar(const std::vector<{note_type}>& notes);\n    void advance(double deltaSeconds, SoundFontSynth& synth);",
                       1,
                   )
                   sch_h.write_text(htxt, encoding="utf-8")
               if "Scheduler::clear(" not in ctxt:
                   ctxt += "\nvoid Scheduler::clear() {}\n"
               if "Scheduler::queueBar(" not in ctxt:
-                  ctxt += "\nvoid Scheduler::queueBar(const std::vector<ScheduledNote>&) {}\n"
+                  ctxt += f"\nvoid Scheduler::queueBar(const std::vector<{note_type}>&) {{}}\n"
               if "Scheduler::advance(" not in ctxt:
                   ctxt += "\nvoid Scheduler::advance(double, SoundFontSynth&) {}\n"
               sch_cpp.write_text(ctxt, encoding="utf-8")
 
-          # 7. Arranger: add missing generateBar() stub if repo's version lacks it
-          arr_h = src / "Arranger.h"
+          # 8. Arranger: add missing generateBar() stub if repo's version lacks it
           if arr_h.exists() and arr_cpp.exists():
-              htxt = arr_h.read_text(encoding="utf-8-sig", errors="replace")
-              ctxt = arr_cpp.read_text(encoding="utf-8-sig", errors="replace")
+              htxt = read_text(arr_h)
+              ctxt = read_text(arr_cpp)
               if "generateBar(" not in htxt and "class Arranger" in htxt:
                   htxt = htxt.replace(
                       "public:",
-                      "public:\n    std::vector<ScheduledNote> generateBar(const Chord& chord, int energyLevel) const;",
+                      f"public:\n    std::vector<{note_type}> generateBar(const Chord& chord, int energyLevel) const;",
                       1,
                   )
                   arr_h.write_text(htxt, encoding="utf-8")
               if "Arranger::generateBar(" not in ctxt:
-                  ctxt += "\nstd::vector<ScheduledNote> Arranger::generateBar(const Chord&, int) const { return {}; }\n"
+                  ctxt += f"\nstd::vector<{note_type}> Arranger::generateBar(const Chord&, int) const {{ return {{}}; }}\n"
               arr_cpp.write_text(ctxt, encoding="utf-8")
 
-          # 8. Root CMakeLists.txt: force TLS off for ixwebsocket before FetchContent
+          # 9. Root CMakeLists.txt: force TLS off for ixwebsocket before FetchContent
           root_cmake = pathlib.Path("CMakeLists.txt")
           if root_cmake.exists():
-              rtxt = root_cmake.read_text(encoding="utf-8-sig", errors="replace")
+              rtxt = read_text(root_cmake)
               rtxt = re.sub(r'set\(USE_TLS\s+ON[^)]*\)', 'set(USE_TLS OFF CACHE BOOL "" FORCE)', rtxt)
               rtxt = re.sub(r'set\(USE_MBED_TLS\s+ON[^)]*\)', 'set(USE_MBED_TLS OFF CACHE BOOL "" FORCE)', rtxt)
               rtxt = re.sub(r'set\(USE_OPEN_SSL\s+ON[^)]*\)', 'set(USE_OPEN_SSL OFF CACHE BOOL "" FORCE)', rtxt)
