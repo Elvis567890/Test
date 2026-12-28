@@ -214,7 +214,7 @@ jobs:
           </JUCERPROJECT>
           EOF
 
-          # 3. SoundFontSynth.{h,cpp} (Android APK asset loader + desktop fallback)
+          # 3. SoundFontSynth.{h,cpp} (Android APK asset loader + desktop fallback + compatibility API)
           write_if_missing "Source/SoundFontSynth.h" <<'EOF'
           #pragma once
           #include <cstdint>
@@ -233,6 +233,9 @@ jobs:
               SoundFontSynth(const SoundFontSynth&) = delete;
               SoundFontSynth& operator=(const SoundFontSynth&) = delete;
 
+              void initialize(double newSampleRate);
+              void prepareLimiterForBlock(int maxBlockSamples);
+
               bool loadFromAsset(const std::string& assetName = "SoundFont.sf2");
               bool loadFromFile(const std::string& filePath);
               bool loadFromMemory(const void* data, int sizeBytes);
@@ -249,6 +252,7 @@ jobs:
               void controlChange(int channel, int controller, int value);
 
               void renderBlock(float* leftOut, float* rightOut, int numSamples);
+              void renderSlice(float* leftOut, float* rightOut, int startSample, int numSamples);
 
           private:
               std::vector<uint8_t> readAndroidAsset(const std::string& assetName) const;
@@ -269,7 +273,7 @@ jobs:
           #include <cmath>
           #include <fstream>
 
-          #if defined(__ANDROID__)
+          #if defined(JUCE_ANDROID) || defined(__ANDROID__)
           #include <android/asset_manager.h>
           #include <android/asset_manager_jni.h>
           #include <juce_core/juce_core.h>
@@ -285,12 +289,23 @@ jobs:
               unload();
           }
 
+          void SoundFontSynth::initialize(double newSampleRate)
+          {
+              setSampleRate(newSampleRate);
+              if (!isLoaded())
+                  loadFromAsset("SoundFont.sf2");
+          }
+
+          void SoundFontSynth::prepareLimiterForBlock(int)
+          {
+          }
+
           std::vector<uint8_t> SoundFontSynth::readAndroidAsset(const std::string& assetName) const
           {
               std::vector<uint8_t> buffer;
-          #if defined(__ANDROID__)
-              auto* env = juce::getEnv();
-              auto activity = juce::getAppContext();
+          #if defined(JUCE_ANDROID)
+              auto* env = juce::android::getJNIEnv();
+              auto activity = juce::android::getActivity();
               if (env != nullptr && activity.get() != nullptr)
               {
                   jclass cls = env->GetObjectClass(activity.get());
@@ -332,7 +347,7 @@ jobs:
 
           bool SoundFontSynth::loadFromAsset(const std::string& assetName)
           {
-          #if defined(__ANDROID__)
+          #if defined(JUCE_ANDROID)
               auto data = readAndroidAsset(assetName);
               if (!data.empty())
                   return loadFromMemory(data.data(), static_cast<int>(data.size()));
@@ -452,26 +467,32 @@ jobs:
 
           void SoundFontSynth::renderBlock(float* leftOut, float* rightOut, int numSamples)
           {
-              if (leftOut == nullptr || numSamples <= 0)
+              renderSlice(leftOut, rightOut, 0, numSamples);
+          }
+
+          void SoundFontSynth::renderSlice(float* leftOut, float* rightOut, int startSample, int numSamples)
+          {
+              if (leftOut == nullptr || startSample < 0 || numSamples <= 0)
                   return;
+
+              float* l = leftOut + startSample;
+              float* r = rightOut != nullptr ? rightOut + startSample : nullptr;
 
               std::lock_guard<std::mutex> lock(mutex);
               if (synth == nullptr)
               {
-                  std::fill(leftOut, leftOut + numSamples, 0.0f);
-                  if (rightOut != nullptr)
-                      std::fill(rightOut, rightOut + numSamples, 0.0f);
+                  std::fill(l, l + numSamples, 0.0f);
+                  if (r != nullptr)
+                      std::fill(r, r + numSamples, 0.0f);
                   return;
               }
 
-              tsf_render_float(synth, leftOut, numSamples, 0);
+              tsf_render_float(synth, l, numSamples, 0);
               for (int i = 0; i < numSamples; ++i)
-                  leftOut[i] *= gainLinear;
+                  l[i] *= gainLinear;
 
-              if (rightOut != nullptr)
-              {
-                  std::copy(leftOut, leftOut + numSamples, rightOut);
-              }
+              if (r != nullptr)
+                  std::copy(l, l + numSamples, r);
           }
           EOF
 
@@ -553,10 +574,7 @@ jobs:
           #include <algorithm>
           #include <cmath>
 
-          PitchDetector::PitchDetector()
-          {
-              workBuffer.reserve(2048);
-          }
+          PitchDetector::PitchDetector() { workBuffer.reserve(2048); }
 
           void PitchDetector::setSampleRate(double sr)
           {
@@ -594,8 +612,7 @@ jobs:
                       denA += a * a;
                       denB += b * b;
                   }
-                  const float denom = std::sqrt(denA * denB) + 1e-6f;
-                  const float corr = num / denom;
+                  const float corr = num / (std::sqrt(denA * denB) + 1e-6f);
                   if (corr > bestCorr)
                   {
                       bestCorr = corr;
@@ -998,7 +1015,8 @@ jobs:
           {
               sampleRate = std::clamp(sr, 8000.0, 192000.0);
               pitchDetector.setSampleRate(sampleRate);
-              synth.setSampleRate(sampleRate);
+              synth.initialize(sampleRate);
+              synth.prepareLimiterForBlock(4096);
               synth.setChannelPreset(0, 0, 0, false);
               synth.setChannelPreset(1, 0, 33, false);
               synth.setChannelPreset(AILiveConfig::kDrumChannel, 128, 0, true);
@@ -1045,7 +1063,7 @@ jobs:
                   scheduler.advance(blockSec, synth);
               }
 
-              synth.renderBlock(outLeft, outRight, numSamples);
+              synth.renderSlice(outLeft, outRight, 0, numSamples);
           }
 
           double BandEngine::getTempoBpm() const noexcept { return scheduler.getTempo(); }
@@ -1193,9 +1211,11 @@ jobs:
               shutdownAudio();
           }
 
-          void MainComponent::prepareToPlay(int, double sampleRate)
+          void MainComponent::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
           {
-              sessionController.getEngine().prepare(sampleRate);
+              auto& eng = sessionController.getEngine();
+              eng.prepare(sampleRate);
+              (void)samplesPerBlockExpected;
           }
 
           void MainComponent::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill)
@@ -1318,14 +1338,48 @@ jobs:
           }
           EOF
 
+      - name: Patch pre-existing repo files for JUCE 8 & API compatibility
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+
+          # 1. Ensure Main.cpp includes Config.h if AILiveConfig is used
+          main_cpp = pathlib.Path("Source/Main.cpp")
+          if main_cpp.exists():
+              txt = main_cpp.read_text(encoding="utf-8", errors="replace")
+              if "AILiveConfig" in txt and '#include "Config.h"' not in txt:
+                  main_cpp.write_text('#include "Config.h"\n' + txt, encoding="utf-8")
+
+          # 2. Ensure SoundFontSynth.h exposes initialize, prepareLimiterForBlock, renderSlice
+          sfs_h = pathlib.Path("Source/SoundFontSynth.h")
+          if sfs_h.exists():
+              txt = sfs_h.read_text(encoding="utf-8", errors="replace")
+              if "renderSlice(" not in txt:
+                  txt = txt.replace(
+                      "void renderBlock(float* leftOut, float* rightOut, int numSamples);",
+                      "void initialize(double newSampleRate);\n"
+                      "              void prepareLimiterForBlock(int maxBlockSamples);\n"
+                      "              void renderBlock(float* leftOut, float* rightOut, int numSamples);\n"
+                      "              void renderSlice(float* leftOut, float* rightOut, int startSample, int numSamples);",
+                  )
+                  sfs_h.write_text(txt, encoding="utf-8")
+
+          # 3. Fix JUCE 8 Android JNI helpers in SoundFontSynth.cpp
+          sfs_cpp = pathlib.Path("Source/SoundFontSynth.cpp")
+          if sfs_cpp.exists():
+              txt = sfs_cpp.read_text(encoding="utf-8", errors="replace")
+              txt = txt.replace("juce::getEnv()", "juce::android::getJNIEnv()")
+              txt = txt.replace("juce::getAppContext()", "juce::android::getActivity()")
+              sfs_cpp.write_text(txt, encoding="utf-8")
+          PY
+
       - name: Scan repository and generate FILE_REPORT.md
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import hashlib
           import pathlib
           import re
-          import xml.etree.ElementTree as ET
 
           root = pathlib.Path(".")
 
@@ -1384,9 +1438,6 @@ jobs:
           )
           empty_fn_re = re.compile(r"\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{\s*\}")
 
-          def read_text(path: pathlib.Path) -> str:
-              return path.read_text(encoding="utf-8", errors="replace")
-
           rows = []
           missing_required = []
 
@@ -1396,7 +1447,7 @@ jobs:
                   rows.append((rel, "Needed-Missing", f"{expected_required[rel]}; missing or empty"))
                   missing_required.append(rel)
               else:
-                  txt = read_text(p) if rel.endswith((".cpp", ".h", ".sh", ".cmake")) else ""
+                  txt = p.read_text(encoding="utf-8", errors="replace") if rel.endswith((".cpp", ".h", ".sh", ".cmake")) else ""
                   hits = [m for m in placeholder_markers if m in txt]
                   empty_count = len(empty_fn_re.findall(txt)) if txt else 0
                   extra = []
@@ -1565,22 +1616,64 @@ jobs:
           sudo rm -rf /var/lib/apt/lists/*
           sudo apt-get update -o Acquire::Retries=5
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ pkg-config zip \
+            cmake ninja-build g++ pkg-config zip libssl-dev zlib1g-dev \
             libasound2-dev libjack-jackd2-dev \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
             libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev
-      - name: Build Linux core library
+      - name: Build Linux release artifacts
         run: |
           set -euo pipefail
           cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           ninja -C build-linux -j"$(nproc)"
           mkdir -p dist/linux
-          find build-linux -name "*.a" -o -name "*.so" -exec cp {} dist/linux/ \;
+          find build-linux -type f \( -name "*.a" -o -name "*.so" -o -executable ! -name "*.sh" \) \
+            ! -path "*/CMakeFiles/*" -exec cp -L {} dist/linux/ \; 2>/dev/null || true
+          test -n "$(ls -A dist/linux 2>/dev/null)"
           zip -rj artifacts-linux.zip dist/linux/
       - uses: actions/upload-artifact@v4
         with:
           name: AILiveBand-linux
           path: artifacts-linux.zip
+          retention-days: 14
+
+  build-windows:
+    needs: [prepare-sources]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive, fetch-depth: 1 }
+      - uses: actions/download-artifact@v4
+        with: { name: prepared-source-tree }
+      - shell: pwsh
+        run: tar -xzf prepared-tree.tar.gz
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:CMAKE_POLICY_DEFAULT_CMP0077 = "NEW"
+          cmake -B build-win -A x64 -DCMAKE_BUILD_TYPE=Release
+          if (-not (Test-Path "build-win/ALL_BUILD.vcxproj")) {
+            throw "CMake configure did not generate build-win/ALL_BUILD.vcxproj"
+          }
+          cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS -- /v:minimal
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          $buildRoot = (Resolve-Path "build-win").Path
+          $appBinaries = Get-ChildItem -Path "build-win" -Recurse -Include "*.exe","*.dll","*.vst3","*.lib" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch "CMakeFiles|vcruntime|ucrt" }
+          foreach ($item in $appBinaries) {
+            $rel = [System.IO.Path]::GetRelativePath($buildRoot, $item.FullName)
+            $dest = Join-Path "dist-win" $rel
+            New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
+            Copy-Item -Recurse -Force $item.FullName -Destination $dest
+          }
+          if (-not (Get-ChildItem -Path "dist-win" -Recurse -ErrorAction SilentlyContinue)) {
+            throw "No Release binaries (.exe/.dll/.vst3/.lib) found under build-win"
+          }
+          Compress-Archive -Path "dist-win\*" -DestinationPath "artifacts-windows.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AILiveBand-windows
+          path: artifacts-windows.zip
           retention-days: 14
 
   build-android:
@@ -1608,7 +1701,7 @@ jobs:
             .cache/juce-src
             .cache/projucer-bin
             .cache/ixwebsocket-src
-          key: android-cache-v75-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}-${{ inputs.ort_android_version || '1.20.0' }}
+          key: android-cache-v76-${{ env.JUCE_TAG }}-${{ env.KOTLIN_VERSION }}-${{ env.NDK_VERSION }}-${{ inputs.ort_android_version || '1.20.0' }}
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
@@ -1623,11 +1716,11 @@ jobs:
           sudo rm -rf /var/lib/apt/lists/*
           sudo apt-get update -o Acquire::Retries=5
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            make g++ pkg-config zip libcurl4-openssl-dev \
+            make g++ pkg-config zip git libcurl4-openssl-dev \
             libasound2-dev libjack-jackd2-dev \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
             libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev
-      - name: Build or restore cached Projucer and JUCE modules
+      - name: Build or restore cached Projucer, JUCE modules, and IXWebSocket
         run: |
           set -euo pipefail
           JUCE_SRC="$PWD/.cache/juce-src"
@@ -1643,8 +1736,14 @@ jobs:
             mkdir -p "$(dirname "$PROJUCER_BIN")"
             cp "$PROJUCER_MAKE_DIR/build/Projucer" "$PROJUCER_BIN"
           fi
+          IX_SRC="$PWD/.cache/ixwebsocket-src"
+          if [ ! -d "$IX_SRC/ixwebsocket" ]; then
+            rm -rf "$IX_SRC"
+            git clone --depth 1 --branch v11.4.5 https://github.com/machinezone/IXWebSocket.git "$IX_SRC"
+          fi
           echo "PROJUCER_BIN=$PROJUCER_BIN" >> "$GITHUB_ENV"
           echo "MODULES_DIR=$JUCE_SRC/modules" >> "$GITHUB_ENV"
+          echo "IX_SRC=$IX_SRC" >> "$GITHUB_ENV"
       - name: Ensure Android debug keystore exists
         run: |
           set -euo pipefail
@@ -1681,6 +1780,93 @@ jobs:
           rm -rf "$PWD/Builds/Android/app/build.gradle" "$PWD/Builds/Android/app/build.gradle.kts" "$PWD/Builds/Android/app/.cxx"
           "$PROJUCER_BIN" --resave "$PWD/AILiveBand.jucer"
 
+          mkdir -p "$PWD/Builds/Android/app/src/main/res/values"
+          if [ ! -f "$PWD/Builds/Android/app/src/main/res/values/strings.xml" ]; then
+            cat > "$PWD/Builds/Android/app/src/main/res/values/strings.xml" <<EOF
+          <resources>
+            <string name="app_name">${PROJECT_NAME}</string>
+          </resources>
+          EOF
+          fi
+
+          ANDROID_MANIFEST="$PWD/Builds/Android/app/src/main/AndroidManifest.xml"
+          if [ -f "$ANDROID_MANIFEST" ]; then
+            python3 - "$ANDROID_MANIFEST" <<'PYEOF'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = p.read_text(encoding="utf-8")
+          for perm in ("android.permission.INTERNET", "android.permission.RECORD_AUDIO"):
+              if perm not in txt:
+                  tag = f'    <uses-permission android:name="{perm}" />\n'
+                  txt = re.sub(r'(<manifest[^>]*>)', r'\1\n' + tag, txt, count=1)
+          p.write_text(txt, encoding="utf-8")
+          PYEOF
+          fi
+
+          ANDROID_CMAKE="$PWD/Builds/Android/app/CMakeLists.txt"
+          rm -f "$PWD/Builds/Android/app/juce_jni_stub.cpp"
+          if [ -f "$ANDROID_CMAKE" ] && grep -q "juce_jni" "$ANDROID_CMAKE"; then
+            python3 - "$ANDROID_CMAKE" "$PWD/Source" "$IX_SRC" <<'PYEOF'
+          import pathlib, sys
+          cmake_path = pathlib.Path(sys.argv[1])
+          src_dir = pathlib.Path(sys.argv[2])
+          ix_cache = pathlib.Path(sys.argv[3]).as_posix()
+          txt = cmake_path.read_text(encoding="utf-8")
+
+          if "LINKER_LANGUAGE CXX" not in txt:
+              txt += (
+                  '\nif(TARGET juce_jni)\n'
+                  '  set_target_properties(juce_jni PROPERTIES LINKER_LANGUAGE CXX)\n'
+                  'endif()\n'
+              )
+
+          extra_srcs = sorted(
+              p.as_posix() for p in src_dir.glob("*.cpp")
+              if p.name not in ("Main.cpp", "MainComponent.cpp")
+          )
+          if extra_srcs and "AILIVEBAND_EXTRA_SOURCES" not in txt:
+              joined = "\n    ".join(extra_srcs)
+              txt += (
+                  '\nif(TARGET juce_jni)\n'
+                  '  set(AILIVEBAND_EXTRA_SOURCES\n'
+                  f'    {joined}\n'
+                  '  )\n'
+                  '  target_sources(juce_jni PRIVATE ${AILIVEBAND_EXTRA_SOURCES})\n'
+                  'endif()\n'
+              )
+
+          if "AILIVEBAND_IXWEBSOCKET_PATCH" not in txt:
+              patch = r'''
+          # AILIVEBAND_IXWEBSOCKET_PATCH
+          if(TARGET juce_jni)
+            file(GLOB _ix_all_srcs CONFIGURE_DEPENDS "__IX_CACHE__/ixwebsocket/*.cpp")
+            set(_ix_existing "")
+            foreach(_s IN LISTS _ix_all_srcs)
+              get_filename_component(_fname "${_s}" NAME)
+              if(NOT _fname MATCHES "(OpenSSL|MbedTLS|Schannel|SecureTransport|Win32|Darwin|Mac|iOS|Android|Test|Bench|main)" AND
+                 NOT _fname MATCHES "^(IXSocketTLS|IXSelectInterruptEventFd|IXSelectInterruptKqueue|IXSelectInterruptTyler)")
+                list(APPEND _ix_existing "${_s}")
+              endif()
+            endforeach()
+            if(_ix_existing)
+              target_sources(juce_jni PRIVATE ${_ix_existing})
+            endif()
+            target_compile_definitions(juce_jni PRIVATE IXWEBSOCKET_USE_ZLIB=1)
+            target_include_directories(juce_jni PRIVATE "__IX_CACHE__" "${CMAKE_CURRENT_SOURCE_DIR}/../../../Source")
+            find_library(_z_lib z)
+            if(_z_lib)
+              target_link_libraries(juce_jni ${_z_lib})
+            else()
+              target_link_libraries(juce_jni z)
+            endif()
+          endif()
+          '''.replace("__IX_CACHE__", ix_cache)
+              txt += patch
+
+          cmake_path.write_text(txt, encoding="utf-8")
+          PYEOF
+          fi
+
           mkdir -p "$PWD/Builds/Android/app/src/main/assets/models"
           cp "$PWD/assets/SoundFont.sf2" "$PWD/assets/GeneralUser-GS-LICENSE.txt" "$PWD/Builds/Android/app/src/main/assets/"
           cp "$PWD/assets/models/"* "$PWD/Builds/Android/app/src/main/assets/models/"
@@ -1688,6 +1874,49 @@ jobs:
           cat > "$PWD/Builds/Android/local.properties" <<EOF
           sdk.dir=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}
           EOF
+
+          GRADLE_FILE="$PWD/Builds/Android/app/build.gradle"
+          if [ ! -f "$GRADLE_FILE" ] && [ -f "$PWD/Builds/Android/app/build.gradle.kts" ]; then
+            GRADLE_FILE="$PWD/Builds/Android/app/build.gradle.kts"
+          fi
+          python3 - "$GRADLE_FILE" "$PWD/Builds/Android/gradle.properties" "${NDK_VERSION}" "${AFRINODE_LOW_RAM_SF2}" "$ANDROID_CMAKE" <<'PYEOF'
+          import pathlib, re, sys
+          gradle_path, props_path, ndk_ver, low_ram_sf2, cmake_path = sys.argv[1:6]
+          props = pathlib.Path(props_path)
+          p_txt = props.read_text(encoding="utf-8") if props.exists() else ""
+          for kv in (
+              "android.useAndroidX=true",
+              "android.enableJetifier=true",
+              "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8",
+              "org.gradle.daemon=false",
+              "org.gradle.parallel=false",
+          ):
+              key = kv.split("=", 1)[0]
+              if re.search(rf"^{re.escape(key)}=", p_txt, flags=re.MULTILINE):
+                  p_txt = re.sub(rf"^{re.escape(key)}=.*$", kv, p_txt, flags=re.MULTILINE)
+              else:
+                  p_txt += ("\n" if p_txt and not p_txt.endswith("\n") else "") + kv + "\n"
+          props.write_text(p_txt, encoding="utf-8")
+
+          gf = pathlib.Path(gradle_path)
+          txt = gf.read_text(encoding="utf-8")
+          if re.search(r'\n\s*ndkVersion\b[^\n]*', txt):
+              txt = re.sub(r'(\n\s*ndkVersion\b)[^\n]*', rf'\1 "{ndk_ver}"', txt, count=1)
+          else:
+              txt = re.sub(r'(android\s*\{)', rf'\1\n    ndkVersion "{ndk_ver}"', txt, count=1)
+          txt = re.sub(r'\bcompileSdk(Version)?\s+\d+', 'compileSdk 34', txt)
+          txt = re.sub(r'\btargetSdk(Version)?\s+\d+', 'targetSdk 34', txt)
+          txt = re.sub(r'\bminSdk(Version)?\s+\d+', 'minSdk 29', txt)
+          txt = re.sub(r'abiFilters[^\n]*\n', '', txt)
+          cmake_txt = pathlib.Path(cmake_path).read_text(encoding="utf-8") if pathlib.Path(cmake_path).exists() else ""
+          low_ram_flag = "ON" if low_ram_sf2.strip().lower() in ("true", "1", "yes", "on") else "OFF"
+          cmake_arg_line = (
+              f'        externalNativeBuild {{ cmake {{ arguments "-DAFRINODE_LOW_RAM_SF2={low_ram_flag}" }} }}\n'
+              if "AFRINODE_LOW_RAM_SF2" in cmake_txt else ""
+          )
+          txt = re.sub(r'(defaultConfig\s*\{)', r'\1\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n' + cmake_arg_line, txt, count=1)
+          gf.write_text(txt, encoding="utf-8")
+          PYEOF
 
           gradle -p "$PWD/Builds/Android" --no-daemon --stacktrace assembleRelease
 
