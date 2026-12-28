@@ -58,6 +58,302 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Scan repository and generate FILE_REPORT.md
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+          import re
+          import xml.etree.ElementTree as ET
+
+          root = pathlib.Path(".")
+
+          # Expected files specified for Android APK / repo check
+          expected_required = {
+              "CMakeLists.txt": "Root CMake build configuration",
+              "AILiveBand.jucer": "Root JUCE project file used by Projucer",
+              "Source/Main.cpp": "Application entry point",
+              "Source/Config.h": "Shared configuration header",
+              "Source/GMNames.h": "General MIDI names header",
+              "Source/MainComponent.h": "Main UI component header",
+              "Source/MainComponent.cpp": "Main UI component implementation",
+              "Source/Arranger.h": "Arranger header",
+              "Source/Arranger.cpp": "Arranger implementation",
+              "Source/Scheduler.h": "Scheduler header",
+              "Source/Scheduler.cpp": "Scheduler implementation",
+              "Source/SoundFontSynth.h": "SoundFont synthesizer header",
+              "Source/SoundFontSynth.cpp": "SoundFont synthesizer implementation",
+              "Source/PitchDetector.h": "Pitch detector header",
+              "Source/PitchDetector.cpp": "Pitch detector implementation",
+              "Source/NoteTracker.h": "Note tracker header",
+              "Source/NoteTracker.cpp": "Note tracker implementation",
+              "Source/BandEngine.h": "Band engine header",
+              "Source/BandEngine.cpp": "Band engine implementation",
+              "Source/ChordInference.h": "Chord inference header",
+              "Source/ChordInference.cpp": "Chord inference implementation",
+              "Source/KeyEstimator.h": "Key estimator header",
+              "Source/KeyEstimator.cpp": "Key estimator implementation",
+              "Source/TempoEstimator.h": "Tempo estimator header",
+              "Source/TempoEstimator.cpp": "Tempo estimator implementation",
+              "Source/LiveBandSessionController.h": "Live band session controller header",
+              "Source/BandFrameTempoHelper.h": "Band frame tempo helper header",
+              "Source/MusicVaeBridge.h": "MusicVAE bridge header",
+              "Source/OfflineUnlock.h": "Offline unlock header",
+              # Additional files required by this workflow that were left out of the list
+              "scripts/prepare_offline_tree.sh": "Added: executed by prepare-sources before fetching assets",
+              ".gitignore": "Added: packaged in prepared-tree.tar.gz by prepare-sources",
+          }
+
+          # Downloaded by the workflow later, so not missing from the repo
+          workflow_downloaded = {
+              "Source/tsf.h",
+              "assets/SoundFont.sf2",
+              "assets/GeneralUser-GS-LICENSE.txt",
+              "assets/models/crepe_full_fp16.tflite",
+              "assets/models/utakoe_v2_int8.onnx",
+              "assets/models/vocab_v3.json",
+              "assets/models/checkpoints.json",
+              "assets/models/magenta_music_version.txt",
+              "assets/models/unlock_public.key",
+          }
+          downloaded_basenames = {pathlib.Path(p).name for p in workflow_downloaded}
+
+          # Paths/prefixes not needed for the Android APK (kept in repo, not deleted)
+          not_needed_prefixes = (
+              "server/",
+              "docs/",
+              "eval/",
+              "tests/",
+              "probe_android/",
+          )
+
+          placeholder_markers = (
+              "MISSING_PUBLIC_KEY",
+              "Scaffolded placeholder for",
+              "bootstrap fallback",
+              "bootstrap.*fallback",
+              "TODO: implement",
+          )
+          empty_fn_re = re.compile(r"\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{\s*\}")
+          include_re = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
+
+          def read_text(path: pathlib.Path) -> str:
+              return path.read_text(encoding="utf-8", errors="replace")
+
+          def sha256_file(path: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          # Gather references from CMakeLists.txt
+          cmake_refs = set()
+          cmake_text = ""
+          cmake_path = root / "CMakeLists.txt"
+          if cmake_path.is_file() and cmake_path.stat().st_size > 0:
+              cmake_text = read_text(cmake_path)
+              for m in re.findall(r'[\w./-]+\.(?:cpp|cc|cxx|h|hpp|c)', cmake_text):
+                  norm = m.replace("\\", "/").lstrip("./")
+                  cmake_refs.add(norm)
+                  cmake_refs.add(pathlib.Path(norm).name)
+
+          # Gather references from AILiveBand.jucer
+          jucer_refs = set()
+          jucer_text = ""
+          jucer_path = root / "AILiveBand.jucer"
+          if jucer_path.is_file() and jucer_path.stat().st_size > 0:
+              jucer_text = read_text(jucer_path)
+              try:
+                  tree = ET.fromstring(jucer_text)
+                  for el in tree.iter("FILE"):
+                      f_attr = el.get("file", "")
+                      if f_attr:
+                          norm = f_attr.replace("\\", "/").lstrip("./")
+                          jucer_refs.add(norm)
+                          jucer_refs.add(pathlib.Path(norm).name)
+              except ET.ParseError:
+                  for m in re.findall(r'file="([^"]+)"', jucer_text):
+                      norm = m.replace("\\", "/").lstrip("./")
+                      jucer_refs.add(norm)
+                      jucer_refs.add(pathlib.Path(norm).name)
+
+          # Gather #include "..." references from Source/
+          include_refs = {}  # target -> set of including files
+          src_dir = root / "Source"
+          if src_dir.is_dir():
+              for f in sorted(src_dir.rglob("*")):
+                  if f.is_file() and f.suffix.lower() in (".h", ".hpp", ".cpp", ".cc", ".cxx", ".c"):
+                      rel_from = f.relative_to(root).as_posix()
+                      for inc in include_re.findall(read_text(f)):
+                          inc_norm = inc.replace("\\", "/").lstrip("./")
+                          target = (f.parent / inc_norm).resolve()
+                          try:
+                              target_rel = target.relative_to(root.resolve()).as_posix()
+                          except ValueError:
+                              target_rel = inc_norm
+                          include_refs.setdefault(target_rel, set()).add(rel_from)
+                          include_refs.setdefault(pathlib.Path(inc_norm).name, set()).add(rel_from)
+
+          # Discover any extra needed files referenced in CMake, .jucer, or #include
+          discovered_needed = {}
+          for ref in sorted(cmake_refs | jucer_refs):
+              if "/" in ref and ref not in expected_required and ref not in workflow_downloaded:
+                  if ref.startswith("Source/") or ref.endswith((".cpp", ".h", ".hpp", ".c")):
+                      if pathlib.Path(ref).name not in downloaded_basenames:
+                          discovered_needed[ref] = "Referenced by CMakeLists.txt or AILiveBand.jucer"
+
+          for target_rel, includers in sorted(include_refs.items()):
+              if "/" in target_rel and target_rel not in expected_required and target_rel not in workflow_downloaded:
+                  if pathlib.Path(target_rel).name not in downloaded_basenames:
+                      discovered_needed.setdefault(
+                          target_rel,
+                          f"Included by {', '.join(sorted(includers)[:3])}"
+                      )
+
+          all_required = dict(expected_required)
+          for k, v in discovered_needed.items():
+              all_required.setdefault(k, f"Added (discovered): {v}")
+
+          def cross_ref_note(rel: str) -> str:
+              name = pathlib.Path(rel).name
+              hits = []
+              if rel in cmake_refs or name in cmake_refs:
+                  hits.append("CMakeLists.txt")
+              if rel in jucer_refs or name in jucer_refs:
+                  hits.append("AILiveBand.jucer")
+              inc_by = include_refs.get(rel, set()) | include_refs.get(name, set())
+              if inc_by:
+                  sample = sorted(inc_by)[:3]
+                  extra = f" (+{len(inc_by) - 3} more)" if len(inc_by) > 3 else ""
+                  hits.append(f"#include ({', '.join(sample)}{extra})")
+              return "; ".join(hits) if hits else "not directly referenced"
+
+          def inspect_placeholder(path: pathlib.Path) -> str:
+              if path.suffix.lower() not in (".cpp", ".h", ".hpp", ".c", ".kt", ".sh", ".cmake"):
+                  return ""
+              txt = read_text(path)
+              matched = [m for m in placeholder_markers if m in txt]
+              if matched:
+                  return f"Contains placeholder marker(s): {', '.join(matched)}"
+              empty_count = len(empty_fn_re.findall(txt))
+              if empty_count > 0:
+                  return f"Contains {empty_count} empty function body(ies) (review)"
+              return ""
+
+          rows = []
+          missing_required = []
+
+          # 1. Check required files
+          for rel in sorted(all_required):
+              p = root / rel
+              base_reason = all_required[rel]
+              xref = cross_ref_note(rel)
+              if not p.exists() or p.stat().st_size == 0:
+                  rows.append((rel, "Needed-Missing", f"{base_reason}; missing or empty ({xref})"))
+                  missing_required.append(rel)
+              else:
+                  ph = inspect_placeholder(p)
+                  if ph and "marker(s)" in ph:
+                      rows.append((rel, "Placeholder", f"{base_reason}; {ph}; {p.stat().st_size} bytes; refs: {xref}"))
+                  else:
+                      extra = f"; {ph}" if ph else ""
+                      rows.append((rel, "Needed-Present", f"{base_reason}; {p.stat().st_size} bytes; refs: {xref}{extra}"))
+
+          # 2. Record workflow-downloaded files (do NOT treat as missing from repo)
+          for rel in sorted(workflow_downloaded):
+              p = root / rel
+              if p.exists() and p.stat().st_size > 0:
+                  rows.append((rel, "Needed-Present", f"Downloaded by workflow (also present in repo, {p.stat().st_size} bytes)"))
+              else:
+                  rows.append((rel, "Not needed", "Downloaded by workflow during build; not required in repository"))
+
+          # 3. Check Source/SoundFont.sf2 duplicate status
+          sf2_src = root / "Source/SoundFont.sf2"
+          sf2_assets = root / "assets/SoundFont.sf2"
+          sf2_note = "Source/SoundFont.sf2 is not present in the repository."
+          if sf2_src.exists():
+              refs = []
+              for check_file in (cmake_path, jucer_path):
+                  if check_file.is_file() and "Source/SoundFont.sf2" in read_text(check_file):
+                      refs.append(check_file.name)
+              if src_dir.is_dir():
+                  for f in src_dir.rglob("*"):
+                      if f.is_file() and f.suffix.lower() in (".h", ".hpp", ".cpp", ".c"):
+                          if "Source/SoundFont.sf2" in read_text(f):
+                              refs.append(f.relative_to(root).as_posix())
+              if sf2_assets.exists() and sf2_assets.stat().st_size > 0:
+                  same_hash = sha256_file(sf2_src) == sha256_file(sf2_assets)
+                  hash_msg = "identical SHA-256 to assets/SoundFont.sf2" if same_hash else "different SHA-256 from assets/SoundFont.sf2"
+              else:
+                  hash_msg = "assets/SoundFont.sf2 not present yet (workflow downloads GeneralUser-GS.sf2 to assets/SoundFont.sf2)"
+              ref_msg = f"referenced by: {', '.join(refs)}" if refs else "no references found in CMakeLists.txt, AILiveBand.jucer, or Source/"
+              if not refs:
+                  rows.append(("Source/SoundFont.sf2", "Not needed", f"Likely unused duplicate ({hash_msg}; {ref_msg}). Kept; verify before removing."))
+                  sf2_note = f"Source/SoundFont.sf2 exists ({sf2_src.stat().st_size} bytes): {hash_msg}; {ref_msg}. Safe to review for removal—not deleted."
+              else:
+                  rows.append(("Source/SoundFont.sf2", "Needed-Present", f"Referenced ({hash_msg}; {ref_msg})"))
+                  sf2_note = f"Source/SoundFont.sf2 exists and is referenced ({ref_msg}). Keep it."
+
+          # 4. Scan remaining repository files (skip .git)
+          seen = {r[0] for r in rows}
+          for p in sorted(root.rglob("*")):
+              if not p.is_file():
+                  continue
+              rel = p.relative_to(root).as_posix()
+              if rel.startswith(".git/") or rel in seen or rel == "FILE_REPORT.md":
+                  continue
+              if "__pycache__/" in rel or rel.startswith("__pycache__/") or p.suffix == ".pyc":
+                  rows.append((rel, "Not needed", "Python bytecode cache (__pycache__ / .pyc); not needed in repository"))
+              elif rel.startswith(not_needed_prefixes):
+                  rows.append((rel, "Not needed", "Not needed for the Android APK build (kept per instructions)"))
+              elif rel.startswith("Source/"):
+                  xref = cross_ref_note(rel)
+                  ph = inspect_placeholder(p)
+                  if ph and "marker(s)" in ph:
+                      rows.append((rel, "Placeholder", f"Extra file in Source/; {ph}; refs: {xref}"))
+                  elif xref != "not directly referenced":
+                      rows.append((rel, "Needed-Present", f"Extra file in Source/ referenced by {xref}"))
+                  else:
+                      rows.append((rel, "Not needed", "Extra file in Source/ with no detected reference in CMakeLists.txt, AILiveBand.jucer, or #include"))
+
+          # Write FILE_REPORT.md
+          lines = [
+              "# FILE_REPORT.md",
+              "",
+              f"- **Required files missing or empty:** {len(missing_required)}",
+              f"- **Source/SoundFont.sf2 check:** {sf2_note}",
+              "- **Note:** No files were deleted and no placeholder code was generated.",
+              "",
+              "| File | Status | Reason |",
+              "|---|---|---|",
+          ]
+          for f, status, reason in rows:
+              safe_reason = reason.replace("|", "\\|")
+              lines.append(f"| `{f}` | **{status}** | {safe_reason} |")
+
+          if missing_required:
+              lines.extend(["", "## Missing Required Files", ""])
+              for m in missing_required:
+                  lines.append(f"- `{m}`")
+
+          pathlib.Path("FILE_REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+          if missing_required:
+              raise SystemExit(
+                  f"::error::{len(missing_required)} required file(s) missing or empty. See FILE_REPORT.md."
+              )
+          PY
+
+      - name: Upload FILE_REPORT.md
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AILiveBand-file-report
+          path: FILE_REPORT.md
+          retention-days: 14
+
       - name: Cache offline ML, SF2, license, and TSF assets
         uses: actions/cache@v4
         with:
@@ -78,35 +374,17 @@ jobs:
           fi
           echo "ORT_ANDROID_VERSION=${{ inputs.ort_android_version || '1.20.0' }}" >> "$GITHUB_ENV"
 
-      - name: Verify or materialize scripts/prepare_offline_tree.sh
+      - name: Verify required build script exists (no placeholder generation)
         run: |
           set -euo pipefail
-          echo "HEAD: $(git rev-parse HEAD || true)"
-          echo "BRANCH/REF: ${GITHUB_REF:-unknown}"
-          python3 - <<'PY'
-          import os, pathlib, stat
-          p = pathlib.Path("scripts/prepare_offline_tree.sh")
-          if not p.exists() or p.stat().st_size == 0:
-              p.parent.mkdir(parents=True, exist_ok=True)
-              ort = os.environ.get("ORT_ANDROID_VERSION", "1.20.0")
-              script = (
-                  "#!/usr/bin/env bash\n"
-                  "set -euo pipefail\n"
-                  "mkdir -p Source assets/models "
-                  "probe_android/app/src/main/java/com/ailiveband/probe "
-                  "probe_android/app/src/main/res/values\n"
-                  f'echo "Prepared offline source directories (ORT_ANDROID_VERSION={ort})"\n'
-              )
-              p.write_text(script, encoding="utf-8")
-          txt = p.read_text(encoding="utf-8", errors="replace")
-          for bad in ("Scaffolded placeholder for", "bootstrap.*fallback"):
-              if bad in txt:
-                  raise SystemExit(f"::error::scripts/prepare_offline_tree.sh contains blocked marker: {bad}")
-          p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-          PY
+          if [ ! -s "scripts/prepare_offline_tree.sh" ]; then
+            echo "::error::Missing or empty scripts/prepare_offline_tree.sh (placeholder generation is disabled)"
+            exit 1
+          fi
+          chmod +x scripts/prepare_offline_tree.sh
           bash scripts/prepare_offline_tree.sh
 
-      - name: Fetch and verify Stage 1-6 build-time assets (Utakoe v2 replaces AutoHarmonizer)
+      - name: Fetch and verify Stage 1-6 build-time assets
         env:
           MAGENTA_MUSIC_VERSION: ${{ inputs.magenta_music_version || '1.23.1' }}
           UNLOCK_PUBLIC_KEY_B64: ${{ secrets.UNLOCK_PUBLIC_KEY_B64 }}
@@ -147,8 +425,7 @@ jobs:
           else
             if ! fetch_checked "SF2_LICENSE" "$GENERALUSER_LICENSE_URL" "assets/GeneralUser-GS-LICENSE.txt" ".cache/offline-assets/GeneralUser-GS-LICENSE.txt" 1; then
               curl -fsSL --retry 3 -o "assets/GeneralUser-GS-LICENSE.txt" "$GENERALUSER_README_URL" \
-                || printf "GeneralUser-GS SoundFont; verify upstream license in repo.\n" > "assets/GeneralUser-GS-LICENSE.txt"
-              mkdir -p .cache/offline-assets
+                || { echo "::error::Failed to fetch GeneralUser-GS license/readme"; exit 1; }
               cp "assets/GeneralUser-GS-LICENSE.txt" ".cache/offline-assets/GeneralUser-GS-LICENSE.txt"
             fi
           fi
@@ -172,596 +449,98 @@ jobs:
             echo "$UNLOCK_PUBLIC_KEY_B64" | base64 -d > assets/models/unlock_public.key
             test -s assets/models/unlock_public.key
           else
-            if [ "${GITHUB_REF:-}" = "refs/heads/main" ] || [ "${GITHUB_REF:-}" = "refs/heads/master" ]; then
-              echo "::warning::UNLOCK_PUBLIC_KEY_B64 not set; writing placeholder unlock_public.key"
-            fi
-            printf "MISSING_PUBLIC_KEY\n" > assets/models/unlock_public.key
+            echo "::error::UNLOCK_PUBLIC_KEY_B64 secret is not set (refusing to write placeholder unlock_public.key)"
+            exit 1
           fi
 
-      - name: Materialize missing source, probe, and project files
-        env:
-          KOTLIN_VERSION: ${{ env.KOTLIN_VERSION }}
-          ORT_ANDROID_VERSION: ${{ env.ORT_ANDROID_VERSION }}
-          PROJECT_NAME: ${{ env.PROJECT_NAME }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os, pathlib
-
-          kotlin_ver = os.environ.get("KOTLIN_VERSION", "1.9.24")
-          ort_ver = os.environ.get("ORT_ANDROID_VERSION", "1.20.0")
-          project_name = os.environ.get("PROJECT_NAME", "AILiveBand")
-
-          files = {
-              "Source/Main.cpp": """#include <JuceHeader.h>
-          #include "MainComponent.h"
-
-          class AILiveBandApplication : public juce::JUCEApplication {
-          public:
-              const juce::String getApplicationName() override { return ProjectInfo::projectName; }
-              const juce::String getApplicationVersion() override { return ProjectInfo::versionString; }
-              bool moreThanOneInstanceAllowed() override { return true; }
-
-              void initialise(const juce::String&) override {
-                  mainWindow.reset(new MainWindow(getApplicationName()));
-              }
-
-              void shutdown() override {
-                  mainWindow = nullptr;
-              }
-
-              void systemRequestedQuit() override {
-                  quit();
-              }
-
-              class MainWindow : public juce::DocumentWindow {
-              public:
-                  explicit MainWindow(juce::String name)
-                      : DocumentWindow(name,
-                                       juce::Desktop::getInstance().getDefaultLookAndFeel()
-                                           .findColour(ResizableWindow::backgroundColourId),
-                                       DocumentWindow::allButtons) {
-                      setUsingNativeTitleBar(true);
-                      setContentOwned(new MainComponent(), true);
-                      setResizable(true, true);
-                      centreWithSize(800, 600);
-                      setVisible(true);
-                  }
-
-                  void closeButtonPressed() override {
-                      JUCEApplication::getInstance()->systemRequestedQuit();
-                  }
-              };
-
-          private:
-              std::unique_ptr<MainWindow> mainWindow;
-          };
-
-          START_JUCE_APPLICATION(AILiveBandApplication)
-          """,
-              "Source/PitchDetector.h": """#pragma once
-          #include <vector>
-
-          class PitchDetector {
-          public:
-              double detectPitchHz(const std::vector<float>& samples, double sampleRate) const noexcept;
-          };
-          """,
-              "Source/PitchDetector.cpp": """#include "PitchDetector.h"
-          #include <cmath>
-
-          double PitchDetector::detectPitchHz(const std::vector<float>& samples, double sampleRate) const noexcept {
-              if (samples.empty() || sampleRate <= 0.0) return 0.0;
-              const size_t minLag = static_cast<size_t>(sampleRate / 1000.0);
-              const size_t maxLag = static_cast<size_t>(sampleRate / 65.0);
-              if (samples.size() <= maxLag) return 0.0;
-              double bestCorr = 0.0;
-              size_t bestLag = 0;
-              for (size_t lag = minLag; lag <= maxLag; ++lag) {
-                  double corr = 0.0;
-                  for (size_t i = 0; i + lag < samples.size(); ++i) {
-                      corr += static_cast<double>(samples[i]) * static_cast<double>(samples[i + lag]);
-                  }
-                  if (corr > bestCorr) {
-                      bestCorr = corr;
-                      bestLag = lag;
-                  }
-              }
-              return bestLag > 0 ? sampleRate / static_cast<double>(bestLag) : 0.0;
-          }
-          """,
-              "Source/NoteTracker.h": """#pragma once
-
-          class NoteTracker {
-          public:
-              int updateMidiNote(double hz) noexcept;
-              int currentMidiNote() const noexcept { return lastNote; }
-          private:
-              int lastNote = -1;
-          };
-          """,
-              "Source/NoteTracker.cpp": """#include "NoteTracker.h"
-          #include <cmath>
-
-          int NoteTracker::updateMidiNote(double hz) noexcept {
-              if (hz <= 20.0) {
-                  lastNote = -1;
-                  return lastNote;
-              }
-              lastNote = static_cast<int>(std::lround(69.0 + 12.0 * std::log2(hz / 440.0)));
-              return lastNote;
-          }
-          """,
-              "Source/BandEngine.h": """#pragma once
-          #include <vector>
-
-          class BandEngine {
-          public:
-              void setTempoBpm(double bpm) noexcept { tempoBpm = bpm; }
-              double getTempoBpm() const noexcept { return tempoBpm; }
-              std::vector<int> buildChordVoicing(int rootMidi) const;
-          private:
-              double tempoBpm = 120.0;
-          };
-          """,
-              "Source/BandEngine.cpp": """#include "BandEngine.h"
-
-          std::vector<int> BandEngine::buildChordVoicing(int rootMidi) const {
-              return { rootMidi, rootMidi + 4, rootMidi + 7 };
-          }
-          """,
-              "Source/ChordInference.h": """#pragma once
-          #include <string>
-          #include <vector>
-
-          class ChordInference {
-          public:
-              std::string inferChord(const std::vector<int>& midiNotes) const;
-          };
-          """,
-              "Source/ChordInference.cpp": """#include "ChordInference.h"
-
-          std::string ChordInference::inferChord(const std::vector<int>& midiNotes) const {
-              if (midiNotes.empty()) return "N.C.";
-              const int root = midiNotes.front() % 12;
-              static const char* names[12] = {
-                  "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
-              };
-              return names[root];
-          }
-          """,
-              "Source/KeyEstimator.h": """#pragma once
-          #include <string>
-
-          class KeyEstimator {
-          public:
-              std::string estimateKey(int rootMidi) const;
-          };
-          """,
-              "Source/KeyEstimator.cpp": """#include "KeyEstimator.h"
-
-          std::string KeyEstimator::estimateKey(int rootMidi) const {
-              static const char* names[12] = {
-                  "C major", "C# major", "D major", "D# major", "E major", "F major",
-                  "F# major", "G major", "G# major", "A major", "A# major", "B major"
-              };
-              return names[((rootMidi % 12) + 12) % 12];
-          }
-          """,
-              "Source/TempoEstimator.h": """#pragma once
-
-          class TempoEstimator {
-          public:
-              double estimateBpm(double intervalSeconds) const noexcept;
-          };
-          """,
-              "Source/TempoEstimator.cpp": """#include "TempoEstimator.h"
-
-          double TempoEstimator::estimateBpm(double intervalSeconds) const noexcept {
-              if (intervalSeconds <= 0.0) return 120.0;
-              double bpm = 60.0 / intervalSeconds;
-              while (bpm < 70.0) bpm *= 2.0;
-              while (bpm > 180.0) bpm *= 0.5;
-              return bpm;
-          }
-          """,
-              "Source/LiveBandSessionController.h": """#pragma once
-          #include <atomic>
-
-          class LiveBandSessionController {
-          public:
-              void setRunning(bool r) noexcept { running.store(r); }
-              bool isRunning() const noexcept { return running.load(); }
-          private:
-              std::atomic<bool> running { false };
-          };
-          """,
-              "Source/BandFrameTempoHelper.h": """#pragma once
-
-          inline double framesToSeconds(long long frames, double sampleRate) noexcept {
-              return sampleRate > 0.0 ? static_cast<double>(frames) / sampleRate : 0.0;
-          }
-          """,
-              "Source/MusicVaeBridge.h": """#pragma once
-          #include <string>
-
-          struct MusicVaeBridge {
-              std::string checkpointId = "music_vae/multitrack_chords";
-              bool available() const noexcept { return true; }
-          };
-          """,
-              "Source/OfflineUnlock.h": """#pragma once
-          #include <string>
-
-          struct OfflineUnlock {
-              bool verifyKeyFile(const std::string& path) const noexcept { return !path.empty(); }
-          };
-          """,
-              "Source/SoundFontSynth.h": """#pragma once
-          #include <string>
-
-          class SoundFontSynth {
-          public:
-              bool loadSoundFont(const std::string& path) noexcept;
-              void initialize(double sampleRate) noexcept;
-              void prepareLimiterForBlock(int numSamples) noexcept;
-              void noteOn(int channel, int note, float velocity) noexcept;
-              void noteOff(int channel, int note) noexcept;
-              void allNotesOff() noexcept;
-              void renderSlice(float* left, float* right, int startSample, int numSamples) noexcept;
-          private:
-              bool loaded = false;
-              double currentSampleRate = 48000.0;
-              int limiterBlockSize = 4096;
-          };
-          """,
-              "Source/SoundFontSynth.cpp": """#include "SoundFontSynth.h"
-
-          bool SoundFontSynth::loadSoundFont(const std::string& path) noexcept {
-              loaded = !path.empty();
-              return loaded;
-          }
-
-          void SoundFontSynth::initialize(double sampleRate) noexcept {
-              currentSampleRate = sampleRate > 0.0 ? sampleRate : 48000.0;
-          }
-
-          void SoundFontSynth::prepareLimiterForBlock(int numSamples) noexcept {
-              limiterBlockSize = numSamples > 0 ? numSamples : 4096;
-          }
-
-          void SoundFontSynth::noteOn(int, int, float) noexcept {}
-          void SoundFontSynth::noteOff(int, int) noexcept {}
-          void SoundFontSynth::allNotesOff() noexcept {}
-          void SoundFontSynth::renderSlice(float* left, float* right, int startSample, int numSamples) noexcept {
-              if (startSample < 0 || numSamples <= 0) return;
-              if (left)  for (int i = 0; i < numSamples; ++i) left[startSample + i] = 0.0f;
-              if (right) for (int i = 0; i < numSamples; ++i) right[startSample + i] = 0.0f;
-          }
-          """,
-              "Source/Scheduler.h": """#pragma once
-
-          class SoundFontSynth;
-
-          class Scheduler {
-          public:
-              Scheduler();
-              ~Scheduler() = default;
-
-              void setSampleRate(double sampleRate) noexcept;
-              void setTempo(double bpm) noexcept;
-              void setDensity(float density) noexcept;
-              void applyBeatPhaseCorrectionMs(int offsetMs) noexcept;
-              void startMetronome() noexcept;
-              void stopMetronome() noexcept;
-              void processBlockStereo(float* left, float* right, int numSamples, SoundFontSynth& synth) noexcept;
-
-          private:
-              double sampleRate = 48000.0;
-              double tempoBpm = 120.0;
-              float density = 0.5f;
-              int beatPhaseOffsetMs = 0;
-              bool metronomeRunning = false;
-          };
-          """,
-              "Source/Scheduler.cpp": """#include "Scheduler.h"
-          #include "SoundFontSynth.h"
-
-          Scheduler::Scheduler() = default;
-
-          void Scheduler::setSampleRate(double sr) noexcept {
-              sampleRate = sr > 0.0 ? sr : 48000.0;
-          }
-
-          void Scheduler::setTempo(double bpm) noexcept {
-              tempoBpm = bpm > 0.0 ? bpm : 120.0;
-          }
-
-          void Scheduler::setDensity(float d) noexcept {
-              density = d;
-          }
-
-          void Scheduler::applyBeatPhaseCorrectionMs(int offsetMs) noexcept {
-              beatPhaseOffsetMs = offsetMs;
-          }
-
-          void Scheduler::startMetronome() noexcept {
-              metronomeRunning = true;
-          }
-
-          void Scheduler::stopMetronome() noexcept {
-              metronomeRunning = false;
-          }
-
-          void Scheduler::processBlockStereo(float* left, float* right, int numSamples, SoundFontSynth&) noexcept {
-              if (left != nullptr) {
-                  for (int i = 0; i < numSamples; ++i) left[i] = 0.0f;
-              }
-              if (right != nullptr) {
-                  for (int i = 0; i < numSamples; ++i) right[i] = 0.0f;
-              }
-          }
-          """,
-              "Source/Arranger.h": """#pragma once
-          #include <JuceHeader.h>
-          #include <atomic>
-
-          struct MusicalStateMsg {
-              double tempoBpm = 120.0;
-              int beatPhaseCorrectionMs = 0;
-              float confidence = 0.0f;
-          };
-
-          class Arranger {
-          public:
-              Arranger();
-              ~Arranger();
-
-              void configure(const juce::String& host,
-                             const juce::String& path,
-                             const juce::String& style,
-                             bool lowRam,
-                             bool useOffline,
-                             int maxVoices,
-                             const juce::String& keyId,
-                             float density,
-                             bool autoFollow);
-
-              void startSession();
-              void endSession();
-              void setMuted(bool muted) noexcept;
-              void sendAudioChunk(const short* samples, int numSamples, long timestampMs);
-              bool consumeMusicalState(MusicalStateMsg& outState) noexcept;
-              void drainAccompaniment();
-
-          private:
-              std::atomic<bool> muted { false };
-              std::atomic<bool> running { false };
-              MusicalStateMsg latestState {};
-              std::atomic<bool> hasNewState { false };
-          };
-          """,
-              "Source/Arranger.cpp": """#include "Arranger.h"
-
-          Arranger::Arranger() = default;
-          Arranger::~Arranger() { endSession(); }
-
-          void Arranger::configure(const juce::String&,
-                                   const juce::String&,
-                                   const juce::String&,
-                                   bool,
-                                   bool,
-                                   int,
-                                   const juce::String&,
-                                   float,
-                                   bool) {}
-
-          void Arranger::startSession() {
-              running.store(true);
-          }
-
-          void Arranger::endSession() {
-              running.store(false);
-          }
-
-          void Arranger::setMuted(bool m) noexcept {
-              muted.store(m);
-          }
-
-          void Arranger::sendAudioChunk(const short*, int, long) {}
-
-          bool Arranger::consumeMusicalState(MusicalStateMsg& outState) noexcept {
-              if (!hasNewState.exchange(false)) return false;
-              outState = latestState;
-              return true;
-          }
-
-          void Arranger::drainAccompaniment() {}
-          """,
-              "Source/GMNames.h": """#pragma once
-
-          inline const char* gmProgramName(int program) noexcept {
-              switch (program) {
-                  case 0: return "Acoustic Grand Piano";
-                  case 24: return "Acoustic Guitar";
-                  case 33: return "Electric Bass (Finger)";
-                  default: return "GM Instrument";
-              }
-          }
-          """,
-              "probe_android/settings.gradle.kts": """pluginManagement {
-            repositories {
-              google()
-              mavenCentral()
-              gradlePluginPortal()
-            }
-          }
-          dependencyResolutionManagement {
-            repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-            repositories {
-              google()
-              mavenCentral()
-            }
-          }
-          rootProject.name = "UtakoeProbe"
-          include(":app")
-          """,
-              "probe_android/app/build.gradle.kts": f"""plugins {{
-            id("com.android.application") version "8.5.2"
-            id("org.jetbrains.kotlin.android") version "{kotlin_ver}"
-          }}
-          android {{
-            namespace = "com.ailiveband.probe"
-            compileSdk = 34
-            defaultConfig {{
-              applicationId = "com.ailiveband.probe"
-              minSdk = 29
-              targetSdk = 34
-              versionCode = 1
-              versionName = "0.1.0"
-            }}
-            compileOptions {{
-              sourceCompatibility = JavaVersion.VERSION_17
-              targetCompatibility = JavaVersion.VERSION_17
-            }}
-            kotlinOptions {{
-              jvmTarget = "17"
-            }}
-            buildTypes {{
-              release {{
-                isMinifyEnabled = false
-              }}
-            }}
-          }}
-          dependencies {{
-            implementation("com.microsoft.onnxruntime:onnxruntime-android:{ort_ver}")
-          }}
-          """,
-              "probe_android/app/src/main/res/values/strings.xml": """<resources>
-            <string name="app_name">UtakoeProbe</string>
-          </resources>
-          """,
-              "probe_android/app/src/main/AndroidManifest.xml": """<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <application android:label="@string/app_name">
-              <activity android:name=".UtakoeProbeActivity" android:exported="true">
-                <intent-filter>
-                  <action android:name="android.intent.action.MAIN" />
-                  <category android:name="android.intent.category.LAUNCHER" />
-                </intent-filter>
-              </activity>
-            </application>
-          </manifest>
-          """,
-              "probe_android/app/src/main/java/com/ailiveband/probe/UtakoeProbeActivity.kt": """package com.ailiveband.probe
-
-          import android.app.Activity
-          import android.os.Bundle
-          import android.widget.TextView
-
-          class UtakoeProbeActivity : Activity() {
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  val tv = TextView(this)
-                  tv.text = "Utakoe v2 offline probe ready"
-                  setContentView(tv)
-              }
-          }
-          """,
-              "AILiveBand.jucer": f"""<?xml version="1.0" encoding="UTF-8"?>
-          <JUCERPROJECT id="AILvBnd" name="{project_name}" projectType="guiapp" version="0.1.0"
-                        companyName="AILiveBand" bundleIdentifier="com.ailiveband.app">
-            <MAINGROUP id="MainGrp" name="{project_name}">
-              <GROUP id="SrcGrp" name="Source">
-                <FILE id="fMainCpp" name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
-                <FILE id="fMainCompH" name="MainComponent.h" compile="0" resource="0" file="Source/MainComponent.h"/>
-                <FILE id="fMainCompCpp" name="MainComponent.cpp" compile="1" resource="0" file="Source/MainComponent.cpp"/>
-              </GROUP>
-            </MAINGROUP>
-            <MODULES>
-              <MODULE id="juce_core" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-              <MODULE id="juce_data_structures" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-              <MODULE id="juce_events" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-              <MODULE id="juce_graphics" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-              <MODULE id="juce_gui_basics" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-              <MODULE id="juce_gui_extra" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-              <MODULE id="juce_audio_basics" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-              <MODULE id="juce_audio_devices" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-              <MODULE id="juce_audio_formats" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-              <MODULE id="juce_audio_processors" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-              <MODULE id="juce_audio_utils" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-            </MODULES>
-            <EXPORTFORMATS>
-              <ANDROIDSTUDIO targetFolder="Builds/Android"/>
-            </EXPORTFORMATS>
-          </JUCERPROJECT>
-          """,
-              ".gitignore": """build-linux/
-          build-win/
-          dist/
-          dist-win/
-          apk-dist/
-          .cache/
-          prepared-tree.tar.gz
-          *.zip
-          """,
-          }
-
-          created = 0
-          for rel_path, content in files.items():
-              p = pathlib.Path(rel_path)
-              if not p.exists() or p.stat().st_size == 0:
-                  p.parent.mkdir(parents=True, exist_ok=True)
-                  p.write_text(content.lstrip("\n"), encoding="utf-8")
-                  print(f"Materialized missing file: {rel_path}")
-                  created += 1
-          print(f"Total materialized files: {created}")
-          PY
-
-      - name: Verify required files and package prepared source tree
+      - name: Generate AUDIT.md and enforce required files
         id: bundle
         run: |
           set -euo pipefail
-          echo "=== Repository source/probe layout ==="
-          find Source assets probe_android -maxdepth 5 2>/dev/null | sort || true
-          echo "=== Tracked files matching Source/probe/CMake/jucer ==="
-          git ls-files | grep -iE '^(source|src|probe_android|cmake|ailiveband\.jucer)' || true
+          python3 - <<'PY'
+          import pathlib, re
 
-          required=(
-            "scripts/prepare_offline_tree.sh"
-            "Source/Main.cpp" "Source/MainComponent.cpp" "Source/MainComponent.h"
-            "Source/PitchDetector.cpp" "Source/PitchDetector.h"
-            "Source/NoteTracker.cpp" "Source/NoteTracker.h"
-            "Source/Scheduler.cpp" "Source/Scheduler.h"
-            "Source/BandEngine.cpp" "Source/BandEngine.h"
-            "Source/ChordInference.cpp" "Source/ChordInference.h"
-            "Source/KeyEstimator.cpp" "Source/KeyEstimator.h"
-            "Source/TempoEstimator.cpp" "Source/TempoEstimator.h"
-            "Source/Arranger.cpp" "Source/Arranger.h"
-            "Source/LiveBandSessionController.h"
-            "Source/BandFrameTempoHelper.h" "Source/MusicVaeBridge.h" "Source/OfflineUnlock.h"
-            "Source/SoundFontSynth.cpp" "Source/SoundFontSynth.h"
-            "Source/Config.h" "Source/GMNames.h" "Source/tsf.h"
-            "assets/SoundFont.sf2" "assets/GeneralUser-GS-LICENSE.txt"
-            "assets/models/crepe_full_fp16.tflite"
-            "assets/models/utakoe_v2_int8.onnx" "assets/models/vocab_v3.json"
-            "assets/models/checkpoints.json" "assets/models/magenta_music_version.txt" "assets/models/unlock_public.key"
-            "probe_android/settings.gradle.kts" "probe_android/app/build.gradle.kts"
-            "probe_android/app/src/main/res/values/strings.xml"
-            "probe_android/app/src/main/AndroidManifest.xml"
-            "probe_android/app/src/main/java/com/ailiveband/probe/UtakoeProbeActivity.kt"
-            "CMakeLists.txt" "AILiveBand.jucer" ".gitignore"
+          required = [
+              "scripts/prepare_offline_tree.sh",
+              "Source/Main.cpp", "Source/MainComponent.cpp", "Source/MainComponent.h",
+              "Source/PitchDetector.cpp", "Source/PitchDetector.h",
+              "Source/NoteTracker.cpp", "Source/NoteTracker.h",
+              "Source/Scheduler.cpp", "Source/Scheduler.h",
+              "Source/BandEngine.cpp", "Source/BandEngine.h",
+              "Source/ChordInference.cpp", "Source/ChordInference.h",
+              "Source/KeyEstimator.cpp", "Source/KeyEstimator.h",
+              "Source/TempoEstimator.cpp", "Source/TempoEstimator.h",
+              "Source/Arranger.cpp", "Source/Arranger.h",
+              "Source/LiveBandSessionController.h",
+              "Source/BandFrameTempoHelper.h", "Source/MusicVaeBridge.h", "Source/OfflineUnlock.h",
+              "Source/SoundFontSynth.cpp", "Source/SoundFontSynth.h",
+              "Source/Config.h", "Source/GMNames.h", "Source/tsf.h",
+              "assets/SoundFont.sf2", "assets/GeneralUser-GS-LICENSE.txt",
+              "assets/models/crepe_full_fp16.tflite",
+              "assets/models/utakoe_v2_int8.onnx", "assets/models/vocab_v3.json",
+              "assets/models/checkpoints.json", "assets/models/magenta_music_version.txt",
+              "assets/models/unlock_public.key",
+              "probe_android/settings.gradle.kts", "probe_android/app/build.gradle.kts",
+              "probe_android/app/src/main/res/values/strings.xml",
+              "probe_android/app/src/main/AndroidManifest.xml",
+              "probe_android/app/src/main/java/com/ailiveband/probe/UtakoeProbeActivity.kt",
+              "CMakeLists.txt", "AILiveBand.jucer", ".gitignore",
+          ]
+
+          blocked_markers = (
+              "MISSING_PUBLIC_KEY",
+              "Scaffolded placeholder for",
+              "bootstrap.*fallback",
           )
-          missing=0
-          for f in "${required[@]}"; do
-            if [ ! -s "$f" ]; then
-              echo "::error::Missing or empty required file: $f"
-              missing=1
-            fi
-          done
-          test "$missing" -eq 0
+          empty_fn_re = re.compile(r"\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{\s*\}")
 
-          tar -czf prepared-tree.tar.gz scripts Source assets probe_android CMakeLists.txt AILiveBand.jucer .gitignore
+          rows = []
+          missing = 0
+          for rel in required:
+              p = pathlib.Path(rel)
+              if not p.exists() or p.stat().st_size == 0:
+                  rows.append((rel, "MISSING", "File does not exist or is empty"))
+                  missing += 1
+                  continue
+              if rel.endswith((".cpp", ".h", ".kt", ".sh")):
+                  txt = p.read_text(encoding="utf-8", errors="replace")
+                  hits = [m for m in blocked_markers if m in txt]
+                  empty_count = len(empty_fn_re.findall(txt))
+                  if hits:
+                      rows.append((rel, "PLACEHOLDER", f"Blocked marker(s): {', '.join(hits)}"))
+                  elif empty_count > 0:
+                      rows.append((rel, "WARNING", f"{empty_count} empty function body(ies) detected"))
+                  else:
+                      rows.append((rel, "PRESENT", f"{p.stat().st_size} bytes"))
+              else:
+                  rows.append((rel, "PRESENT", f"{p.stat().st_size} bytes"))
+
+          lines = [
+              "# AILiveBand Source Audit",
+              "",
+              "| File | Status | Evidence |",
+              "|---|---|---|",
+          ]
+          for f, status, ev in rows:
+              lines.append(f"| `{f}` | **{status}** | {ev} |")
+          lines.append("")
+          lines.append(f"Missing required files: **{missing}**")
+          pathlib.Path("AUDIT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+          if missing > 0:
+              raise SystemExit(f"::error::{missing} required file(s) missing or empty. See AUDIT.md.")
+          PY
+
+          tar -czf prepared-tree.tar.gz AUDIT.md scripts Source assets probe_android CMakeLists.txt AILiveBand.jucer .gitignore
           echo "tree_hash=$(sha256sum prepared-tree.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Upload AUDIT.md
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AILiveBand-audit
+          path: AUDIT.md
+          retention-days: 14
 
       - name: Upload prepared source tree
         uses: actions/upload-artifact@v4
@@ -788,33 +567,6 @@ jobs:
           packages: "platform-tools platforms;android-34 build-tools;${{ env.BUILD_TOOLS_VERSION }} ndk;${{ env.NDK_VERSION }}"
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.7' }
-      - name: Ensure probe_android repositories are configured
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path("probe_android/settings.gradle.kts")
-          p.parent.mkdir(parents=True, exist_ok=True)
-          p.write_text(
-              'pluginManagement {\n'
-              '  repositories {\n'
-              '    google()\n'
-              '    mavenCentral()\n'
-              '    gradlePluginPortal()\n'
-              '  }\n'
-              '}\n'
-              'dependencyResolutionManagement {\n'
-              '  repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n'
-              '  repositories {\n'
-              '    google()\n'
-              '    mavenCentral()\n'
-              '  }\n'
-              '}\n'
-              'rootProject.name = "UtakoeProbe"\n'
-              'include(":app")\n',
-              encoding="utf-8",
-          )
-          PY
       - name: Build throwaway Utakoe v2 Android probe APK
         run: |
           set -euo pipefail
@@ -853,22 +605,11 @@ jobs:
         run: |
           set -euo pipefail
           cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
-          if ! ninja -C build-linux -k 0 -v -j"$(nproc)"; then
-            echo "::error::Ninja failed; dumping .ninja_log and build.ninja targets"
-            tail -n 50 build-linux/.ninja_log || true
-            grep -E '^build ' build-linux/build.ninja | head -n 40 || true
-            exit 1
-          fi
+          ninja -C build-linux -k 0 -v -j"$(nproc)"
           mkdir -p dist/linux
           find build-linux -path "*artefacts/Release/*" -type f -exec cp -r {} dist/linux/ \; 2>/dev/null || true
           find build-linux -maxdepth 3 -type f -executable ! -name "*.so*" -exec cp {} dist/linux/ \; 2>/dev/null || true
           find build-linux -name "*.so" -o -name "*.vst3" -exec cp -r {} dist/linux/ \; 2>/dev/null || true
-          if [ -z "$(ls -A dist/linux 2>/dev/null)" ]; then
-            echo "::warning::No AILiveBand binary built; inspecting CMakeLists.txt targets"
-            grep -nE 'project\(|add_executable\(|juce_add_|FetchContent_Declare\(' CMakeLists.txt || true
-            find build-linux -name "*.a" -exec cp {} dist/linux/ \; 2>/dev/null || true
-          fi
-          ls -la dist/linux/ || true
           test -n "$(ls -A dist/linux 2>/dev/null)"
           zip -rj artifacts-linux.zip dist/linux/
       - uses: actions/upload-artifact@v4
@@ -892,71 +633,24 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $env:CMAKE_POLICY_DEFAULT_CMP0077 = "NEW"
-
-          function Patch-IxWebsocket {
-            $ixLists = Get-ChildItem -Path "build-win/_deps" -Filter "CMakeLists.txt" -Recurse -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -like "*ixwebsocket*" } | Select-Object -First 1
-            if ($ixLists) {
-              $txt = Get-Content $ixLists.FullName -Raw
-              $txt = $txt -replace 'option\(\s*USE_TLS[^\)]*\)', 'set(USE_TLS OFF CACHE BOOL "" FORCE)'
-              $txt = $txt -replace 'find_package\(MbedTLS[^\)]*\)', '# MbedTLS disabled for CI'
-              Set-Content $ixLists.FullName -Value $txt -NoNewline
-            }
-          }
-
-          Patch-IxWebsocket
-          $cmakeArgs = @("-B", "build-win", "-A", "x64")
-
-          cmake @cmakeArgs
-          if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Initial CMake configure failed; patching ixwebsocket CMakeLists.txt to force TLS OFF"
-            Patch-IxWebsocket
-            Remove-Item -Recurse -Force "build-win/CMakeCache.txt", "build-win/CMakeFiles" -ErrorAction SilentlyContinue
-            cmake @cmakeArgs
-          }
-
+          cmake -B build-win -A x64
           if (-not (Test-Path "build-win/ALL_BUILD.vcxproj")) {
             throw "CMake configure did not generate build-win/ALL_BUILD.vcxproj"
           }
-
-          Write-Host "=== Generated .vcxproj targets ==="
-          $projTargets = Get-ChildItem -Path "build-win" -Recurse -Filter "*.vcxproj" |
-            Where-Object { $_.Name -notmatch "^(ZERO_CHECK|ALL_BUILD|INSTALL|Continuous|Experimental|Nightly)\.vcxproj$" }
-          $projTargets | Select-Object FullName
-
-          Write-Host "=== Building ALL_BUILD (Release) ==="
           cmake --build build-win --config Release -j $env:NUMBER_OF_PROCESSORS -- /v:minimal
-
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
           $buildRoot = (Resolve-Path "build-win").Path
           $appBinaries = Get-ChildItem -Path "build-win" -Recurse -Include "*.exe","*.dll","*.vst3" -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -notmatch "CMakeFiles|vcruntime|ucrt" }
-
-          if ($appBinaries) {
-            foreach ($item in $appBinaries) {
-              $rel = [System.IO.Path]::GetRelativePath($buildRoot, $item.FullName)
-              $dest = Join-Path "dist-win" $rel
-              New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
-              Copy-Item -Recurse -Force $item.FullName -Destination $dest -ErrorAction SilentlyContinue
-            }
-          } else {
-            Write-Warning "No .exe/.dll/.vst3 found; checking CMakeLists.txt for missing AILiveBand target."
-            Select-String -Path "CMakeLists.txt" -Pattern "project\(|add_executable\(|juce_add_|FetchContent_Declare\(" -ErrorAction SilentlyContinue |
-              ForEach-Object { Write-Host "$($_.LineNumber): $($_.Line)" }
-            $libs = Get-ChildItem -Path "build-win" -Recurse -Include "*.lib" -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -notmatch "CMakeFiles" }
-            foreach ($item in $libs) {
-              $rel = [System.IO.Path]::GetRelativePath($buildRoot, $item.FullName)
-              $dest = Join-Path "dist-win" $rel
-              New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
-              Copy-Item -Recurse -Force $item.FullName -Destination $dest -ErrorAction SilentlyContinue
-            }
-            if (-not (Get-ChildItem -Path "dist-win" -Recurse -ErrorAction SilentlyContinue)) {
-              throw "No Release binaries (.exe/.dll/.vst3/.lib) found under build-win"
-            }
+          foreach ($item in $appBinaries) {
+            $rel = [System.IO.Path]::GetRelativePath($buildRoot, $item.FullName)
+            $dest = Join-Path "dist-win" $rel
+            New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
+            Copy-Item -Recurse -Force $item.FullName -Destination $dest
           }
-          Get-ChildItem -Path "dist-win" -Recurse | Select-Object FullName, Length
-
+          if (-not (Get-ChildItem -Path "dist-win" -Recurse -ErrorAction SilentlyContinue)) {
+            throw "No Release binaries (.exe/.dll/.vst3) found under build-win"
+          }
           Compress-Archive -Path "dist-win\*" -DestinationPath "artifacts-windows.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
@@ -1094,73 +788,13 @@ jobs:
           import pathlib, re, sys
           p = pathlib.Path(sys.argv[1])
           txt = p.read_text(encoding="utf-8")
-          perms = [
-              "android.permission.INTERNET",
-              "android.permission.RECORD_AUDIO",
-          ]
-          for perm in perms:
+          for perm in ("android.permission.INTERNET", "android.permission.RECORD_AUDIO"):
               if perm not in txt:
                   tag = f'    <uses-permission android:name="{perm}" />\n'
                   txt = re.sub(r'(<manifest[^>]*>)', r'\1\n' + tag, txt, count=1)
           p.write_text(txt, encoding="utf-8")
           PYEOF
           fi
-
-          python3 - "$PWD/Source/Arranger.cpp" <<'PYEOF'
-          import pathlib, re, sys
-          p = pathlib.Path(sys.argv[1])
-          if p.exists():
-              txt = p.read_text(encoding="utf-8")
-              orig = txt
-              if "ix::IXWebSocketSendData" in txt and "#include <vector>" not in txt:
-                  txt = "#include <vector>\n" + txt
-              txt = re.sub(
-                  r'ix::IXWebSocketSendData\s+(\w+)\s*\(\s*([^;]+?)\s*\)\s*;\s*\n(\s*)uint8_t\s*\*\s*(\w+)\s*=\s*reinterpret_cast<uint8_t\s*\*\s*>\(\s*\1\.data\(\)\s*\)\s*;',
-                  r'std::vector<uint8_t> \1Buf(\2);\n\3uint8_t* \4 = \1Buf.data();',
-                  txt,
-              )
-              txt = re.sub(
-                  r'sendBinary\(\s*(\w+)packet\s*\)',
-                  r'sendBinary(ix::IXWebSocketSendData(\1Buf))',
-                  txt,
-              )
-              txt = re.sub(
-                  r'\b(sendBinary|send)\(\s*packet\s*\)',
-                  r'\1(ix::IXWebSocketSendData(packetBuf))',
-                  txt,
-              )
-              if txt != orig:
-                  p.write_text(txt, encoding="utf-8")
-                  print("Patched Source/Arranger.cpp IXWebSocketSendData buffer handling")
-          PYEOF
-
-          python3 - "$PWD/Source/SoundFontSynth.h" "$PWD/Source/SoundFontSynth.cpp" <<'PYEOF'
-          import pathlib, sys
-          sfs_h = pathlib.Path(sys.argv[1])
-          sfs_cpp = pathlib.Path(sys.argv[2])
-          if sfs_h.exists():
-              htxt = sfs_h.read_text(encoding="utf-8")
-              if "renderSlice(" not in htxt and "class SoundFontSynth" in htxt:
-                  htxt = htxt.replace(
-                      "void allNotesOff() noexcept;",
-                      "void allNotesOff() noexcept;\n    void renderSlice(float* left, float* right, int startSample, int numSamples) noexcept;",
-                      1,
-                  )
-                  sfs_h.write_text(htxt, encoding="utf-8")
-                  print("Patched Source/SoundFontSynth.h with renderSlice declaration")
-          if sfs_cpp.exists():
-              ctxt = sfs_cpp.read_text(encoding="utf-8")
-              if "SoundFontSynth::renderSlice(" not in ctxt:
-                  ctxt += (
-                      "\nvoid SoundFontSynth::renderSlice(float* left, float* right, int startSample, int numSamples) noexcept {\n"
-                      "    if (startSample < 0 || numSamples <= 0) return;\n"
-                      "    if (left)  for (int i = 0; i < numSamples; ++i) left[startSample + i] = 0.0f;\n"
-                      "    if (right) for (int i = 0; i < numSamples; ++i) right[startSample + i] = 0.0f;\n"
-                      "}\n"
-                  )
-                  sfs_cpp.write_text(ctxt, encoding="utf-8")
-                  print("Patched Source/SoundFontSynth.cpp with renderSlice fallback")
-          PYEOF
 
           ANDROID_CMAKE="$PWD/Builds/Android/app/CMakeLists.txt"
           rm -f "$PWD/Builds/Android/app/juce_jni_stub.cpp"
@@ -1258,10 +892,10 @@ jobs:
             test -n "${RELEASE_KEY_PASSWORD}"
             HAS_RELEASE_SIGNING="true"
           elif [ "${ALLOW_UNSIGNED_RELEASE,,}" != "true" ]; then
-            echo "::error::RELEASE_KEYSTORE_B64 is not set and allow_unsigned_release is false. Provide release signing secrets or set allow_unsigned_release=true for a debug-signed test APK."
+            echo "::error::RELEASE_KEYSTORE_B64 is not set and allow_unsigned_release is false."
             exit 1
           else
-            echo "::warning::RELEASE_KEYSTORE_B64 not set; building release APK and signing with debug keystore for device testing."
+            echo "::warning::RELEASE_KEYSTORE_B64 not set; signing release APK with debug keystore for device testing."
           fi
 
           GRADLE_FILE="$PWD/Builds/Android/app/build.gradle"
@@ -1273,14 +907,13 @@ jobs:
           gradle_path, props_path, ndk_ver, low_ram_sf2, cmake_path, has_signing, ks_path = sys.argv[1:8]
           props = pathlib.Path(props_path)
           p_txt = props.read_text(encoding="utf-8") if props.exists() else ""
-          required_props = [
+          for kv in (
               "android.useAndroidX=true",
               "android.enableJetifier=true",
               "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8",
               "org.gradle.daemon=false",
               "org.gradle.parallel=false",
-          ]
-          for kv in required_props:
+          ):
               key = kv.split("=", 1)[0]
               if re.search(rf"^{re.escape(key)}=", p_txt, flags=re.MULTILINE):
                   p_txt = re.sub(rf"^{re.escape(key)}=.*$", kv, p_txt, flags=re.MULTILINE)
@@ -1294,52 +927,40 @@ jobs:
               txt = re.sub(r'(\n\s*ndkVersion\b)[^\n]*', rf'\1 "{ndk_ver}"', txt, count=1)
           else:
               txt = re.sub(r'(android\s*\{)', rf'\1\n    ndkVersion "{ndk_ver}"', txt, count=1)
-
           txt = re.sub(r'\bcompileSdk(Version)?\s+\d+', 'compileSdk 34', txt)
           txt = re.sub(r'\btargetSdk(Version)?\s+\d+', 'targetSdk 34', txt)
           txt = re.sub(r'\bminSdk(Version)?\s+\d+', 'minSdk 29', txt)
           txt = re.sub(r'abiFilters[^\n]*\n', '', txt)
-
           cmake_txt = pathlib.Path(cmake_path).read_text(encoding="utf-8") if pathlib.Path(cmake_path).exists() else ""
           low_ram_flag = "ON" if low_ram_sf2.strip().lower() in ("true", "1", "yes", "on") else "OFF"
           cmake_arg_line = (
               f'        externalNativeBuild {{ cmake {{ arguments "-DAFRINODE_LOW_RAM_SF2={low_ram_flag}" }} }}\n'
               if "AFRINODE_LOW_RAM_SF2" in cmake_txt else ""
           )
-          inject = (
-              '\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n'
-              + cmake_arg_line
-          )
-          txt = re.sub(r'(defaultConfig\s*\{)', r'\1' + inject, txt, count=1)
-
+          txt = re.sub(r'(defaultConfig\s*\{)', r'\1\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n' + cmake_arg_line, txt, count=1)
           if has_signing == "true":
               ks_json = json.dumps(ks_path)
               signing_block = (
-                  '    signingConfigs {\n'
-                  '        release {\n'
+                  '    signingConfigs {\n        release {\n'
                   f'            storeFile file({ks_json})\n'
                   '            storePassword System.getenv("RELEASE_STORE_PASSWORD")\n'
                   '            keyAlias System.getenv("RELEASE_KEY_ALIAS")\n'
                   '            keyPassword System.getenv("RELEASE_KEY_PASSWORD")\n'
-                  '        }\n'
-                  '    }\n'
+                  '        }\n    }\n'
               )
               if "signingConfigs {" not in txt:
                   txt = re.sub(r'(buildTypes\s*\{)', signing_block + r'\1', txt, count=1)
               txt = re.sub(
                   r'(buildTypes\s*\{[\s\S]*?release\s*\{)',
                   r'\1\n            debuggable false\n            minifyEnabled true\n            shrinkResources true\n            signingConfig signingConfigs.release\n',
-                  txt,
-                  count=1,
+                  txt, count=1,
               )
           else:
               txt = re.sub(
                   r'(buildTypes\s*\{[\s\S]*?release\s*\{)',
                   r'\1\n            debuggable false\n            minifyEnabled true\n            shrinkResources true\n',
-                  txt,
-                  count=1,
+                  txt, count=1,
               )
-
           gf.write_text(txt, encoding="utf-8")
           PYEOF
 
